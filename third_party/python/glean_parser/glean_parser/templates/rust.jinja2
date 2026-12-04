@@ -9,7 +9,16 @@ Jinja2 template is not. Please file bugs! #}
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 {%- macro generate_structure(name, struct) %}
-{% if struct.type == "array" %}
+{%- if struct.type == "oneof" -%}
+    #[derive(Debug, Hash, Eq, PartialEq, Clone, ::glean::traits::__serde::Serialize, ::glean::traits::__serde::Deserialize)]
+    #[serde(crate = "::glean::traits::__serde")]
+    #[serde(untagged)]
+    pub enum {{ name }} {
+        {% for ty in struct.subtypes %}
+          {{ty|Camelize}}({{ty|structure_type_name}}),
+        {% endfor %}
+    }
+{% elif struct.type == "array" %}
     pub type {{ name }} = Vec<{{ name }}Item>;
 
     {{ generate_structure(name ~ "Item", struct["items"]) }}
@@ -20,12 +29,16 @@ Jinja2 template is not. Please file bugs! #}
     #[serde(deny_unknown_fields)]
     pub struct {{ name }} {
         {% for itemname, val in struct.properties.items() %}
+          #[serde(rename = "{{ itemname }}")]
           {% if val.type == "array" %}
           #[serde(skip_serializing_if = "Vec::is_empty", default = "Vec::new", deserialize_with = "::glean::traits::__serde_helper::vec_null")]
           pub {{itemname|snake_case}}: {{ name ~ itemname|Camelize }},
           {% elif val.type == "object" %}
           #[serde(skip_serializing_if = "Option::is_none")]
           pub {{itemname|snake_case}}: Option<{{ name ~ "Item" ~ itemname|Camelize ~ "Object" }}>,
+          {% elif val.type == "oneof" %}
+          #[serde(skip_serializing_if = "Option::is_none")]
+          pub {{itemname|snake_case}}: Option<{{ name ~ itemname|Camelize ~ "Enum" }}>,
           {% else %}
           #[serde(skip_serializing_if = "Option::is_none")]
           pub {{itemname|snake_case}}: Option<{{val.type|structure_type_name}}>,
@@ -39,6 +52,9 @@ Jinja2 template is not. Please file bugs! #}
         {{ generate_structure(nested_name, val) }}
         {% elif val.type == "object" %}
         {% set nested_name = name ~ "Item" ~ itemname|Camelize ~ "Object" %}
+        {{ generate_structure(nested_name, val) }}
+        {% elif val.type == "oneof" %}
+        {% set nested_name = name ~ itemname|Camelize ~ "Enum" %}
         {{ generate_structure(nested_name, val) }}
         {% endif %}
     {% endfor %}
@@ -87,6 +103,7 @@ CommonMetricData {
     send_in_pings: {{ obj.send_in_pings|rust }},
     lifetime: {{ obj.lifetime|rust }},
     disabled: {{ obj.is_disabled()|rust }},
+    in_session: {{ obj.in_session|rust }},
     ..Default::default()
 }
 {%- endmacro -%}
@@ -178,4 +195,34 @@ pub mod {{ category.name|snake_case }} {
 {% endfor %}
 {% if metric_by_type|length > 0 %}
 
+{% endif %}
+{% if flows %}
+
+/// The flows declared in this application's and its libraries' `flows.yaml` files.
+///
+/// Pass `definitions()` to Glean as the `flows` configuration option.
+pub mod glean_flows {
+    use glean::{FlowDefinition, FlowRole};
+
+    pub fn definitions() -> Vec<FlowDefinition> {
+        vec![
+            {% for flow in flows %}
+            FlowDefinition {
+                name: "{{ flow.name }}".into(),
+                events: [
+                    {% for event in flow.events %}
+                    ("{{ event.identifier }}", FlowRole::{{ event.role }}),{% if event.unresolved %} // Unresolved: assumed to be defined elsewhere.{% endif %}
+
+                    {% endfor %}
+                ]
+                .into_iter()
+                .map(|(event, role)| (event.to_string(), role))
+                .collect(),
+                auto_close_timeout_ms: {% if flow.auto_close_timeout_ms is not none %}Some({{ flow.auto_close_timeout_ms }}){% else %}None{% endif %},
+                disabled: {{ flow.disabled|lower }},
+            },
+            {% endfor %}
+        ]
+    }
+}
 {% endif %}

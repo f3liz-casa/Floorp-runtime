@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -7,14 +5,13 @@
 #ifndef SlicedInputStream_h
 #define SlicedInputStream_h
 
-#include "mozilla/Attributes.h"
 #include "mozilla/Mutex.h"
 #include "nsCOMPtr.h"
 #include "nsIAsyncInputStream.h"
 #include "nsICloneableInputStream.h"
 #include "nsIIPCSerializableInputStream.h"
-#include "nsISeekableStream.h"
 #include "nsIInputStreamLength.h"
+#include "nsISeekableStream.h"
 
 namespace mozilla {
 
@@ -47,13 +44,22 @@ class SlicedInputStream final : public nsIAsyncInputStream,
   // than aStart bytes, reading from SlicedInputStream returns no data.  If
   // aInputStream contains more than aStart bytes, but fewer than aStart +
   // aLength bytes, reading from SlicedInputStream returns as many bytes as can
-  // be consumed from aInputStream after reading aLength bytes.
+  // be consumed from aInputStream after reading aStart bytes.
+  //
+  // It is safe to specify an arbitrarily large aLength (e.g. UINT64_MAX). Doing
+  // so is treated as allowing an arbitrary number of additional bytes following
+  // aStart.
   //
   // aInputStream should not be read from after constructing a
   // SlicedInputStream wrapper around it.
+  //
+  // If aExactLength is specified, SlicedInputStream will error out with
+  // `NS_BASE_STREAM_INCOMPLETE` if EOF or stream closure is encountered before
+  // exactly `aLength` bytes have been read.
 
   SlicedInputStream(already_AddRefed<nsIInputStream> aInputStream,
-                    uint64_t aStart, uint64_t aLength);
+                    uint64_t aStart, uint64_t aLength,
+                    bool aExactLength = false);
 
   // This CTOR is meant to be used just for IPC.
   SlicedInputStream();
@@ -63,7 +69,9 @@ class SlicedInputStream final : public nsIAsyncInputStream,
 
   void SetSourceStream(already_AddRefed<nsIInputStream> aInputStream);
 
-  uint64_t AdjustRange(uint64_t aRange);
+  uint64_t AdjustRange(uint64_t aRange) MOZ_REQUIRES(mMutex);
+
+  nsresult MaybeIncomplete(nsresult aRv) MOZ_REQUIRES(mMutex);
 
   nsCOMPtr<nsIInputStream> mInputStream;
 
@@ -78,9 +86,10 @@ class SlicedInputStream final : public nsIAsyncInputStream,
 
   uint64_t mStart;
   uint64_t mLength;
-  uint64_t mCurPos;
+  bool mExactLength;
+  uint64_t mCurPos MOZ_GUARDED_BY(mMutex);
 
-  bool mClosed;
+  bool mClosed MOZ_GUARDED_BY(mMutex);
 
   // These four are used for AsyncWait. They are protected by mutex because
   // touched on multiple threads.

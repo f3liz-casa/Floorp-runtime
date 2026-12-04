@@ -6,7 +6,7 @@
 ChromeUtils.defineESModuleGetters(this, {
   AboutNewTab: "resource:///modules/AboutNewTab.sys.mjs",
   NewTabUtils: "resource://gre/modules/NewTabUtils.sys.mjs",
-  TopSites: "resource:///modules/topsites/TopSites.sys.mjs",
+  TopSites: "moz-src:///browser/components/topsites/TopSites.sys.mjs",
 });
 
 const EN_US_TOPSITES =
@@ -161,7 +161,7 @@ add_task(async function topSitesTabSwitch() {
   });
   Assert.ok(gURLBar.view.isOpen, "UrlbarView should be open.");
   await UrlbarTestUtils.promiseSearchComplete(window);
-  await checkResults(window, UrlbarUtils.RESULT_TYPE.TAB_SWITCH);
+  await checkResults(window, UrlbarShared.RESULT_TYPE.TAB_SWITCH);
   await UrlbarTestUtils.promisePopupClose(window);
 
   info("Test in a private window, switch to tab should not be offered");
@@ -180,7 +180,7 @@ add_task(async function topSitesTabSwitch() {
 
   Assert.ok(urlbar.view.isOpen, "UrlbarView should be open.");
   await UrlbarTestUtils.promiseSearchComplete(privateWin);
-  await checkResults(privateWin, UrlbarUtils.RESULT_TYPE.URL);
+  await checkResults(privateWin, UrlbarShared.RESULT_TYPE.URL);
   await UrlbarTestUtils.promisePopupClose(privateWin);
   await BrowserTestUtils.closeWindow(privateWin);
 

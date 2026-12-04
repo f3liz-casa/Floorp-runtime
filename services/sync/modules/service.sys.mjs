@@ -56,19 +56,30 @@ import {
 import { Resource } from "resource://services-sync/resource.sys.mjs";
 import { EngineSynchronizer } from "resource://services-sync/stages/enginesync.sys.mjs";
 import { DeclinedEngines } from "resource://services-sync/stages/declined.sys.mjs";
+import { EngineSyncIDs } from "moz-src:///services/sync/modules/stages/syncids.sys.mjs";
 import { Status } from "resource://services-sync/status.sys.mjs";
 
 ChromeUtils.importESModule("resource://services-sync/telemetry.sys.mjs");
 import { Svc, Utils } from "resource://services-sync/util.sys.mjs";
 
 import { getFxAccountsSingleton } from "resource://gre/modules/FxAccounts.sys.mjs";
+import {
+  PREF_LAST_FXA_USER_UID,
+  SCOPE_APP_SYNC,
+} from "resource://gre/modules/FxAccountsCommon.sys.mjs";
+import { WeaveService } from "moz-src:///services/sync/Weave.sys.mjs";
 
 const fxAccounts = getFxAccountsSingleton();
 
 function getEngineModules() {
   let result = {
     Addons: { module: "addons.sys.mjs", symbol: "AddonsEngine" },
-    Password: { module: "passwords.sys.mjs", symbol: "PasswordEngine" },
+    Passwords: {
+      module: "passwords.sys.mjs",
+      controllingPref: "signon.storage.rust.active",
+      whenTrue: "RustPasswordEngine",
+      whenFalse: "PasswordEngine",
+    },
     Prefs: { module: "prefs.sys.mjs", symbol: "PrefsEngine" },
   };
   if (AppConstants.MOZ_APP_NAME != "thunderbird") {
@@ -83,13 +94,18 @@ function getEngineModules() {
   if (Svc.PrefBranch.getBoolPref("engine.addresses.available", false)) {
     result.Addresses = {
       module: "resource://autofill/FormAutofillSync.sys.mjs",
-      symbol: "AddressesEngine",
+      controllingPref: "extensions.formautofill.addresses.storage.rust.active",
+      whenTrue: "BridgedAddressesEngine",
+      whenFalse: "AddressesEngine",
     };
   }
   if (Svc.PrefBranch.getBoolPref("engine.creditcards.available", false)) {
     result.CreditCards = {
       module: "resource://autofill/FormAutofillSync.sys.mjs",
-      symbol: "CreditCardsEngine",
+      controllingPref:
+        "extensions.formautofill.creditCards.storage.rust.active",
+      whenTrue: "BridgedCreditCardsEngine",
+      whenFalse: "CreditCardsEngine",
     };
   }
   result["Extension-Storage"] = {
@@ -102,6 +118,11 @@ function getEngineModules() {
 }
 
 const lazy = {};
+
+const ACCOUNT_CHOICES_PREF = "perDeviceEngineChoices.accountChoices";
+// Engine choices are per device, so we save them for the last
+// signed in user upon signing out
+const SAVED_CHOICES_PREF = "perDeviceEngineChoices.saved";
 
 // A unique identifier for this browser session. Used for logging so
 // we can easily see whether 2 logs are in the same browser session or
@@ -123,6 +144,7 @@ Sync11Service.prototype = {
   infoURL: null,
   storageURL: null,
   metaURL: null,
+  syncIDsURL: null,
   cryptoKeyURL: null,
   // The cluster URL comes via the identity object, which in the FxA
   // world is ebbedded in the token returned from the token server.
@@ -185,6 +207,7 @@ Sync11Service.prototype = {
       this.infoURL = undefined;
       this.storageURL = undefined;
       this.metaURL = undefined;
+      this.syncIDsURL = undefined;
       this.cryptoKeysURL = undefined;
       return;
     }
@@ -197,6 +220,7 @@ Sync11Service.prototype = {
     this.infoURL = this.userBaseURL + "info/collections";
     this.storageURL = this.userBaseURL + "storage/";
     this.metaURL = this.storageURL + "meta/global";
+    this.syncIDsURL = this.storageURL + "meta/syncids";
     this.cryptoKeysURL = this.storageURL + CRYPTO_COLLECTION + "/" + KEYS_WBO;
   },
 
@@ -359,6 +383,7 @@ Sync11Service.prototype = {
     this._log.info("Loading Weave " + WEAVE_VERSION);
 
     this.recordManager = new RecordManager(this);
+    this.engineSyncIDs = new EngineSyncIDs(this);
 
     this.enabled = true;
 
@@ -400,12 +425,9 @@ Sync11Service.prototype = {
     CommonUtils.nextTick(() => {
       this.status.ready = true;
 
-      // UI code uses the flag on the XPCOM service so it doesn't have
+      // UI code uses the flag on the service so it doesn't have
       // to load a bunch of modules.
-      let xps = Cc["@mozilla.org/weave/service;1"].getService(
-        Ci.nsISupports
-      ).wrappedJSObject;
-      xps.ready = true;
+      WeaveService.ready = true;
 
       Svc.Obs.notify("weave:service:ready");
     });
@@ -526,6 +548,11 @@ Sync11Service.prototype = {
       this._log.info("Meta record is null, aborting engine state update.");
       return;
     }
+    if (Weave.perDeviceEngineChoices) {
+      // Show the choices the first sync will apply.
+      this.maybeUpdateEngineState(meta);
+      return;
+    }
     const declinedEngines = meta.payload.declined;
     const allEngines = this.engineManager.getAll().map(e => e.name);
     // We don't want our observer of the enabled prefs to treat the change as
@@ -540,6 +567,134 @@ Sync11Service.prototype = {
       }
     } finally {
       this._ignorePrefObserver = false;
+    }
+  },
+
+  /**
+   * Inherit the account's choices on the first sync after sign-in, as a
+   * legacy client would.
+   *
+   * @param {WBORecord} meta the already-fetched meta/global.
+   */
+  maybeUpdateEngineState(meta) {
+    // Set once a sync completes, and cleared on disconnect.
+    if (Svc.PrefBranch.getStringPref("lastSync", "")) {
+      Svc.PrefBranch.clearUserPref(SAVED_CHOICES_PREF);
+      return;
+    }
+
+    const { engines, declined } = meta.isNew ? {} : meta.payload;
+    const saved = this._savedEngineChoices();
+    if (!saved) {
+      // Another account's, or unusable.
+      Svc.PrefBranch.clearUserPref(SAVED_CHOICES_PREF);
+    }
+    const { enabled, disabled } = saved ?? {
+      enabled: engines ? Object.keys(engines) : [],
+      disabled: Array.isArray(declined) ? declined : [],
+    };
+
+    this._log.info("Applying initial account choices", { enabled, disabled });
+    // Account choices aren't local user changes.
+    this._ignorePrefObserver = true;
+    try {
+      // Local changes made since sign-in win, as they do for legacy clients.
+      const all = this.engineManager
+        .getAll()
+        .filter(
+          e =>
+            !Svc.PrefBranch.getBoolPref(
+              "engineStatusChanged." + e.prefName,
+              false
+            )
+        );
+      for (const engine of all) {
+        if (enabled.includes(engine.name)) {
+          engine.enabled = true;
+        }
+      }
+      // Declines win, including over engines that share a pref.
+      for (const engine of all) {
+        if (disabled.includes(engine.name)) {
+          engine.enabled = false;
+        }
+      }
+    } finally {
+      this._ignorePrefObserver = false;
+    }
+  },
+
+  /**
+   * @returns {?{enabled: string[], disabled: string[]}} the engines this
+   *   device had enabled and disabled when it signed out, if the same account
+   *   has signed back in.
+   */
+  _savedEngineChoices() {
+    let saved;
+    try {
+      saved = JSON.parse(Svc.PrefBranch.getStringPref(SAVED_CHOICES_PREF, ""));
+    } catch {}
+    // FxA sets this to the new account's hash on sign-in, before Sync starts.
+    if (
+      saved?.uid !== Services.prefs.getStringPref(PREF_LAST_FXA_USER_UID, "") ||
+      !Array.isArray(saved.enabled) ||
+      !Array.isArray(saved.disabled)
+    ) {
+      return null;
+    }
+    this._log.info("Restoring this device's choices from before sign-out");
+    return saved;
+  },
+
+  _engineChoicesToSave() {
+    const uid = Services.prefs.getStringPref(PREF_LAST_FXA_USER_UID, "");
+    if (!Weave.perDeviceEngineChoices || !uid) {
+      return null;
+    }
+    const all = this.engineManager.getAll();
+    return JSON.stringify({
+      uid,
+      enabled: all.filter(e => e.enabled).map(e => e.name),
+      disabled: all.filter(e => !e.enabled).map(e => e.name),
+    });
+  },
+
+  /**
+   * Remember the account's choices, which only legacy clients maintain, so a
+   * meta/global we recreate after a server wipe doesn't change theirs.
+   *
+   * @param {WBORecord} meta the already-fetched meta/global.
+   */
+  rememberAccountChoices(meta) {
+    let { engines, declined } = meta.payload;
+    if (meta.isNew || !engines || typeof engines != "object") {
+      return;
+    }
+    let versions = {};
+    for (let name of Object.keys(engines)) {
+      let version = engines[name]?.version;
+      if (Number.isInteger(version)) {
+        versions[name] = version;
+      }
+    }
+    Svc.PrefBranch.setStringPref(
+      ACCOUNT_CHOICES_PREF,
+      JSON.stringify({
+        engines: versions,
+        declined: Array.isArray(declined) ? declined : [],
+      })
+    );
+  },
+
+  /**
+   * @returns {?{engines: {[name: string]: number}, declined: string[]}} the
+   *   choices saved by `rememberAccountChoices`, if any.
+   */
+  lastAccountChoices() {
+    try {
+      return JSON.parse(Svc.PrefBranch.getStringPref(ACCOUNT_CHOICES_PREF, ""));
+    } catch {
+      return null;
     }
   },
 
@@ -577,13 +732,14 @@ Sync11Service.prototype = {
           });
         }
         break;
-      case "weave:service:setup-complete":
+      case "weave:service:setup-complete": {
         let status = this._checkSetup();
         if (status != STATUS_DISABLED && status != CLIENT_NOT_CONFIGURED) {
           this._startTracking();
         }
         break;
-      case "nsPref:changed":
+      }
+      case "nsPref:changed": {
         if (this._ignorePrefObserver) {
           return;
         }
@@ -595,6 +751,7 @@ Sync11Service.prototype = {
         }
         this._handleEngineStatusChanged(engine);
         break;
+      }
       case "weave:service:sync:finish":
         if (this._queuedSyncReason) {
           this.sync({ why: this._queuedSyncReason });
@@ -794,7 +951,8 @@ Sync11Service.prototype = {
         "No config or incomplete config in getMaxRecordPayloadSize." +
           " Are we running tests?"
       );
-      return 256 * 1024;
+      // should stay in sync with MAX_PAYLOAD_SIZE in the Rust tabs engine.
+      return 2 * 1024 * 1024;
     }
     let payloadMax = config.max_record_payload_bytes;
     if (config.max_post_bytes && payloadMax <= config.max_post_bytes) {
@@ -974,6 +1132,12 @@ Sync11Service.prototype = {
     if (!user) {
       throw new Error("No FxA user is signed in");
     }
+    // Check if the user has sync keys. With OAuth-based authentication,
+    // keys cannot be fetched on demand - they must exist locally.
+    let hasKeys = await fxAccounts.keys.hasKeysForScope(SCOPE_APP_SYNC);
+    if (!hasKeys) {
+      throw new Error("User does not have sync keys");
+    }
     this._log.info("Configuring sync with current FxA user");
     Svc.PrefBranch.setStringPref("username", user.email);
     Svc.Obs.notify("weave:connected");
@@ -982,6 +1146,9 @@ Sync11Service.prototype = {
   // resets/turns-off sync.
   async startOver() {
     this._log.trace("Invoking Service.startOver.");
+    // Without a completed sync, keep any choices saved by an earlier sign-out.
+    const hasSynced = !!Svc.PrefBranch.getStringPref("lastSync", "");
+    const choicesToSave = hasSynced && this._engineChoicesToSave();
     await this._stopTracking();
     this.status.resetSync();
 
@@ -1014,7 +1181,12 @@ Sync11Service.prototype = {
     // Reset Weave prefs.
     this._ignorePrefObserver = true;
     for (const pref of Svc.PrefBranch.getChildList("")) {
-      Svc.PrefBranch.clearUserPref(pref);
+      if (pref != SAVED_CHOICES_PREF || hasSynced) {
+        Svc.PrefBranch.clearUserPref(pref);
+      }
+    }
+    if (choicesToSave) {
+      Svc.PrefBranch.setStringPref(SAVED_CHOICES_PREF, choicesToSave);
     }
     this._ignorePrefObserver = false;
     this.clusterURL = null;
@@ -1136,6 +1308,8 @@ Sync11Service.prototype = {
       );
 
       this.recordManager.del(this.metaURL);
+      // meta/syncids is in the same collection.
+      this.engineSyncIDs.clearCache();
 
       // ... fetch the current record from the server, and COPY THE FLAGS.
       let newMeta = await this.recordManager.get(this.metaURL);
@@ -1330,9 +1504,9 @@ Sync11Service.prototype = {
    * Perform a full sync (or of the given engines). While a sync is in progress,
    * this call is ignored; to guarantee a follow-up you must call queueSync().
    *
-   * @param {Object} options
-   * @param {Array<String>} [options.engines] — names of engines to sync
-   * @param {String} [options.why] — reason for the sync
+   * @param {object} options
+   * @param {Array<string>} [options.engines] — names of engines to sync
+   * @param {string} [options.why] — reason for the sync
    * @returns {Promise<void>}
    */
   async sync({ engines, why } = {}) {
@@ -1385,7 +1559,7 @@ Sync11Service.prototype = {
   /**
    * Kick off a sync after the current one finishes, or immediately if idle.
    *
-   * @param {String} why — reason for calling the sync
+   * @param {string} why — reason for calling the sync
    */
   queueSync(why) {
     if (this._locked) {
@@ -1426,13 +1600,32 @@ Sync11Service.prototype = {
 
   /**
    * Upload a fresh meta/global record
+   *
    * @throws the response object if the upload request was not a success
    */
   async _uploadNewMetaGlobal() {
     let meta = new WBORecord("meta", "global");
     meta.payload.syncID = this.syncID;
     meta.payload.storageVersion = STORAGE_VERSION;
-    meta.payload.declined = this.engineManager.getDeclined();
+    let choices = Weave.perDeviceEngineChoices && this.lastAccountChoices();
+    if (choices) {
+      meta.payload.engines = Object.fromEntries(
+        Object.entries(choices.engines).map(([name, version]) => [
+          name,
+          { version, syncID: Utils.makeGUID() },
+        ])
+      );
+      meta.payload.declined = choices.declined;
+    } else if (Weave.perDeviceEngineChoices) {
+      // A record without one makes Application Services clients enable
+      // everything.
+      meta.payload.declined = this.engineManager
+        .getAll()
+        .filter(e => !e.enabled)
+        .map(e => e.name);
+    } else {
+      meta.payload.declined = this.engineManager.getDeclined();
+    }
     meta.modified = 0;
     meta.isNew = true;
 
@@ -1441,6 +1634,7 @@ Sync11Service.prototype = {
 
   /**
    * Upload meta/global, throwing the response on failure
+   *
    * @param {WBORecord} meta meta/global record
    * @throws the response object if the request was not a success
    */
@@ -1460,8 +1654,9 @@ Sync11Service.prototype = {
 
   /**
    * Upload crypto/keys
+   *
    * @param {WBORecord} cryptoKeys crypto/keys record
-   * @param {Number} lastModified known last modified timestamp (in decimal seconds),
+   * @param {number} lastModified known last modified timestamp (in decimal seconds),
    *                 will be used to set the X-If-Unmodified-Since header
    */
   async _uploadCryptoKeys(cryptoKeys, lastModified) {
@@ -1619,6 +1814,7 @@ Sync11Service.prototype = {
       // Pretend we've never synced to the server and drop cached data
       this.syncID = "";
       this.recordManager.clearCache();
+      this.engineSyncIDs.clearCache();
     })();
   },
 
@@ -1646,10 +1842,6 @@ Sync11Service.prototype = {
         await engine.resetClient();
       }
     })();
-  },
-
-  recordTelemetryEvent(object, method, value, extra = undefined) {
-    Svc.Obs.notify("weave:telemetry:event", { object, method, value, extra });
   },
 };
 

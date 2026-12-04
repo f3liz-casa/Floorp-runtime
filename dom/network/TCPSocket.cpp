@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this file,
  * You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -11,6 +9,7 @@
 #include "TCPSocketParent.h"
 #include "mozilla/BasePrincipal.h"
 #include "mozilla/ErrorResult.h"
+#include "mozilla/StaticPrefs_dom.h"
 #include "mozilla/SyncRunnable.h"
 #include "mozilla/dom/RootedDictionary.h"
 #include "mozilla/dom/ScriptSettings.h"
@@ -40,11 +39,14 @@
 #include "nsISocketTransportService.h"
 #include "nsISupportsPrimitives.h"
 #include "nsITLSSocketControl.h"
+#include "nsITlsHandshakeListener.h"
 #include "nsITransport.h"
 #include "nsIURIMutator.h"
 #include "nsNetCID.h"
 #include "nsNetUtil.h"
+#include "nsProxyRelease.h"
 #include "nsServiceManagerUtils.h"
+#include "nsStreamUtils.h"
 #include "nsString.h"
 #include "nsStringStream.h"
 #include "secerr.h"
@@ -141,13 +143,15 @@ NS_INTERFACE_MAP_BEGIN_CYCLE_COLLECTION(TCPSocket)
 NS_INTERFACE_MAP_END_INHERITING(DOMEventTargetHelper)
 
 TCPSocket::TCPSocket(nsIGlobalObject* aGlobal, const nsAString& aHost,
-                     uint16_t aPort, bool aSsl, bool aUseArrayBuffers)
+                     uint16_t aPort, bool aSsl, bool aUseArrayBuffers,
+                     uint32_t aConnectionFlags)
     : DOMEventTargetHelper(aGlobal),
       mReadyState(TCPReadyState::Closed),
       mUseArrayBuffers(aUseArrayBuffers),
       mHost(aHost),
       mPort(aPort),
       mSsl(aSsl),
+      mConnectionFlags(aConnectionFlags),
       mAsyncCopierActive(false),
       mWaitingForDrain(false),
       mInnerWindowID(0),
@@ -183,9 +187,9 @@ nsresult TCPSocket::CreateStream() {
                                     getter_AddRefs(mSocketOutputStream));
   NS_ENSURE_SUCCESS(rv, rv);
 
-  // If the other side is not listening, we will
-  // get an onInputStreamReady callback where available
-  // raises to indicate the connection was refused.
+  // If the other side is not listening, or some other connection error
+  // occurred, we will get an onInputStreamReady callback where available raises
+  // to indicate the connection was refused.
   nsCOMPtr<nsIAsyncInputStream> asyncStream =
       do_QueryInterface(mSocketInputStream);
   NS_ENSURE_TRUE(asyncStream, NS_ERROR_NOT_AVAILABLE);
@@ -241,7 +245,7 @@ nsresult TCPSocket::Init(nsIProxyInfo* aProxyInfo) {
     mReadyState = TCPReadyState::Connecting;
 
     nsCOMPtr<nsISerialEventTarget> target;
-    if (nsCOMPtr<nsIGlobalObject> global = GetOwnerGlobal()) {
+    if (nsCOMPtr<nsIGlobalObject> global = GetRelevantGlobal()) {
       target = global->SerialEventTarget();
     }
     mSocketBridgeChild = new TCPSocketChild(mHost, mPort, target);
@@ -263,6 +267,13 @@ nsresult TCPSocket::Init(nsIProxyInfo* aProxyInfo) {
       sts->CreateTransport(socketTypes, NS_ConvertUTF16toUTF8(mHost), mPort,
                            aProxyInfo, nullptr, getter_AddRefs(transport));
   NS_ENSURE_SUCCESS(rv, rv);
+
+  // Must happen before InitWithUnconnectedTransport, which opens the streams
+  // and thereby dispatches the connect to the socket thread.
+  if (mConnectionFlags) {
+    rv = transport->SetConnectionFlags(mConnectionFlags);
+    NS_ENSURE_SUCCESS(rv, rv);
+  }
 
   return InitWithUnconnectedTransport(transport);
 }
@@ -405,8 +416,8 @@ void TCPSocket::NotifyCopyComplete(nsresult aStatus) {
   CalculateBufferedAmount();
 
   if (mSocketBridgeParent && mSocketBridgeParent->IPCOpen()) {
-    mozilla::Unused << mSocketBridgeParent->SendUpdateBufferedAmount(
-        BufferedAmount(), mTrackingNumber);
+    (void)mSocketBridgeParent->SendUpdateBufferedAmount(BufferedAmount(),
+                                                        mTrackingNumber);
   }
 
   if (NS_FAILED(aStatus)) {
@@ -468,18 +479,38 @@ void TCPSocket::ActivateTLS() {
 
   if (alreadyOnSTST) {
     ActivateTLSHelper();
-    return;
+  } else {
+    // Since we use mozilla::SyncRunnable::DispatchToThread, it is unnecessary
+    // to AddRef/Release TCPSocket in CallActivateTLS.
+    auto CallActivateTLS = [&self = *this]() mutable {
+      self.ActivateTLSHelper();
+    };
+    mozilla::SyncRunnable::DispatchToThread(
+        socketThread,
+        NS_NewRunnableFunction("TCPSocket::UpgradeToSecure->ActivateTLSHelper",
+                               CallActivateTLS));
   }
 
-  // Since we use mozilla::SyncRunnable::DispatchToThread, it is unnecessary to
-  // AddRef/Release TCPSocket in CallActivateTLS.
-  auto CallActivateTLS = [&self = *this]() mutable {
-    self.ActivateTLSHelper();
-  };
-  mozilla::SyncRunnable::DispatchToThread(
-      socketThread,
-      NS_NewRunnableFunction("TCPSocket::UpgradeToSecure->ActivateTLSHelper",
-                             CallActivateTLS));
+  // Data buffered before TLS was enabled was received in plaintext, and must
+  // not be delivered as if it had been received over TLS.
+  DiscardPendingInput();
+}
+
+void TCPSocket::DiscardPendingInput() {
+  if (!mSocketInputStream) {
+    return;
+  }
+  uint64_t available = 0;
+  while (NS_SUCCEEDED(mSocketInputStream->Available(&available)) &&
+         available > 0) {
+    uint32_t read = 0;
+    nsresult rv = mSocketInputStream->ReadSegments(
+        NS_DiscardSegment, nullptr,
+        uint32_t(std::min<uint64_t>(available, UINT32_MAX)), &read);
+    if (NS_FAILED(rv) || !read) {
+      break;
+    }
+  }
 }
 
 void TCPSocket::ActivateTLSHelper() {
@@ -522,7 +553,7 @@ TCPSocket::FireEvent(const nsAString& aType) {
   }
 
   AutoJSAPI api;
-  if (NS_WARN_IF(!api.Init(GetOwnerGlobal()))) {
+  if (NS_WARN_IF(!api.Init(GetRelevantGlobal()))) {
     return NS_ERROR_FAILURE;
   }
   JS::Rooted<JS::Value> val(api.cx());
@@ -533,7 +564,7 @@ NS_IMETHODIMP
 TCPSocket::FireDataArrayEvent(const nsAString& aType,
                               const nsTArray<uint8_t>& buffer) {
   AutoJSAPI api;
-  if (NS_WARN_IF(!api.Init(GetOwnerGlobal()))) {
+  if (NS_WARN_IF(!api.Init(GetRelevantGlobal()))) {
     return NS_ERROR_FAILURE;
   }
   JSContext* cx = api.cx();
@@ -550,7 +581,7 @@ NS_IMETHODIMP
 TCPSocket::FireDataStringEvent(const nsAString& aType,
                                const nsACString& aString) {
   AutoJSAPI api;
-  if (NS_WARN_IF(!api.Init(GetOwnerGlobal()))) {
+  if (NS_WARN_IF(!api.Init(GetRelevantGlobal()))) {
     return NS_ERROR_FAILURE;
   }
   JSContext* cx = api.cx();
@@ -731,7 +762,7 @@ nsresult TCPSocket::MaybeReportErrorAndCloseIfOpen(nsresult status) {
       }
     }
 
-    Unused << NS_WARN_IF(NS_FAILED(FireErrorEvent(errName, errorType, status)));
+    (void)NS_WARN_IF(NS_FAILED(FireErrorEvent(errName, errorType, status)));
   }
 
   return FireEvent(u"close"_ns);
@@ -752,6 +783,10 @@ void TCPSocket::CloseHelper(bool waitForUnsentData) {
   if (mProxyRequest) {
     mProxyRequest->Cancel(NS_BINDING_ABORTED);
     mProxyRequest = nullptr;
+  }
+
+  if (mSsl) {
+    ClearHandshakeCallbackListener();
   }
 
   if (mSocketBridgeChild) {
@@ -916,13 +951,16 @@ already_AddRefed<TCPSocket> TCPSocket::Constructor(
   nsCOMPtr<nsIGlobalObject> global = do_QueryInterface(aGlobal.GetAsSupports());
   RefPtr<TCPSocket> socket =
       new TCPSocket(global, aHost, aPort, aOptions.mUseSecureTransport,
-                    aOptions.mBinaryType == TCPSocketBinaryType::Arraybuffer);
+                    aOptions.mBinaryType == TCPSocketBinaryType::Arraybuffer,
+                    aOptions.mConnectionFlags);
   socket->ResolveProxy();
 
   return socket.forget();
 }
 
 nsresult TCPSocket::ResolveProxy() {
+  mReadyState = TCPReadyState::Connecting;
+
   nsresult rv;
   nsCOMPtr<nsIProtocolProxyService> pps =
       do_GetService(NS_PROTOCOLPROXYSERVICE_CONTRACTID, &rv);
@@ -938,10 +976,11 @@ nsresult TCPSocket::ResolveProxy() {
     return NS_ERROR_OUT_OF_MEMORY;
   }
   if (maybeIPv6) spec.Append(']');
-  rv = NS_MutateURI(NS_STANDARDURLMUTATOR_CONTRACTID)
-           .SetSpec(spec)
-           .SetPort(mPort)
-           .Finalize(uri);
+  rv = NS_NewURI(getter_AddRefs(uri), spec);
+  if (NS_WARN_IF(NS_FAILED(rv))) {
+    return rv;
+  }
+  rv = NS_MutateURI(uri).SetPort(mPort).Finalize(uri);
   if (NS_WARN_IF(NS_FAILED(rv))) {
     return rv;
   }
@@ -1014,6 +1053,20 @@ TCPSocket::OnTransportStatus(nsITransport* aTransport, nsresult aStatus,
     return NS_OK;
   }
 
+  // STATUS_CONNECTED_TO is delivered asynchronously, so the socket may already
+  // have been closed. Registering the handshake listener or going to "open"
+  // now would undo CloseHelper().
+  if (mReadyState != TCPReadyState::Connecting) {
+    return NS_OK;
+  }
+
+  if (mSsl) {
+    // The TCP handshake is done, but the TLS handshake is still in flight.
+    // Wait for HandshakeDone() before reporting "open".
+    RegisterHandshakeCallbackListener();
+    return NS_OK;
+  }
+
   mReadyState = TCPReadyState::Open;
   nsresult rv = CreateInputStreamPump();
   NS_ENSURE_SUCCESS(rv, rv);
@@ -1022,14 +1075,122 @@ TCPSocket::OnTransportStatus(nsITransport* aTransport, nsresult aStatus,
   return NS_OK;
 }
 
+namespace {
+// nsITLSSocketControl's handshake-completion listener must live on the
+// socket thread, but TCPSocket is cycle-collected and may only be refcounted
+// on the main thread. This proxy bridges the two.
+class TCPSocketTlsHandshakeListener final
+    : public nsITlsHandshakeCallbackListener {
+ public:
+  explicit TCPSocketTlsHandshakeListener(TCPSocket* aSocket)
+      : mSocket(new nsMainThreadPtrHolder<TCPSocket>(
+            "TCPSocketTlsHandshakeListener::mSocket", aSocket)) {}
+
+  NS_DECL_THREADSAFE_ISUPPORTS
+  NS_DECL_NSITLSHANDSHAKECALLBACKLISTENER
+
+ private:
+  ~TCPSocketTlsHandshakeListener() = default;
+
+  nsMainThreadPtrHandle<TCPSocket> mSocket;
+};
+
+NS_IMPL_ISUPPORTS(TCPSocketTlsHandshakeListener,
+                  nsITlsHandshakeCallbackListener)
+
+NS_IMETHODIMP
+TCPSocketTlsHandshakeListener::HandshakeDone() {
+  // Called on the socket thread; dispatch the rest to the main thread.
+  nsCOMPtr<nsISerialEventTarget> mainTarget =
+      mozilla::GetMainThreadSerialEventTarget();
+  mainTarget->Dispatch(NS_NewRunnableFunction(
+      "TCPSocketTlsHandshakeListener::HandshakeDone",
+      [socket = mSocket]() { socket->HandshakeDoneOnMainThread(); }));
+  return NS_OK;
+}
+
+NS_IMETHODIMP
+TCPSocketTlsHandshakeListener::CertVerificationDone() { return NS_OK; }
+
+NS_IMETHODIMP
+TCPSocketTlsHandshakeListener::ClientAuthCertificateRequested() {
+  return NS_OK;
+}
+
+NS_IMETHODIMP
+TCPSocketTlsHandshakeListener::ClientAuthCertificateSelected() { return NS_OK; }
+}  // namespace
+
+void TCPSocket::RegisterHandshakeCallbackListener() {
+  nsCOMPtr<nsITLSSocketControl> tlsSocketControl;
+  mTransport->GetTlsSocketControl(getter_AddRefs(tlsSocketControl));
+  if (!tlsSocketControl) {
+    return;
+  }
+
+  nsresult rv;
+  nsCOMPtr<nsIEventTarget> socketThread =
+      do_GetService(NS_SOCKETTRANSPORTSERVICE_CONTRACTID, &rv);
+  if (NS_FAILED(rv)) {
+    return;
+  }
+
+  RefPtr<TCPSocketTlsHandshakeListener> listener =
+      new TCPSocketTlsHandshakeListener(this);
+
+  socketThread->Dispatch(
+      NS_NewRunnableFunction("TCPSocket::RegisterHandshakeCallbackListener",
+                             [listener, tlsSocketControl]() {
+                               tlsSocketControl->SetHandshakeCallbackListener(
+                                   listener);
+                             }),
+      NS_DISPATCH_NORMAL);
+}
+
+void TCPSocket::ClearHandshakeCallbackListener() {
+  if (!mTransport) {
+    return;
+  }
+
+  nsCOMPtr<nsITLSSocketControl> tlsSocketControl;
+  mTransport->GetTlsSocketControl(getter_AddRefs(tlsSocketControl));
+  if (!tlsSocketControl) {
+    return;
+  }
+
+  nsresult rv;
+  nsCOMPtr<nsIEventTarget> socketThread =
+      do_GetService(NS_SOCKETTRANSPORTSERVICE_CONTRACTID, &rv);
+  if (NS_FAILED(rv)) {
+    return;
+  }
+
+  socketThread->Dispatch(
+      NS_NewRunnableFunction("TCPSocket::ClearHandshakeCallbackListener",
+                             [tlsSocketControl]() {
+                               tlsSocketControl->SetHandshakeCallbackListener(
+                                   nullptr);
+                             }),
+      NS_DISPATCH_NORMAL);
+}
+
+void TCPSocket::HandshakeDoneOnMainThread() {
+  if (mReadyState != TCPReadyState::Connecting) {
+    return;
+  }
+
+  mReadyState = TCPReadyState::Open;
+  nsresult rv = CreateInputStreamPump();
+  NS_ENSURE_SUCCESS_VOID(rv);
+  FireEvent(u"open"_ns);
+}
+
 NS_IMETHODIMP
 TCPSocket::OnInputStreamReady(nsIAsyncInputStream* aStream) {
-  // Only used for detecting if the connection was refused.
-
   uint64_t dummy;
   nsresult rv = aStream->Available(&dummy);
   if (NS_FAILED(rv)) {
-    MaybeReportErrorAndCloseIfOpen(NS_ERROR_CONNECTION_REFUSED);
+    MaybeReportErrorAndCloseIfOpen(rv);
   }
   return NS_OK;
 }
@@ -1040,6 +1201,12 @@ TCPSocket::OnStartRequest(nsIRequest* aRequest) { return NS_OK; }
 NS_IMETHODIMP
 TCPSocket::OnDataAvailable(nsIRequest* aRequest, nsIInputStream* aStream,
                            uint64_t aOffset, uint32_t aCount) {
+  if (mWaitingForStartTLS) {
+    // Received in plaintext after TLS was requested but before it was enabled.
+    uint32_t read;
+    return aStream->ReadSegments(NS_DiscardSegment, nullptr, aCount, &read);
+  }
+
   if (mUseArrayBuffers) {
     nsTArray<uint8_t> buffer;
     buffer.SetCapacity(aCount);
@@ -1056,7 +1223,7 @@ TCPSocket::OnDataAvailable(nsIRequest* aRequest, nsIInputStream* aStream,
     }
 
     AutoJSAPI api;
-    if (!api.Init(GetOwnerGlobal())) {
+    if (!api.Init(GetRelevantGlobal())) {
       return NS_ERROR_FAILURE;
     }
     JSContext* cx = api.cx();
@@ -1079,7 +1246,7 @@ TCPSocket::OnDataAvailable(nsIRequest* aRequest, nsIInputStream* aStream,
   }
 
   AutoJSAPI api;
-  if (!api.Init(GetOwnerGlobal())) {
+  if (!api.Init(GetRelevantGlobal())) {
     return NS_ERROR_FAILURE;
   }
   JSContext* cx = api.cx();
@@ -1164,6 +1331,10 @@ TCPSocket::Observe(nsISupports* aSubject, const char* aTopic,
 
 /* static */
 bool TCPSocket::ShouldTCPSocketExist(JSContext* aCx, JSObject* aGlobal) {
+  if (XRE_IsContentProcess() &&
+      !StaticPrefs::dom_tcpsocket_in_child_enabled()) {
+    return false;
+  }
   JS::Rooted<JSObject*> global(aCx, aGlobal);
   return nsContentUtils::ObjectPrincipal(global)->IsSystemPrincipal();
 }

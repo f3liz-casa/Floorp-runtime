@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -10,6 +8,7 @@
 // Keep others in (case-insensitive) order:
 #include "AutoReferenceChainGuard.h"
 #include "ImgDrawResult.h"
+#include "gfx2DGlue.h"
 #include "gfxContext.h"
 #include "mozilla/PresShell.h"
 #include "mozilla/SVGGeometryFrame.h"
@@ -28,8 +27,7 @@ using namespace mozilla::image;
 
 nsIFrame* NS_NewSVGClipPathFrame(mozilla::PresShell* aPresShell,
                                  mozilla::ComputedStyle* aStyle) {
-  return new (aPresShell)
-      mozilla::SVGClipPathFrame(aStyle, aPresShell->GetPresContext());
+  return new mozilla::SVGClipPathFrame(aStyle, aPresShell->GetPresContext());
 }
 
 namespace mozilla {
@@ -98,23 +96,24 @@ static void ComposeExtraMask(DrawTarget* aTarget, SourceSurface* aExtraMask) {
 void SVGClipPathFrame::PaintChildren(gfxContext& aMaskContext,
                                      nsIFrame* aClippedFrame,
                                      const gfxMatrix& aMatrix) {
-  // Check if this clipPath is itself clipped by another clipPath:
-  SVGClipPathFrame* clipPathThatClipsClipPath;
-  // XXX check return value?
-  SVGObserverUtils::GetAndObserveClipPath(this, &clipPathThatClipsClipPath);
   SVGUtils::MaskUsage maskUsage = SVGUtils::DetermineMaskUsage(this, true);
-
   gfxGroupForBlendAutoSaveRestore autoGroupForBlend(&aMaskContext);
+
   if (maskUsage.ShouldApplyClipPath()) {
+    SVGClipPathFrame* clipPathThatClipsClipPath;
+    // Check if this clipPath is itself clipped by another clipPath:
+    SVGObserverUtils::GetAndObserveClipPath(this, &clipPathThatClipsClipPath);
     clipPathThatClipsClipPath->ApplyClipPath(aMaskContext, aClippedFrame,
                                              aMatrix);
   } else if (maskUsage.ShouldGenerateClipMaskLayer()) {
+    SVGClipPathFrame* clipPathThatClipsClipPath;
+    // Check if this clipPath is itself clipped by another clipPath:
+    SVGObserverUtils::GetAndObserveClipPath(this, &clipPathThatClipsClipPath);
     RefPtr<SourceSurface> maskSurface = clipPathThatClipsClipPath->GetClipMask(
         aMaskContext, aClippedFrame, aMatrix);
     // We want the mask to be untransformed so use the inverse of the current
     // transform as the maskTransform to compensate.
-    Matrix maskTransform = aMaskContext.CurrentMatrix();
-    maskTransform.Invert();
+    Matrix maskTransform = aMaskContext.CurrentMatrix().Inverse();
     autoGroupForBlend.PushGroupForBlendBack(gfxContentType::ALPHA, 1.0f,
                                             maskSurface, maskTransform);
   }
@@ -172,14 +171,14 @@ void SVGClipPathFrame::PaintFrameIntoMask(nsIFrame* aFrame,
   }
 
   // The CTM of each frame referencing us can be different.
-  frame->NotifySVGChanged(ISVGDisplayableFrame::TRANSFORM_CHANGED);
+  frame->NotifySVGChanged(ISVGDisplayableFrame::ChangeFlag::TransformChanged);
 
   // Children of this clipPath may themselves be clipped.
   SVGClipPathFrame* clipPathThatClipsChild;
   // XXX check return value?
   if (SVGObserverUtils::GetAndObserveClipPath(aFrame,
                                               &clipPathThatClipsChild) ==
-      SVGObserverUtils::eHasRefsSomeInvalid) {
+      SVGObserverUtils::ReferenceState::HasRefsSomeInvalid) {
     return;
   }
 
@@ -196,8 +195,7 @@ void SVGClipPathFrame::PaintFrameIntoMask(nsIFrame* aFrame,
 
     // We want the mask to be untransformed so use the inverse of the current
     // transform as the maskTransform to compensate.
-    Matrix maskTransform = aTarget.CurrentMatrix();
-    maskTransform.Invert();
+    Matrix maskTransform = aTarget.CurrentMatrix().Inverse();
     autoGroupForBlend.PushGroupForBlendBack(gfxContentType::ALPHA, 1.0f,
                                             maskSurface, maskTransform);
   }
@@ -300,7 +298,7 @@ bool SVGClipPathFrame::PointIsInsideClipPath(nsIFrame* aClippedFrame,
 bool SVGClipPathFrame::IsTrivial(nsIFrame** aSingleChild) {
   // If the clip path is clipped then it's non-trivial
   if (SVGObserverUtils::GetAndObserveClipPath(this, nullptr) ==
-      SVGObserverUtils::eHasRefsAllValid) {
+      SVGObserverUtils::ReferenceState::HasRefsAllValid) {
     return false;
   }
 
@@ -314,6 +312,13 @@ bool SVGClipPathFrame::IsTrivial(nsIFrame** aSingleChild) {
     if (!svgChild) {
       continue;
     }
+    // An invisible leaf contributes nothing to the clip, so it does not make
+    // the clipPath non-trivial. Containers are not skipped because a
+    // descendant can set visibility back to visible.
+    if (!svgChild->IsDisplayContainer() &&
+        !kid->StyleVisibility()->IsVisible()) {
+      continue;
+    }
     // We consider a non-trivial clipPath to be one containing
     // either more than one svg child and/or a svg container
     if (foundChild || svgChild->IsDisplayContainer()) {
@@ -322,7 +327,7 @@ bool SVGClipPathFrame::IsTrivial(nsIFrame** aSingleChild) {
 
     // or where the child is itself clipped
     if (SVGObserverUtils::GetAndObserveClipPath(kid, nullptr) ==
-        SVGObserverUtils::eHasRefsAllValid) {
+        SVGObserverUtils::ReferenceState::HasRefsAllValid) {
       return false;
     }
 
@@ -336,7 +341,7 @@ bool SVGClipPathFrame::IsTrivial(nsIFrame** aSingleChild) {
 
 bool SVGClipPathFrame::IsValid() {
   if (SVGObserverUtils::GetAndObserveClipPath(this, nullptr) ==
-      SVGObserverUtils::eHasRefsSomeInvalid) {
+      SVGObserverUtils::ReferenceState::HasRefsSomeInvalid) {
     return false;
   }
 
@@ -366,7 +371,7 @@ bool SVGClipPathFrame::IsValid() {
 
 nsresult SVGClipPathFrame::AttributeChanged(int32_t aNameSpaceID,
                                             nsAtom* aAttribute,
-                                            int32_t aModType) {
+                                            AttrModType aModType) {
   if (aNameSpaceID == kNameSpaceID_None &&
       aAttribute == nsGkAtoms::clipPathUnits) {
     SVGObserverUtils::InvalidateRenderingObservers(this);
@@ -387,6 +392,53 @@ void SVGClipPathFrame::Init(nsIContent* aContent, nsContainerFrame* aParent,
 
 gfxMatrix SVGClipPathFrame::GetCanvasTM() { return mMatrixForChildren; }
 
+auto SVGClipPathFrame::GetSimpleClipShape(nsIFrame* aClippedFrame,
+                                          bool aAllowGeometry)
+    -> Maybe<SimpleClipShape> {
+  nsIFrame* singleClipPathChild = nullptr;
+  if (!IsTrivial(&singleClipPathChild)) {
+    return {};
+  }
+  SVGGeometryElement::SimpleShape shape;
+  // The spec says to clip away everything when there is nothing to clip with,
+  // which matches what ApplyClipPath does.
+  shape.SetRoundedRect(CSSRect(), CSSSize());
+  if (!singleClipPathChild) {
+    return Some(SimpleClipShape(shape));
+  }
+  SVGGeometryFrame* pathFrame = do_QueryFrame(singleClipPathChild);
+  if (!pathFrame) {
+    return {};
+  }
+
+  auto* element = static_cast<SVGGeometryElement*>(pathFrame->GetContent());
+  gfxMatrix toClippedUserSpace =
+      SVGUtils::GetTransformMatrixInUserSpace(pathFrame) *
+      GetClipPathTransform(aClippedFrame);
+  if (toClippedUserSpace.IsSingular()) {
+    return Some(SimpleClipShape(shape));
+  }
+
+  element->GetAsSimpleShape(&shape);
+  if (shape.IsRoundedRect() &&
+      !toClippedUserSpace.HasNonAxisAlignedTransform() &&
+      toClippedUserSpace._11 > 0 && toClippedUserSpace._22 > 0) {
+    gfxRect rect = toClippedUserSpace.TransformBounds(
+        ThebesRect(shape.AsRect().ToUnknownRect()));
+    shape.SetRoundedRect(
+        CSSRect::FromUnknownRect(ToRect(rect)),
+        CSSSize(float(shape.Radii().width * toClippedUserSpace._11),
+                float(shape.Radii().height * toClippedUserSpace._22)));
+    return Some(SimpleClipShape(shape));
+  }
+
+  if (!aAllowGeometry) {
+    return {};
+  }
+  return Some(SimpleClipShape(SimpleClipGeometry{
+      element, toClippedUserSpace, pathFrame->StyleSVG()->mClipRule}));
+}
+
 gfxMatrix SVGClipPathFrame::GetClipPathTransform(nsIFrame* aClippedFrame) {
   gfxMatrix tm = SVGUtils::GetTransformMatrixInUserSpace(this);
 
@@ -394,24 +446,31 @@ gfxMatrix SVGClipPathFrame::GetClipPathTransform(nsIFrame* aClippedFrame) {
   SVGAnimatedEnumeration* clipPathUnits =
       &content->mEnumAttributes[SVGClipPathElement::CLIPPATHUNITS];
 
-  uint32_t flags = SVGUtils::eBBoxIncludeFillGeometry |
-                   (aClippedFrame->StyleBorder()->mBoxDecorationBreak ==
-                            StyleBoxDecorationBreak::Clone
-                        ? SVGUtils::eIncludeOnlyCurrentFrameForNonSVGElement
-                        : 0);
+  SVGBBoxFlags flags = SVGBBoxFlag::IncludeFillGeometry;
+
+  if (aClippedFrame->StyleBorder()->mBoxDecorationBreak ==
+      StyleBoxDecorationBreak::Clone) {
+    flags += SVGBBoxFlag::IncludeOnlyCurrentFrameForNonSVGElement;
+  }
 
   return SVGUtils::AdjustMatrixForUnits(tm, clipPathUnits, aClippedFrame,
                                         flags);
 }
 
-SVGBBox SVGClipPathFrame::GetBBoxForClipPathFrame(const SVGBBox& aBBox,
-                                                  const gfxMatrix& aMatrix,
-                                                  uint32_t aFlags) {
+SVGBBox SVGClipPathFrame::GetBBoxForClipPathFrame(const gfxMatrix& aMatrix,
+                                                  const SVGBBox* aBBox) {
   SVGClipPathFrame* clipPathThatClipsClipPath;
   if (SVGObserverUtils::GetAndObserveClipPath(this,
                                               &clipPathThatClipsClipPath) ==
-      SVGObserverUtils::eHasRefsSomeInvalid) {
+      SVGObserverUtils::ReferenceState::HasRefsSomeInvalid) {
     return SVGBBox();
+  }
+
+  static int16_t sRefChainLengthCounter = AutoReferenceChainGuard::noChain;
+  AutoReferenceChainGuard refChainGuard(this, &mIsBeingProcessed,
+                                        &sRefChainLengthCounter);
+  if (MOZ_UNLIKELY(!refChainGuard.Reference())) {
+    return SVGBBox();  // Break reference chain
   }
 
   nsIContent* node = GetContent()->GetFirstChild();
@@ -423,16 +482,15 @@ SVGBBox SVGClipPathFrame::GetBBoxForClipPathFrame(const SVGBBox& aBBox,
         gfxMatrix matrix =
             SVGUtils::GetTransformMatrixInUserSpace(frame) * aMatrix;
         SVGBBox tmpBBox = svg->GetBBoxContribution(
-            gfx::ToMatrix(matrix), SVGUtils::eBBoxIncludeFillGeometry);
+            gfx::ToMatrix(matrix), SVGBBoxFlag::IncludeFillGeometry);
         SVGClipPathFrame* clipPathFrame;
         if (SVGObserverUtils::GetAndObserveClipPath(frame, &clipPathFrame) !=
-                SVGObserverUtils::eHasRefsSomeInvalid &&
+                SVGObserverUtils::ReferenceState::HasRefsSomeInvalid &&
             clipPathFrame) {
-          tmpBBox =
-              clipPathFrame->GetBBoxForClipPathFrame(tmpBBox, aMatrix, aFlags);
+          tmpBBox = clipPathFrame->GetBBoxForClipPathFrame(aMatrix, &tmpBBox);
         }
-        if (!(aFlags & SVGUtils::eDoNotClipToBBoxOfContentInsideClipPath)) {
-          tmpBBox.Intersect(aBBox);
+        if (aBBox) {
+          tmpBBox.Intersect(*aBBox);
         }
         unionBBox.UnionEdges(tmpBBox);
       }
@@ -440,8 +498,8 @@ SVGBBox SVGClipPathFrame::GetBBoxForClipPathFrame(const SVGBBox& aBBox,
   }
 
   if (clipPathThatClipsClipPath) {
-    unionBBox.Intersect(clipPathThatClipsClipPath->GetBBoxForClipPathFrame(
-        aBBox, aMatrix, aFlags));
+    unionBBox.Intersect(
+        clipPathThatClipsClipPath->GetBBoxForClipPathFrame(aMatrix, aBBox));
   }
   return unionBBox;
 }

@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this file,
  * You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -17,10 +15,10 @@
 #include "mozilla/RefPtr.h"
 #include "mozilla/dom/BackgroundSessionStorageServiceParent.h"
 #include "mozilla/dom/ClientManagerActors.h"
+#include "mozilla/dom/ClientValidation.h"
 #include "mozilla/dom/ContentParent.h"
 #include "mozilla/dom/CookieStoreParent.h"
 #include "mozilla/dom/DOMTypes.h"
-#include "mozilla/dom/EndpointForReportParent.h"
 #include "mozilla/dom/FetchParent.h"
 #include "mozilla/dom/FileCreatorParent.h"
 #include "mozilla/dom/FileSystemManagerParentFactory.h"
@@ -31,6 +29,7 @@
 #include "mozilla/dom/MIDIPlatformService.h"
 #include "mozilla/dom/MIDIPortParent.h"
 #include "mozilla/dom/MLSTransactionParent.h"
+#include "mozilla/dom/ProcessIsolation.h"
 #include "mozilla/dom/MessagePortParent.h"
 #include "mozilla/dom/PGamepadEventChannelParent.h"
 #include "mozilla/dom/PGamepadTestChannelParent.h"
@@ -43,6 +42,7 @@
 #include "mozilla/dom/ServiceWorkerParent.h"
 #include "mozilla/dom/ServiceWorkerRegistrar.h"
 #include "mozilla/dom/ServiceWorkerRegistrationParent.h"
+#include "mozilla/dom/ServiceWorkerUtils.h"
 #include "mozilla/dom/SessionStorageManager.h"
 #include "mozilla/dom/SharedWorkerParent.h"
 #include "mozilla/dom/StorageActivityService.h"
@@ -66,7 +66,6 @@
 #include "mozilla/ipc/IdleSchedulerParent.h"
 #include "mozilla/ipc/PBackgroundSharedTypes.h"
 #include "mozilla/ipc/PBackgroundTestParent.h"
-#include "mozilla/net/BackgroundDataBridgeParent.h"
 #include "mozilla/net/HttpBackgroundChannelParent.h"
 #include "nsIHttpChannelInternal.h"
 #include "nsIPrincipal.h"
@@ -158,13 +157,14 @@ void BackgroundParentImpl::ProcessingError(Result aCode, const char* aReason) {
   }
 }
 
-void BackgroundParentImpl::ActorDestroy(ActorDestroyReason aWhy) {
+void BackgroundParentImpl::ActorDestroy(ActorDestroyReason /*aWhy*/) {
   AssertIsInMainProcess();
   AssertIsOnBackgroundThread();
 }
 
 BackgroundParentImpl::PBackgroundTestParent*
-BackgroundParentImpl::AllocPBackgroundTestParent(const nsACString& aTestArg) {
+BackgroundParentImpl::AllocPBackgroundTestParent(
+    const nsACString& /*aTestArg*/) {
   AssertIsInMainProcess();
   AssertIsOnBackgroundThread();
 
@@ -255,6 +255,10 @@ BackgroundParentImpl::AllocPBackgroundSDBConnectionParent(
     const PrincipalInfo& aPrincipalInfo) {
   AssertIsInMainProcess();
   AssertIsOnBackgroundThread();
+
+  if (!BackgroundParent::ValidatePrincipalInfo(this, aPrincipalInfo)) {
+    return nullptr;
+  }
 
   return mozilla::dom::AllocPBackgroundSDBConnectionParent(aPersistenceType,
                                                            aPrincipalInfo);
@@ -374,26 +378,31 @@ bool BackgroundParentImpl::DeallocPBackgroundLSSimpleRequestParent(
 
 BackgroundParentImpl::PBackgroundLocalStorageCacheParent*
 BackgroundParentImpl::AllocPBackgroundLocalStorageCacheParent(
-    const PrincipalInfo& aPrincipalInfo, const nsACString& aOriginKey,
-    const uint32_t& aPrivateBrowsingId) {
+    Tainted<NotNull<RefPtr<nsIPrincipal>>>& aPrincipal,
+    const nsACString& aOriginKey, const uint32_t& aPrivateBrowsingId) {
   AssertIsInMainProcess();
   AssertIsOnBackgroundThread();
 
+  auto principal = BackgroundParent::ValidatePrincipal(this, aPrincipal);
+  if (!principal) {
+    return nullptr;
+  }
+
   return mozilla::dom::AllocPBackgroundLocalStorageCacheParent(
-      aPrincipalInfo, aOriginKey, aPrivateBrowsingId);
+      *principal, aOriginKey, aPrivateBrowsingId);
 }
 
 mozilla::ipc::IPCResult
 BackgroundParentImpl::RecvPBackgroundLocalStorageCacheConstructor(
     PBackgroundLocalStorageCacheParent* aActor,
-    const PrincipalInfo& aPrincipalInfo, const nsACString& aOriginKey,
-    const uint32_t& aPrivateBrowsingId) {
+    Tainted<NotNull<RefPtr<nsIPrincipal>>>&& /* aPrincipal */,
+    const nsACString& aOriginKey, const uint32_t& aPrivateBrowsingId) {
   AssertIsInMainProcess();
   AssertIsOnBackgroundThread();
   MOZ_ASSERT(aActor);
 
   return mozilla::dom::RecvPBackgroundLocalStorageCacheConstructor(
-      this, aActor, aPrincipalInfo, aOriginKey, aPrivateBrowsingId);
+      this, aActor, aOriginKey, aPrivateBrowsingId);
 }
 
 bool BackgroundParentImpl::DeallocPBackgroundLocalStorageCacheParent(
@@ -452,6 +461,21 @@ BackgroundParentImpl::AllocPBackgroundSessionStorageServiceParent() {
   return MakeAndAddRef<mozilla::dom::BackgroundSessionStorageServiceParent>();
 }
 
+mozilla::ipc::IPCResult
+BackgroundParentImpl::RecvPBackgroundSessionStorageServiceConstructor(
+    mozilla::dom::PBackgroundSessionStorageServiceParent* aActor) {
+  AssertIsInMainProcess();
+  AssertIsOnBackgroundThread();
+
+  // ClearStoragesForOrigin is not scoped to any origin the sender is allowed
+  // to touch, so only the parent process may construct this actor.
+  if (BackgroundParent::IsOtherProcessActor(this)) {
+    return IPC_FAIL(aActor, "Wrong actor");
+  }
+
+  return IPC_OK();
+}
+
 mozilla::ipc::IPCResult BackgroundParentImpl::RecvCreateFileSystemManagerParent(
     const PrincipalInfo& aPrincipalInfo,
     Endpoint<PFileSystemManagerParent>&& aParentEndpoint,
@@ -459,40 +483,97 @@ mozilla::ipc::IPCResult BackgroundParentImpl::RecvCreateFileSystemManagerParent(
   AssertIsInMainProcess();
   AssertIsOnBackgroundThread();
 
+  // The inference process uses ChromeWorkers which have a system principal,
+  // so system principals must be allowed there.
+  EnumSet<dom::ValidatePrincipalOptions> options;
+  if (BackgroundParent::GetRemoteType(this).IsInference()) {
+    options += dom::ValidatePrincipalOptions::AllowSystemIfLoaded;
+  }
+  if (!BackgroundParent::ValidatePrincipalInfo(this, aPrincipalInfo, options)) {
+    aResolver(NS_ERROR_FAILURE);
+    return IPC_OK();
+  }
+
   return mozilla::dom::CreateFileSystemManagerParent(
       this, aPrincipalInfo, std::move(aParentEndpoint), std::move(aResolver));
 }
 
 mozilla::ipc::IPCResult BackgroundParentImpl::RecvCreateWebTransportParent(
-    const nsAString& aURL, nsIPrincipal* aPrincipal,
-    const mozilla::Maybe<IPCClientInfo>& aClientInfo, const bool& aDedicated,
-    const bool& aRequireUnreliable, const uint32_t& aCongestionControl,
+    const nsAString& aURL, Tainted<RefPtr<nsIPrincipal>>&& aPrincipal,
+    const uint64_t& aBrowsingContextID, Tainted<IPCClientInfo>&& aClientInfo,
+    const bool& aDedicated, const bool& aRequireUnreliable,
+    const uint32_t& aCongestionControl, nsTArray<nsString>&& aProtocols,
+    nsTArray<WebTransportHeader>&& aHeaders,
     nsTArray<WebTransportHash>&& aServerCertHashes,
+    const mozilla::Maybe<uint16_t>&
+        aAnticipatedConcurrentIncomingUnidirectionalStreams,
+    const mozilla::Maybe<uint16_t>&
+        aAnticipatedConcurrentIncomingBidirectionalStreams,
     Endpoint<PWebTransportParent>&& aParentEndpoint,
     CreateWebTransportParentResolver&& aResolver) {
   AssertIsInMainProcess();
   AssertIsOnBackgroundThread();
 
+  auto principal = BackgroundParent::ValidatePrincipal(this, aPrincipal);
+  if (!principal) {
+    return IPC_FAIL(this, "CreateWebTransport aPrincipal is invalid");
+  }
+
+  Maybe<IPCClientInfo&> clientInfo = dom::ValidateClientInfo(
+      aClientInfo, BackgroundParent::GetLoadedOrigins(this));
+  if (!clientInfo) {
+    return IPC_FAIL(
+        this,
+        "CreateWebTransport ClientInfo principal not valid for remote type");
+  }
+
   RefPtr<mozilla::dom::WebTransportParent> webt =
       new mozilla::dom::WebTransportParent();
-  webt->Create(aURL, aPrincipal, aClientInfo, aDedicated, aRequireUnreliable,
-               aCongestionControl, std::move(aServerCertHashes),
+  webt->Create(aURL, *principal, aBrowsingContextID, *clientInfo, aDedicated,
+               aRequireUnreliable, aCongestionControl, std::move(aProtocols),
+               std::move(aHeaders), std::move(aServerCertHashes),
+               aAnticipatedConcurrentIncomingUnidirectionalStreams,
+               aAnticipatedConcurrentIncomingBidirectionalStreams,
                std::move(aParentEndpoint), std::move(aResolver));
   return IPC_OK();
 }
 
 mozilla::ipc::IPCResult BackgroundParentImpl::RecvCreateNotificationParent(
     Endpoint<dom::notification::PNotificationParent>&& aParentEndpoint,
-    NotNull<nsIPrincipal*> aPrincipal,
-    NotNull<nsIPrincipal*> aEffectiveStoragePrincipal,
+    Tainted<NotNull<RefPtr<nsIPrincipal>>>&& aPrincipal,
+    Tainted<NotNull<RefPtr<nsIPrincipal>>>&& aEffectiveStoragePrincipal,
     const bool& aIsSecureContext, const nsAString& aScope,
     const IPCNotification& aNotification,
     CreateNotificationParentResolver&& aResolver) {
   AssertIsInMainProcess();
   AssertIsOnBackgroundThread();
 
+  auto principal = BackgroundParent::ValidatePrincipal(this, aPrincipal);
+  if (!principal) {
+    return ContentParent::PrincipalValidationIpcFail(
+        aPrincipal, this, "CreateNotificationParent aPrincipal");
+  }
+  auto effectiveStoragePrincipal =
+      BackgroundParent::ValidatePrincipal(this, aEffectiveStoragePrincipal);
+  if (!effectiveStoragePrincipal) {
+    return ContentParent::PrincipalValidationIpcFail(
+        aEffectiveStoragePrincipal, this,
+        "CreateNotificationParent aEffectiveStoragePrincipal");
+  }
+  if (!aScope.IsEmpty()) {
+    nsCOMPtr<nsIURI> scopeURI;
+    NS_ENSURE_SUCCESS(NS_NewURI(getter_AddRefs(scopeURI), aScope),
+                      IPC_FAIL(this, "Malformed scope parameter"));
+    IgnoredErrorResult rv;
+    dom::ServiceWorkerScopeIsValid(*principal, scopeURI, rv);
+    if (rv.Failed()) {
+      return IPC_FAIL(this, "Invalid scope parameter");
+    }
+  }
+
   dom::notification::NotificationParentArgs args{
-      aPrincipal, aEffectiveStoragePrincipal, aIsSecureContext,
+      NotNull<nsIPrincipal*>(*principal),
+      NotNull<nsIPrincipal*>(*effectiveStoragePrincipal), aIsSecureContext,
       nsString(aScope), aNotification};
   nsresult rv = dom::notification::NotificationParent::CreateOnMainThread(
       std::move(args), std::move(aParentEndpoint), std::move(aResolver));
@@ -512,6 +593,9 @@ BackgroundParentImpl::AllocPIdleSchedulerParent() {
 already_AddRefed<dom::PRemoteWorkerControllerParent>
 BackgroundParentImpl::AllocPRemoteWorkerControllerParent(
     const dom::RemoteWorkerData& aRemoteWorkerData) {
+  if (BackgroundParent::IsOtherProcessActor(this)) {
+    return nullptr;
+  }
   RefPtr<dom::RemoteWorkerControllerParent> actor =
       new dom::RemoteWorkerControllerParent(aRemoteWorkerData);
   return actor.forget();
@@ -519,16 +603,16 @@ BackgroundParentImpl::AllocPRemoteWorkerControllerParent(
 
 IPCResult BackgroundParentImpl::RecvPRemoteWorkerControllerConstructor(
     dom::PRemoteWorkerControllerParent* aActor,
-    const dom::RemoteWorkerData& aRemoteWorkerData) {
+    const dom::RemoteWorkerData& /*aRemoteWorkerData*/) {
   MOZ_ASSERT(aActor);
-
   return IPC_OK();
 }
 
 mozilla::dom::PSharedWorkerParent*
 BackgroundParentImpl::AllocPSharedWorkerParent(
-    const mozilla::dom::RemoteWorkerData& aData, const uint64_t& aWindowID,
-    const mozilla::dom::MessagePortIdentifier& aPortIdentifier) {
+    const mozilla::dom::RemoteWorkerData& /*aData*/,
+    const uint64_t& /*aWindowID*/,
+    const mozilla::dom::MessagePortIdentifier& /*aPortIdentifier*/) {
   RefPtr<dom::SharedWorkerParent> agent =
       new mozilla::dom::SharedWorkerParent();
   return agent.forget().take();
@@ -538,23 +622,34 @@ IPCResult BackgroundParentImpl::RecvPSharedWorkerConstructor(
     PSharedWorkerParent* aActor, const mozilla::dom::RemoteWorkerData& aData,
     const uint64_t& aWindowID,
     const mozilla::dom::MessagePortIdentifier& aPortIdentifier) {
+  if (MOZ_UNLIKELY(aData.serviceWorkerData().type() !=
+                   OptionalServiceWorkerData::Tvoid_t)) {
+    return IPC_FAIL(this, "Invalid worker type for PSharedWorkerParent");
+  }
+
+  if (!BackgroundParent::ValidatePrincipalInfo(this,
+                                               aData.loadingPrincipalInfo())) {
+    return IPC_FAIL(this,
+                    "Invalid loadingPrincipalInfo for PSharedWorkerParent");
+  }
+
   mozilla::dom::SharedWorkerParent* actor =
-      static_cast<mozilla::dom::SharedWorkerParent*>(aActor);
+      mozilla::ipc::ActorCast<mozilla::dom::SharedWorkerParent>(aActor);
   actor->Initialize(aData, aWindowID, aPortIdentifier);
   return IPC_OK();
 }
 
 bool BackgroundParentImpl::DeallocPSharedWorkerParent(
     mozilla::dom::PSharedWorkerParent* aActor) {
-  RefPtr<mozilla::dom::SharedWorkerParent> actor =
-      dont_AddRef(static_cast<mozilla::dom::SharedWorkerParent*>(aActor));
+  RefPtr<mozilla::dom::SharedWorkerParent> actor = dont_AddRef(
+      mozilla::ipc::ActorCast<mozilla::dom::SharedWorkerParent>(aActor));
   return true;
 }
 
 dom::PFileCreatorParent* BackgroundParentImpl::AllocPFileCreatorParent(
-    const nsAString& aFullPath, const nsAString& aType, const nsAString& aName,
-    const Maybe<int64_t>& aLastModified, const bool& aExistenceCheck,
-    const bool& aIsFromNsIFile) {
+    const nsAString& /*aFullPath*/, const nsAString& /*aType*/,
+    const nsAString& /*aName*/, const Maybe<int64_t>& /*aLastModified*/,
+    const bool& /*aExistenceCheck*/, const bool& /*aIsFromNsIFile*/) {
   RefPtr<dom::FileCreatorParent> actor = new dom::FileCreatorParent();
   return actor.forget().take();
 }
@@ -573,15 +668,16 @@ mozilla::ipc::IPCResult BackgroundParentImpl::RecvPFileCreatorConstructor(
   if (!parent) {
     isFileRemoteType = true;
   } else {
-    isFileRemoteType = parent->GetRemoteType() == FILE_REMOTE_TYPE;
+    isFileRemoteType = parent->GetRemoteType().IsFile();
   }
 
-  dom::FileCreatorParent* actor = static_cast<dom::FileCreatorParent*>(aActor);
+  dom::FileCreatorParent* actor =
+      mozilla::ipc::ActorCast<dom::FileCreatorParent>(aActor);
 
   // We allow the creation of File via this IPC call only for the 'file' process
   // or for testing.
   if (!isFileRemoteType && !StaticPrefs::dom_file_createInChild()) {
-    Unused << dom::FileCreatorParent::Send__delete__(
+    (void)dom::FileCreatorParent::Send__delete__(
         actor, dom::FileCreationErrorResult(NS_ERROR_DOM_INVALID_STATE_ERR));
     return IPC_OK();
   }
@@ -593,7 +689,7 @@ mozilla::ipc::IPCResult BackgroundParentImpl::RecvPFileCreatorConstructor(
 bool BackgroundParentImpl::DeallocPFileCreatorParent(
     dom::PFileCreatorParent* aActor) {
   RefPtr<dom::FileCreatorParent> actor =
-      dont_AddRef(static_cast<dom::FileCreatorParent*>(aActor));
+      dont_AddRef(mozilla::ipc::ActorCast<dom::FileCreatorParent>(aActor));
   return true;
 }
 
@@ -605,7 +701,7 @@ BackgroundParentImpl::AllocPTemporaryIPCBlobParent() {
 mozilla::ipc::IPCResult BackgroundParentImpl::RecvPTemporaryIPCBlobConstructor(
     dom::PTemporaryIPCBlobParent* aActor) {
   dom::TemporaryIPCBlobParent* actor =
-      static_cast<dom::TemporaryIPCBlobParent*>(aActor);
+      mozilla::ipc::ActorCast<dom::TemporaryIPCBlobParent>(aActor);
   return actor->CreateAndShareFile();
 }
 
@@ -664,21 +760,23 @@ bool BackgroundParentImpl::DeallocPCamerasParent(
   return true;
 }
 
-auto BackgroundParentImpl::AllocPUDPSocketParent(
-    const Maybe<PrincipalInfo>& /* unused */, const nsACString& /* unused */)
-    -> PUDPSocketParent* {
-  RefPtr<UDPSocketParent> p = new UDPSocketParent(this);
-
-  return p.forget().take();
+auto BackgroundParentImpl::AllocPUDPSocketParent(nsIPrincipal* /* unused */,
+                                                 const nsACString& /* unused */)
+    -> already_AddRefed<PUDPSocketParent> {
+  return do_AddRef(new UDPSocketParent(this));
 }
 
 mozilla::ipc::IPCResult BackgroundParentImpl::RecvPUDPSocketConstructor(
-    PUDPSocketParent* aActor, const Maybe<PrincipalInfo>& aOptionalPrincipal,
+    PUDPSocketParent* aActor, nsIPrincipal* aPrincipal,
     const nsACString& aFilter) {
   AssertIsInMainProcess();
   AssertIsOnBackgroundThread();
 
-  if (aOptionalPrincipal.isSome()) {
+  if (!StaticPrefs::dom_udpsocket_enabled() && aFilter.IsEmpty()) {
+    return IPC_FAIL(this, "udp socket not enabled");
+  }
+
+  if (aPrincipal) {
     // Support for checking principals (for non-mtransport use) will be handled
     // in bug 1167039
     return IPC_FAIL_NO_REASON(this);
@@ -702,16 +800,10 @@ mozilla::ipc::IPCResult BackgroundParentImpl::RecvPUDPSocketConstructor(
   return IPC_OK();
 }
 
-bool BackgroundParentImpl::DeallocPUDPSocketParent(PUDPSocketParent* actor) {
-  UDPSocketParent* p = static_cast<UDPSocketParent*>(actor);
-  p->Release();
-  return true;
-}
-
 mozilla::dom::PBroadcastChannelParent*
 BackgroundParentImpl::AllocPBroadcastChannelParent(
-    const PrincipalInfo& aPrincipalInfo, const nsACString& aOrigin,
-    const nsAString& aChannel) {
+    Tainted<NotNull<RefPtr<nsIPrincipal>>>& /*aPrincipal*/,
+    const nsACString& aOrigin, const nsAString& aChannel) {
   AssertIsInMainProcess();
   AssertIsOnBackgroundThread();
 
@@ -729,82 +821,27 @@ BackgroundParentImpl::AllocPBroadcastChannelParent(
   return new BroadcastChannelParent(originChannelKey);
 }
 
-namespace {
-
-class CheckPrincipalRunnable final : public Runnable {
- public:
-  CheckPrincipalRunnable(
-      already_AddRefed<ThreadsafeContentParentHandle> aParent,
-      const PrincipalInfo& aPrincipalInfo, const nsACString& aOrigin)
-      : Runnable("ipc::CheckPrincipalRunnable"),
-        mContentParent(aParent),
-        mPrincipalInfo(aPrincipalInfo),
-        mOrigin(aOrigin) {
-    AssertIsInMainProcess();
-    AssertIsOnBackgroundThread();
-
-    MOZ_ASSERT(mContentParent);
-  }
-
-  NS_IMETHOD Run() override {
-    AssertIsOnMainThread();
-    RefPtr<ContentParent> contentParent = mContentParent->GetContentParent();
-    if (!contentParent) {
-      return NS_OK;
-    }
-
-    auto principalOrErr = PrincipalInfoToPrincipal(mPrincipalInfo);
-    if (NS_WARN_IF(principalOrErr.isErr())) {
-      contentParent->KillHard(
-          "BroadcastChannel killed: PrincipalInfoToPrincipal failed.");
-      return NS_OK;
-    }
-
-    nsAutoCString origin;
-    nsresult rv = principalOrErr.unwrap()->GetOrigin(origin);
-    if (NS_FAILED(rv)) {
-      contentParent->KillHard(
-          "BroadcastChannel killed: principal::GetOrigin failed.");
-      return NS_OK;
-    }
-
-    if (NS_WARN_IF(!mOrigin.Equals(origin))) {
-      contentParent->KillHard("BroadcastChannel killed: origins do not match.");
-      return NS_OK;
-    }
-
-    return NS_OK;
-  }
-
- private:
-  RefPtr<ThreadsafeContentParentHandle> mContentParent;
-  PrincipalInfo mPrincipalInfo;
-  nsCString mOrigin;
-};
-
-}  // namespace
-
 mozilla::ipc::IPCResult BackgroundParentImpl::RecvPBroadcastChannelConstructor(
-    PBroadcastChannelParent* actor, const PrincipalInfo& aPrincipalInfo,
-    const nsACString& aOrigin, const nsAString& aChannel) {
+    PBroadcastChannelParent* /*actor*/,
+    Tainted<NotNull<RefPtr<nsIPrincipal>>>&& aPrincipal,
+    const nsACString& aOrigin, const nsAString& /*aChannel*/) {
   AssertIsInMainProcess();
   AssertIsOnBackgroundThread();
 
-  RefPtr<ThreadsafeContentParentHandle> parent =
-      BackgroundParent::GetContentParentHandle(this);
-
-  // If the ContentParent is null we are dealing with a same-process actor.
-  if (!parent) {
-    return IPC_OK();
+  auto principal = BackgroundParent::ValidatePrincipal(this, aPrincipal);
+  if (!principal) {
+    return ContentParent::PrincipalValidationIpcFail(aPrincipal, this,
+                                                     "PBroadcastChannel");
   }
 
-  // XXX The principal can be checked right here on the PBackground thread
-  // since BackgroundParentImpl now overrides the ProcessingError method and
-  // kills invalid child processes (IPC_FAIL triggers a processing error).
+  nsAutoCString origin;
+  if (NS_FAILED((*principal)->GetOrigin(origin))) {
+    return IPC_FAIL(this, "principal::GetOrigin failed");
+  }
 
-  RefPtr<CheckPrincipalRunnable> runnable =
-      new CheckPrincipalRunnable(parent.forget(), aPrincipalInfo, aOrigin);
-  MOZ_ALWAYS_SUCCEEDS(NS_DispatchToMainThread(runnable));
+  if (NS_WARN_IF(!aOrigin.Equals(origin))) {
+    return IPC_FAIL(this, "origins do not match");
+  }
 
   return IPC_OK();
 }
@@ -835,8 +872,8 @@ bool BackgroundParentImpl::DeallocPCookieStoreParent(
   AssertIsOnBackgroundThread();
   MOZ_ASSERT(aActor);
 
-  RefPtr<mozilla::dom::CookieStoreParent> actor =
-      dont_AddRef(static_cast<mozilla::dom::CookieStoreParent*>(aActor));
+  RefPtr<mozilla::dom::CookieStoreParent> actor = dont_AddRef(
+      mozilla::ipc::ActorCast<mozilla::dom::CookieStoreParent>(aActor));
   return true;
 }
 
@@ -856,8 +893,8 @@ bool BackgroundParentImpl::DeallocPServiceWorkerManagerParent(
   AssertIsOnBackgroundThread();
   MOZ_ASSERT(aActor);
 
-  RefPtr<dom::ServiceWorkerManagerParent> parent =
-      dont_AddRef(static_cast<dom::ServiceWorkerManagerParent*>(aActor));
+  RefPtr<dom::ServiceWorkerManagerParent> parent = dont_AddRef(
+      mozilla::ipc::ActorCast<dom::ServiceWorkerManagerParent>(aActor));
   MOZ_ASSERT(parent);
   return true;
 }
@@ -882,40 +919,35 @@ BackgroundParentImpl::RecvShutdownServiceWorkerRegistrar() {
 already_AddRefed<PCacheStorageParent>
 BackgroundParentImpl::AllocPCacheStorageParent(
     const Namespace& aNamespace, const PrincipalInfo& aPrincipalInfo) {
+  if (!BackgroundParent::ValidatePrincipalInfo(this, aPrincipalInfo)) {
+    return nullptr;
+  }
+
   return dom::cache::AllocPCacheStorageParent(this, nullptr, aNamespace,
                                               aPrincipalInfo);
 }
 
-PMessagePortParent* BackgroundParentImpl::AllocPMessagePortParent(
-    const nsID& aUUID, const nsID& aDestinationUUID,
-    const uint32_t& aSequenceID) {
+already_AddRefed<PMessagePortParent>
+BackgroundParentImpl::AllocPMessagePortParent(const nsID& aUUID,
+                                              const nsID& /*aDestinationUUID*/,
+                                              const uint32_t& /*aSequenceID*/) {
   AssertIsInMainProcess();
   AssertIsOnBackgroundThread();
 
-  return new MessagePortParent(aUUID);
+  return MakeAndAddRef<MessagePortParent>(aUUID);
 }
 
 mozilla::ipc::IPCResult BackgroundParentImpl::RecvPMessagePortConstructor(
-    PMessagePortParent* aActor, const nsID& aUUID, const nsID& aDestinationUUID,
-    const uint32_t& aSequenceID) {
+    PMessagePortParent* aActor, const nsID& /*aUUID*/,
+    const nsID& aDestinationUUID, const uint32_t& aSequenceID) {
   AssertIsInMainProcess();
   AssertIsOnBackgroundThread();
 
-  MessagePortParent* mp = static_cast<MessagePortParent*>(aActor);
+  MessagePortParent* mp = mozilla::ipc::ActorCast<MessagePortParent>(aActor);
   if (!mp->Entangle(aDestinationUUID, aSequenceID)) {
     return IPC_FAIL_NO_REASON(this);
   }
   return IPC_OK();
-}
-
-bool BackgroundParentImpl::DeallocPMessagePortParent(
-    PMessagePortParent* aActor) {
-  AssertIsInMainProcess();
-  AssertIsOnBackgroundThread();
-  MOZ_ASSERT(aActor);
-
-  delete static_cast<MessagePortParent*>(aActor);
-  return true;
 }
 
 mozilla::ipc::IPCResult BackgroundParentImpl::RecvMessagePortForceClose(
@@ -1054,7 +1086,7 @@ BackgroundParentImpl::AllocPFileSystemRequestParent(
 }
 
 mozilla::ipc::IPCResult BackgroundParentImpl::RecvPFileSystemRequestConstructor(
-    PFileSystemRequestParent* aActor, const FileSystemParams& params) {
+    PFileSystemRequestParent* aActor, const FileSystemParams& /*params*/) {
   static_cast<FileSystemRequestParent*>(aActor)->Start();
   return IPC_OK();
 }
@@ -1072,7 +1104,7 @@ BackgroundParentImpl::AllocPGamepadTestChannelParent() {
 
 already_AddRefed<net::PHttpBackgroundChannelParent>
 BackgroundParentImpl::AllocPHttpBackgroundChannelParent(
-    const uint64_t& aChannelId) {
+    const uint64_t& /*aChannelId*/) {
   AssertIsInMainProcess();
   AssertIsOnBackgroundThread();
 
@@ -1091,7 +1123,12 @@ BackgroundParentImpl::RecvPHttpBackgroundChannelConstructor(
   net::HttpBackgroundChannelParent* aParent =
       static_cast<net::HttpBackgroundChannelParent*>(aActor);
 
-  if (NS_WARN_IF(NS_FAILED(aParent->Init(aChannelId)))) {
+  // Record the content process that owns this PBackground actor, so the
+  // background channel can only ever be paired with a HttpChannelParent
+  // from the same process.
+  dom::ContentParentId cpId(BackgroundParent::GetChildID(this));
+
+  if (NS_WARN_IF(NS_FAILED(aParent->Init(cpId, aChannelId)))) {
     return IPC_FAIL_NO_REASON(this);
   }
 
@@ -1100,9 +1137,13 @@ BackgroundParentImpl::RecvPHttpBackgroundChannelConstructor(
 
 mozilla::ipc::IPCResult BackgroundParentImpl::RecvCreateBoundStorageKeyParent(
     Endpoint<::mozilla::dom::cache::PBoundStorageKeyParent>&& aEndpoint,
-    const Namespace& aNamespace, const PrincipalInfo& aPrincipalInfo) {
+    const Namespace& /*aNamespace*/, const PrincipalInfo& aPrincipalInfo) {
   AssertIsInMainProcess();
   AssertIsOnBackgroundThread();
+
+  if (!BackgroundParent::ValidatePrincipalInfo(this, aPrincipalInfo)) {
+    return IPC_FAIL(this, "Invalid principalInfo for BoundStorageKeyParent");
+  }
 
   if (!aEndpoint.IsValid()) {
     return IPC_FAIL(this, "Invalid endpoint for BoundStorageKeyParent");
@@ -1193,12 +1234,18 @@ NS_IMPL_ISUPPORTS(MLSTaskQueueShutdownTask, nsITargetShutdownTask)
 
 mozilla::ipc::IPCResult BackgroundParentImpl::RecvCreateMLSTransaction(
     Endpoint<PMLSTransactionParent>&& aEndpoint,
-    NotNull<nsIPrincipal*> aPrincipal) {
+    Tainted<NotNull<RefPtr<nsIPrincipal>>>&& aPrincipal) {
   AssertIsInMainProcess();
   AssertIsOnBackgroundThread();
 
   if (!aEndpoint.IsValid()) {
     return IPC_FAIL(this, "invalid endpoint for MLSTransaction");
+  }
+
+  auto principal = BackgroundParent::ValidatePrincipal(this, aPrincipal);
+  if (!principal) {
+    return dom::ContentParent::PrincipalValidationIpcFail(aPrincipal, this,
+                                                          __func__);
   }
 
   if (!sMLSTaskQueue) {
@@ -1225,9 +1272,8 @@ mozilla::ipc::IPCResult BackgroundParentImpl::RecvCreateMLSTransaction(
 
   // Dispatch the task to the MLS task queue
   sMLSTaskQueue->Dispatch(NS_NewRunnableFunction(
-      "CreateMLSTransactionRunnable",
-      [endpoint = std::move(aEndpoint), file,
-       principal = RefPtr{aPrincipal.get()}]() mutable {
+      "CreateMLSTransactionRunnable", [endpoint = std::move(aEndpoint), file,
+                                       principal = *principal]() mutable {
         // Create the mls directory if it doesn't exist
         nsresult rv =
             mozilla::dom::MLSTransactionParent::CreateDirectoryIfNotExists(
@@ -1264,8 +1310,14 @@ mozilla::ipc::IPCResult BackgroundParentImpl::RecvPClientManagerConstructor(
 }
 
 IPCResult BackgroundParentImpl::RecvStorageActivity(
-    const PrincipalInfo& aPrincipalInfo) {
-  dom::StorageActivityService::SendActivity(aPrincipalInfo);
+    Tainted<NotNull<RefPtr<nsIPrincipal>>>&& aPrincipal) {
+  auto principal = BackgroundParent::ValidatePrincipal(this, aPrincipal);
+  if (!principal) {
+    return ContentParent::PrincipalValidationIpcFail(aPrincipal, this,
+                                                     "StorageActivity");
+  }
+
+  dom::StorageActivityService::SendActivity(*principal);
   return IPC_OK();
 }
 
@@ -1287,6 +1339,11 @@ BackgroundParentImpl::AllocPServiceWorkerParent(
 IPCResult BackgroundParentImpl::RecvPServiceWorkerConstructor(
     PServiceWorkerParent* aActor,
     const IPCServiceWorkerDescriptor& aDescriptor) {
+  if (!BackgroundParent::ValidatePrincipalInfo(this,
+                                               aDescriptor.principalInfo())) {
+    return IPC_FAIL(this, "Invalid principal for PServiceWorker");
+  }
+
   dom::InitServiceWorkerParent(aActor, aDescriptor);
   return IPC_OK();
 }
@@ -1305,7 +1362,7 @@ BackgroundParentImpl::RecvPServiceWorkerContainerConstructor(
 
 already_AddRefed<PServiceWorkerRegistrationParent>
 BackgroundParentImpl::AllocPServiceWorkerRegistrationParent(
-    const IPCServiceWorkerRegistrationDescriptor&, const IPCClientInfo&) {
+    const IPCServiceWorkerRegistrationDescriptor&, Tainted<IPCClientInfo>&) {
   return MakeAndAddRef<mozilla::dom::ServiceWorkerRegistrationParent>();
 }
 
@@ -1313,24 +1370,19 @@ mozilla::ipc::IPCResult
 BackgroundParentImpl::RecvPServiceWorkerRegistrationConstructor(
     PServiceWorkerRegistrationParent* aActor,
     const IPCServiceWorkerRegistrationDescriptor& aDescriptor,
-    const IPCClientInfo& aForClient) {
-  dom::InitServiceWorkerRegistrationParent(aActor, aDescriptor, aForClient);
-  return IPC_OK();
-}
+    Tainted<IPCClientInfo>&& aForClient) {
+  if (!BackgroundParent::ValidatePrincipalInfo(this,
+                                               aDescriptor.principalInfo())) {
+    return IPC_FAIL(this, "Invalid principal for PServiceWorkerRegistration");
+  }
 
-dom::PEndpointForReportParent*
-BackgroundParentImpl::AllocPEndpointForReportParent(
-    const nsAString& aGroupName, const PrincipalInfo& aPrincipalInfo) {
-  RefPtr<dom::EndpointForReportParent> actor =
-      new dom::EndpointForReportParent();
-  return actor.forget().take();
-}
+  Maybe<IPCClientInfo&> forClient = dom::ValidateClientInfo(
+      aForClient, BackgroundParent::GetLoadedOrigins(this));
+  if (!forClient) {
+    return IPC_FAIL(this, "Invalid ClientInfo for PServiceWorkerRegistration");
+  }
 
-mozilla::ipc::IPCResult BackgroundParentImpl::RecvPEndpointForReportConstructor(
-    PEndpointForReportParent* aActor, const nsAString& aGroupName,
-    const PrincipalInfo& aPrincipalInfo) {
-  static_cast<dom::EndpointForReportParent*>(aActor)->Run(aGroupName,
-                                                          aPrincipalInfo);
+  dom::InitServiceWorkerRegistrationParent(aActor, aDescriptor, *forClient);
   return IPC_OK();
 }
 
@@ -1388,7 +1440,8 @@ BackgroundParentImpl::RecvEnsureUtilityProcessAndCreateBridge(
   }
   NS_DispatchToMainThread(NS_NewRunnableFunction(
       "BackgroundParentImpl::RecvEnsureUtilityProcessAndCreateBridge()",
-      [aResolver, managerThread, otherProcInfo, childId, aLocation]() {
+      [aResolver = std::move(aResolver), managerThread, otherProcInfo, childId,
+       aLocation]() {
         RefPtr<UtilityProcessManager> upm =
             UtilityProcessManager::GetSingleton();
         using Type = std::tuple<const nsresult&,
@@ -1445,49 +1498,18 @@ mozilla::ipc::IPCResult BackgroundParentImpl::RecvRequestCameraAccess(
   return IPC_OK();
 }
 
-bool BackgroundParentImpl::DeallocPEndpointForReportParent(
-    PEndpointForReportParent* aActor) {
-  RefPtr<dom::EndpointForReportParent> actor =
-      dont_AddRef(static_cast<dom::EndpointForReportParent*>(aActor));
-  return true;
-}
-
-mozilla::ipc::IPCResult BackgroundParentImpl::RecvRemoveEndpoint(
-    const nsAString& aGroupName, const nsACString& aEndpointURL,
-    const PrincipalInfo& aPrincipalInfo) {
-  NS_DispatchToMainThread(NS_NewRunnableFunction(
-      "BackgroundParentImpl::RecvRemoveEndpoint(",
-      [aGroupName = nsString(aGroupName),
-       aEndpointURL = nsCString(aEndpointURL), aPrincipalInfo]() {
-        dom::ReportingHeader::RemoveEndpoint(aGroupName, aEndpointURL,
-                                             aPrincipalInfo);
-      }));
-
-  return IPC_OK();
-}
-
-mozilla::ipc::IPCResult BackgroundParentImpl::RecvPLockManagerConstructor(
-    PLockManagerParent* aActor, mozilla::NotNull<nsIPrincipal*> aPrincipalInfo,
+already_AddRefed<dom::locks::PLockManagerParent>
+BackgroundParentImpl::AllocPLockManagerParent(
+    Tainted<NotNull<RefPtr<nsIPrincipal>>>& aPrincipal,
     const Maybe<nsID>& aClientId) {
   AssertIsInMainProcess();
   AssertIsOnBackgroundThread();
-  MOZ_ASSERT(aActor);
 
-  // If the IsOtherProcessActor is true, then we're dealing with some kind of
-  // content process, and we do not expect the system principal to send this
-  // kind of constructor message.
-  if (aPrincipalInfo->IsSystemPrincipal() &&
-      BackgroundParent::IsOtherProcessActor(this)) {
-    return IPC_FAIL_NO_REASON(this);
+  auto principal = BackgroundParent::ValidatePrincipal(this, aPrincipal);
+  if (!principal) {
+    return nullptr;
   }
-
-  return IPC_OK();
-}
-
-already_AddRefed<dom::locks::PLockManagerParent>
-BackgroundParentImpl::AllocPLockManagerParent(NotNull<nsIPrincipal*> aPrincipal,
-                                              const Maybe<nsID>& aClientId) {
-  return MakeAndAddRef<dom::locks::LockManagerParent>(aPrincipal, aClientId);
+  return MakeAndAddRef<dom::locks::LockManagerParent>(*principal, aClientId);
 }
 
 already_AddRefed<dom::PFetchParent> BackgroundParentImpl::AllocPFetchParent() {
@@ -1496,7 +1518,7 @@ already_AddRefed<dom::PFetchParent> BackgroundParentImpl::AllocPFetchParent() {
 
 }  // namespace mozilla::ipc
 
-void TestParent::ActorDestroy(ActorDestroyReason aWhy) {
+void TestParent::ActorDestroy(ActorDestroyReason /*aWhy*/) {
   mozilla::ipc::AssertIsInMainProcess();
   AssertIsOnBackgroundThread();
 }

@@ -5,7 +5,6 @@
 package org.mozilla.gecko.util;
 
 import androidx.annotation.Nullable;
-import org.mozilla.gecko.annotation.RobocopTarget;
 import org.mozilla.gecko.annotation.WrapForJNI;
 import org.mozilla.geckoview.GeckoResult;
 
@@ -16,7 +15,6 @@ import org.mozilla.geckoview.GeckoResult;
  * be called to prevent observer leaks. If more than one send* method is called, or if a single send
  * method is called multiple times, an {@link IllegalStateException} will be thrown.
  */
-@RobocopTarget
 @WrapForJNI(calledFrom = "gecko")
 public interface EventCallback {
   /**
@@ -39,6 +37,7 @@ public interface EventCallback {
    * Resolve this Event callback with the result from the {@link GeckoResult}.
    *
    * @param response the result that will be used for this callback.
+   * @param <T> the type of the result
    */
   default <T> void resolveTo(final @Nullable GeckoResult<T> response) {
     if (response == null) {

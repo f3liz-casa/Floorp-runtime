@@ -38,7 +38,7 @@ class TestToolkitMozConfigure(BaseConfigureTest):
         )
 
         self.assertEqual(
-            "--enable-application=browser " "MOZ_VTUNE=1",
+            "--enable-application=browser MOZ_VTUNE=1",
             get_value_for(["--enable-application=browser", "MOZ_VTUNE=1"]),
         )
 
@@ -99,6 +99,51 @@ class TestToolkitMozConfigure(BaseConfigureTest):
     def test_developer_options_release(self):
         self.test_developer_options("42.0")
 
+    def test_as_milestone(self):
+        milestone_path = os.path.join(topsrcdir, "config", "milestone.txt")
+        with MockedOpen({milestone_path: "42.0a1"}):
+            for as_milestone in ("beta", "release"):
+                sandbox = self.get_sandbox(
+                    {}, {}, [f"--as-milestone={as_milestone}"], {}
+                )
+                m = sandbox._value_for(sandbox["milestone"])
+                self.assertIsNone(m.is_nightly)
+                self.assertTrue(m.is_release_or_beta)
+            with self.assertRaises(InvalidOptionError):
+                self.get_sandbox({}, {}, ["--as-milestone=bogus"], {})
+
+    def test_wasm_flags(self):
+        def get_values(environ={}):
+            sandbox = self.get_sandbox({}, {}, [], environ)
+            return (
+                sandbox._value_for(sandbox["wasm_cflags"]),
+                sandbox._value_for(sandbox["wasm_cxxflags"]),
+            )
+
+        defaults = ["-fno-exceptions", "-fno-strict-aliasing"]
+        self.assertEqual(get_values(), (defaults, defaults))
+        self.assertEqual(
+            get_values({"WASM_CFLAGS": "-fcolor-diagnostics -DFOO"}),
+            (defaults + ["-fcolor-diagnostics", "-DFOO"], defaults),
+        )
+        self.assertEqual(
+            get_values({"WASM_CXXFLAGS": "-fcolor-diagnostics '-DBAR=a b'"}),
+            (defaults, defaults + ["-fcolor-diagnostics", "-DBAR=a b"]),
+        )
+
+    def test_wasm_cxx_clang_plugin(self):
+        sandbox = self.get_sandbox(
+            {}, {}, ["--target=x86_64-pc-windows-msvc", "--enable-clang-plugin"], {}
+        )
+        wasm_cxx = ["/usr/bin/clang++.EXE", "--target=wasm32"]
+        sandbox._dependency_overrides[
+            sandbox._depends[sandbox["wasm_cxx_with_flags"]]
+        ] = wasm_cxx
+        self.assertEqual(
+            (sandbox.get_config("WASM_CXX"), sandbox.get_config("WASM_CXX_LINK")),
+            (["/usr/bin/clang.exe", "--driver-mode=g++", "--target=wasm32"], wasm_cxx),
+        )
+
     def test_elfhack(self):
         class ReadElf:
             def __init__(self, with_relr):
@@ -150,10 +195,9 @@ class TestToolkitMozConfigure(BaseConfigureTest):
                 {},
                 ["--disable-bootstrap", "--disable-release"] + args,
             )
-            value_for_depends = getattr(sandbox, "__value_for_depends")
             # Trick the sandbox into not running too much
             dep = sandbox._depends[sandbox["c_compiler"]]
-            value_for_depends[(dep,)] = CompilerResult(
+            sandbox._dependency_overrides[dep] = CompilerResult(
                 compiler="/usr/bin/mockcc",
                 language="C",
                 type="clang",
@@ -161,7 +205,7 @@ class TestToolkitMozConfigure(BaseConfigureTest):
                 flags=[],
             )
             dep = sandbox._depends[sandbox["readelf"]]
-            value_for_depends[(dep,)] = "/usr/bin/readelf"
+            sandbox._dependency_overrides[dep] = "/usr/bin/readelf"
 
             return (
                 sandbox._value_for(sandbox["select_linker"]).KIND,

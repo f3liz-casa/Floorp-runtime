@@ -1,4 +1,3 @@
-/* -*- Mode: C++; tab-width: 20; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -7,18 +6,17 @@
 
 // You know it's going to be fun when these two show up:
 #include <algorithm>
-#include <iterator>
 
 #include "GLBlitHelper.h"
 #include "GLContext.h"
 #include "GLScreenBuffer.h"
 #include "MozFramebuffer.h"
 #include "WebGLContext.h"
-#include "WebGLContextUtils.h"
 #include "WebGLExtensions.h"
 #include "WebGLFormats.h"
 #include "WebGLRenderbuffer.h"
 #include "WebGLTexture.h"
+#include "WebGLTypes.h"
 #include "mozilla/IntegerRange.h"
 #include "mozilla/dom/WebGLRenderingContextBinding.h"
 #include "nsPrintfCString.h"
@@ -149,7 +147,7 @@ bool WebGLFBAttachPoint::IsComplete(WebGLContext* webgl,
         "Attachment has an effective format of %s,"
         " which is not renderable.",
         formatUsage->format->name);
-    fnWriteErrorInfo(info.BeginReading());
+    fnWriteErrorInfo(info.get());
     return false;
   }
   if (!formatUsage->IsExplicitlyRenderable()) {
@@ -211,17 +209,22 @@ bool WebGLFBAttachPoint::IsComplete(WebGLContext* webgl,
 }
 
 void WebGLFBAttachPoint::DoAttachment(gl::GLContext* const gl) const {
+  DoAttachment(gl, mAttachmentPoint);
+}
+
+void WebGLFBAttachPoint::DoAttachment(gl::GLContext* const gl,
+                                      const GLenum attachmentPoint) const {
   if (Renderbuffer()) {
-    Renderbuffer()->DoFramebufferRenderbuffer(mAttachmentPoint);
+    Renderbuffer()->DoFramebufferRenderbuffer(attachmentPoint);
     return;
   }
 
   if (!Texture()) {
-    MOZ_ASSERT(mAttachmentPoint != LOCAL_GL_DEPTH_STENCIL_ATTACHMENT);
+    MOZ_ASSERT(attachmentPoint != LOCAL_GL_DEPTH_STENCIL_ATTACHMENT);
     // WebGL 2 doesn't have a real attachment for this, and WebGL 1 is defered
     // and only DoAttachment if HasAttachment.
 
-    gl->fFramebufferRenderbuffer(LOCAL_GL_FRAMEBUFFER, mAttachmentPoint,
+    gl->fFramebufferRenderbuffer(LOCAL_GL_FRAMEBUFFER, attachmentPoint,
                                  LOCAL_GL_RENDERBUFFER, 0);
     return;
   }
@@ -236,7 +239,7 @@ void WebGLFBAttachPoint::DoAttachment(gl::GLContext* const gl) const {
         imageTarget = LOCAL_GL_TEXTURE_CUBE_MAP_POSITIVE_X + Layer();
       }
 
-      if (mAttachmentPoint == LOCAL_GL_DEPTH_STENCIL_ATTACHMENT) {
+      if (attachmentPoint == LOCAL_GL_DEPTH_STENCIL_ATTACHMENT) {
         gl->fFramebufferTexture2D(LOCAL_GL_FRAMEBUFFER,
                                   LOCAL_GL_DEPTH_ATTACHMENT, imageTarget.get(),
                                   texName, MipLevel());
@@ -244,7 +247,7 @@ void WebGLFBAttachPoint::DoAttachment(gl::GLContext* const gl) const {
                                   LOCAL_GL_STENCIL_ATTACHMENT,
                                   imageTarget.get(), texName, MipLevel());
       } else {
-        gl->fFramebufferTexture2D(LOCAL_GL_FRAMEBUFFER, mAttachmentPoint,
+        gl->fFramebufferTexture2D(LOCAL_GL_FRAMEBUFFER, attachmentPoint,
                                   imageTarget.get(), texName, MipLevel());
       }
       break;
@@ -253,11 +256,11 @@ void WebGLFBAttachPoint::DoAttachment(gl::GLContext* const gl) const {
     case LOCAL_GL_TEXTURE_2D_ARRAY:
     case LOCAL_GL_TEXTURE_3D:
       if (ZLayerCount() != 1) {
-        gl->fFramebufferTextureMultiview(LOCAL_GL_FRAMEBUFFER, mAttachmentPoint,
+        gl->fFramebufferTextureMultiview(LOCAL_GL_FRAMEBUFFER, attachmentPoint,
                                          texName, MipLevel(), Layer(),
                                          ZLayerCount());
       } else {
-        gl->fFramebufferTextureLayer(LOCAL_GL_FRAMEBUFFER, mAttachmentPoint,
+        gl->fFramebufferTextureLayer(LOCAL_GL_FRAMEBUFFER, attachmentPoint,
                                      texName, MipLevel(), Layer());
       }
       break;
@@ -295,10 +298,9 @@ Maybe<double> WebGLFBAttachPoint::GetParameter(WebGLContext* webgl,
     WebGLContext::EnumName(attachment, &attachmentName);
     if (webgl->IsWebGL2()) {
       webgl->ErrorInvalidOperation("No attachment at %s.",
-                                   attachmentName.BeginReading());
+                                   attachmentName.get());
     } else {
-      webgl->ErrorInvalidEnum("No attachment at %s.",
-                              attachmentName.BeginReading());
+      webgl->ErrorInvalidEnum("No attachment at %s.", attachmentName.get());
     }
     return Nothing();
   }
@@ -874,25 +876,51 @@ void WebGLFramebuffer::ResolveAttachmentData() const {
       if (!imageInfo || !imageInfo->mUninitializedSlices)
         continue;  // Nothing attached, or already has data.
 
-      const auto fnClearBuffer = [&]() {
-        const auto& format = imageInfo->mFormat->format;
-        MOZ_ASSERT(format->estimatedBytesPerPixel <= sizeof(uiZeros));
-        MOZ_ASSERT(format->estimatedBytesPerPixel <= sizeof(iZeros));
-        MOZ_ASSERT(format->estimatedBytesPerPixel <= sizeof(fZeros));
+      const auto& format = imageInfo->mFormat->format;
+      MOZ_ASSERT(format->estimatedBytesPerPixel <= sizeof(uiZeros));
+      MOZ_ASSERT(format->estimatedBytesPerPixel <= sizeof(iZeros));
+      MOZ_ASSERT(format->estimatedBytesPerPixel <= sizeof(fZeros));
 
-        switch (cur->mAttachmentPoint) {
+      // Clear every aspect of the image, not just the one for this attachment
+      // point: the image may also be visible through the other depth/stencil
+      // attachment point, here or in another framebuffer.
+      GLenum clearAttachPoint = cur->mAttachmentPoint;
+      if (format->d && format->s) {
+        clearAttachPoint = LOCAL_GL_DEPTH_STENCIL_ATTACHMENT;
+      } else if (format->d) {
+        clearAttachPoint = LOCAL_GL_DEPTH_ATTACHMENT;
+      } else if (format->s) {
+        clearAttachPoint = LOCAL_GL_STENCIL_ATTACHMENT;
+      }
+
+      // If this framebuffer already exposes the image through both the depth
+      // and stencil attachment points, it can be cleared in place.
+      const bool clearInPlace =
+          clearAttachPoint == cur->mAttachmentPoint ||
+          (clearAttachPoint == LOCAL_GL_DEPTH_STENCIL_ATTACHMENT &&
+           mDepthAttachment.IsEquivalentForFeedback(mStencilAttachment));
+
+      const auto fnClearBuffer = [&]() {
+        switch (clearAttachPoint) {
           case LOCAL_GL_DEPTH_ATTACHMENT:
             gl->fClearBufferfv(LOCAL_GL_DEPTH, 0, fOne);
             break;
           case LOCAL_GL_STENCIL_ATTACHMENT:
             gl->fClearBufferiv(LOCAL_GL_STENCIL, 0, iZeros);
             break;
+          case LOCAL_GL_DEPTH_STENCIL_ATTACHMENT:
+            gl->fClearBufferfv(LOCAL_GL_DEPTH, 0, fOne);
+            gl->fClearBufferiv(LOCAL_GL_STENCIL, 0, iZeros);
+            break;
           default:
-            MOZ_ASSERT(cur->mAttachmentPoint !=
-                       LOCAL_GL_DEPTH_STENCIL_ATTACHMENT);
             const uint32_t drawBuffer =
                 cur->mAttachmentPoint - LOCAL_GL_COLOR_ATTACHMENT0;
             MOZ_ASSERT(drawBuffer <= 100);
+            std::vector<GLenum> drawBuffersForClear(drawBuffer + 1,
+                                                    LOCAL_GL_NONE);
+            drawBuffersForClear[drawBuffer] = cur->mAttachmentPoint;
+            gl->fDrawBuffers(drawBuffersForClear.size(),
+                             drawBuffersForClear.data());
             switch (format->componentType) {
               case webgl::ComponentType::Int:
                 gl->fClearBufferiv(LOCAL_GL_COLOR, drawBuffer, iZeros);
@@ -913,17 +941,22 @@ void WebGLFramebuffer::ResolveAttachmentData() const {
         const gl::ScopedBindFramebuffer scopedBindFB(gl, scopedFB.FB());
         for (const auto z : IntegerRange(imageInfo->mDepth)) {
           if ((*imageInfo->mUninitializedSlices)[z]) {
-            gl->fFramebufferTextureLayer(LOCAL_GL_FRAMEBUFFER,
-                                         cur->mAttachmentPoint, tex->mGLName,
-                                         cur->MipLevel(), z);
+            gl->fFramebufferTextureLayer(LOCAL_GL_FRAMEBUFFER, clearAttachPoint,
+                                         tex->mGLName, cur->MipLevel(), z);
             fnClearBuffer();
           }
         }
+      } else if (!clearInPlace) {
+        const gl::ScopedFramebuffer scopedFB(gl);
+        const gl::ScopedBindFramebuffer scopedBindFB(gl, scopedFB.FB());
+        cur->DoAttachment(gl, clearAttachPoint);
+        fnClearBuffer();
       } else {
         fnClearBuffer();
       }
       imageInfo->mUninitializedSlices.reset();
     }
+    RefreshDrawBuffers();
     return;
   }
 
@@ -986,7 +1019,7 @@ WebGLFramebuffer::CompletenessInfo::~CompletenessInfo() {
 // Entrypoints
 
 FBStatus WebGLFramebuffer::CheckFramebufferStatus() const {
-  if (MOZ_UNLIKELY(mOpaque && !mInOpaqueRAF)) {
+  if (mOpaque && !mInOpaqueRAF) [[unlikely]] {
     // Opaque Framebuffers are considered incomplete outside of a RAF.
     return LOCAL_GL_FRAMEBUFFER_UNSUPPORTED;
   }
@@ -1063,13 +1096,12 @@ FBStatus WebGLFramebuffer::CheckFramebufferStatus() const {
     }
     MOZ_ASSERT(info.width && info.height);
     mCompletenessInfo = std::move(info);
-    info.fb = nullptr;  // Don't trigger the invalidation warning.
     return LOCAL_GL_FRAMEBUFFER_COMPLETE;
   } while (false);
 
   MOZ_ASSERT(ret != LOCAL_GL_FRAMEBUFFER_COMPLETE);
   mContext->GenerateWarning("Framebuffer not complete. (status: 0x%04x) %s",
-                            ret.get(), statusInfo.BeginReading());
+                            ret.get(), statusInfo.get());
   return ret;
 }
 
@@ -1196,7 +1228,7 @@ bool WebGLFramebuffer::FramebufferAttach(const GLenum attachEnum,
   MOZ_ASSERT(mContext->mBoundDrawFramebuffer == this ||
              mContext->mBoundReadFramebuffer == this);
 
-  if (MOZ_UNLIKELY(mOpaque)) {
+  if (mOpaque) [[unlikely]] {
     // An opaque framebuffer's attachments cannot be inspected or changed.
     return false;
   }
@@ -1228,7 +1260,7 @@ Maybe<double> WebGLFramebuffer::GetAttachmentParameter(GLenum attachEnum,
         " STENCIL_ATTACHMENT for a framebuffer.");
     return Nothing();
   }
-  if (MOZ_UNLIKELY(mOpaque)) {
+  if (mOpaque) [[unlikely]] {
     mContext->ErrorInvalidOperation(
         "An opaque framebuffer's attachments cannot be inspected or changed.");
     return Nothing();
@@ -1606,6 +1638,38 @@ void WebGLFramebuffer::BlitFramebuffer(WebGLContext* webgl, GLint _srcX0,
   const auto& gl = webgl->gl;
   const ScopedDrawCallWrapper wrapper(*webgl);
 
+  const auto hasMultipleColorAttachmentsOrNonZeroBaseLevel =
+      [](const WebGLFramebuffer* fb) {
+        if (!fb) return false;
+
+        bool hasColorAttachment = false;
+        for (size_t i = 0; i < fb->mColorDrawBuffers.size(); ++i) {
+          const auto& cur = fb->mColorDrawBuffers[i];
+          if (!cur->HasAttachment()) continue;
+          if (!fb->mDrawBufferEnabled[i]) continue;
+          if (hasColorAttachment) return true;
+          hasColorAttachment = true;
+
+          const auto& texture = cur->Texture();
+          if (texture && texture->Es3_level_base() > 0) return true;
+        }
+        return false;
+      };
+
+  // All Mali devices as of this writing require a glFinish() call when
+  // using multiple color attachments or non-zero base level textures.
+  //
+  // ANGLE will do this for us, but if we're not on ANGLE we need to.
+  if (hasMultipleColorAttachmentsOrNonZeroBaseLevel(dstFB)) {
+    int32_t forceFinish = StaticPrefs::
+        webgl_workarounds_finish_before_blitframebuffer_with_multiple_attachments();
+    if (forceFinish >= 0 &&
+        (forceFinish > 0 ||
+         (gl->Vendor() == gl::GLVendor::ARM && !gl->IsANGLE()))) {
+      gl->fFinish();
+    }
+  }
+
   gl->fBlitFramebuffer(srcP0.x, srcP0.y, srcP1.x, srcP1.y, dstP0.x, dstP0.y,
                        dstP1.x, dstP1.y, mask, filter);
 
@@ -1618,8 +1682,8 @@ void WebGLFramebuffer::BlitFramebuffer(WebGLContext* webgl, GLint _srcX0,
 
     // src -Blit-> fbB -DrawBlit-> fbC -Blit-> dst
 
-    const auto fbB = gl::MozFramebuffer::Create(gl, {1, 1}, 0, false);
-    const auto fbC = gl::MozFramebuffer::Create(gl, {1, 1}, 0, false);
+    const auto fbB = gl::MozFramebuffer::Create(gl, {1, 1}, 0, false, false);
+    const auto fbC = gl::MozFramebuffer::Create(gl, {1, 1}, 0, false, false);
 
     // -
 

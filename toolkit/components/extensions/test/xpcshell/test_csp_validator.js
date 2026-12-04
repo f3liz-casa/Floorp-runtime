@@ -1,5 +1,3 @@
-/* -*- Mode: indent-tabs-mode: nil; js-indent-level: 2 -*- */
-/* vim: set sts=2 sw=2 et tw=80: */
 "use strict";
 
 const cps = Cc["@mozilla.org/addons/content-policy;1"].getService(
@@ -195,6 +193,11 @@ add_task(async function test_csp_validator() {
       `${directive} 'self' 'nonce-01234'; ${other} 'self';`,
       `\u2018${directive}\u2019 directive contains a forbidden 'nonce-*' keyword`
     );
+
+    checkPolicy(
+      `${directive} 'self' 'url-sha256-AAAA'; ${other} 'self';`,
+      `\u2018${directive}\u2019 directive contains a forbidden 'url-*' keyword`
+    );
   }
 });
 
@@ -273,7 +276,9 @@ add_task(async function test_csp_validator_extension_pages() {
     "\u2018script-src\u2019 directive contains a forbidden 'unsafe-eval' keyword"
   );
 
-  // Localhost is invalid
+  // Localhost is invalid under normal circumstance, but passes through
+  // if validated under CSP_ALLOW_LOCALHOST, which is the validation
+  // setting used for temporarily loaded extensions.
   for (let src of [
     "http://localhost",
     "https://localhost",
@@ -284,6 +289,15 @@ add_task(async function test_csp_validator_extension_pages() {
     checkPolicy(
       `script-src 'self' ${src};`,
       `\u2018script-src\u2019 directive contains a forbidden ${protocol}: protocol source`
+    );
+
+    equal(
+      cps.validateAddonCSP(
+        `script-src 'self' ${src}`,
+        Ci.nsIAddonContentPolicy.CSP_ALLOW_LOCALHOST
+      ),
+      null,
+      `Localhost source should be allowed by CSP_ALLOW_LOCALHOST: ${src}`
     );
   }
 
@@ -318,5 +332,65 @@ add_task(async function test_csp_validator_extension_pages() {
       `${directive} 'self' 'nonce-01234'; ${other} 'self';`,
       `\u2018${directive}\u2019 directive contains a forbidden 'nonce-*' keyword`
     );
+
+    checkPolicy(
+      `${directive} 'self' 'url-sha256-AAAA'; ${other} 'self';`,
+      `\u2018${directive}\u2019 directive contains a forbidden 'url-*' keyword`
+    );
   }
 });
+
+add_task(async function test_csp_validator_sandbox_pages() {
+  const checkPolicy = (policy, expectedResult) => {
+    info(`Checking policy: ${policy}`);
+
+    const result = cps.validateAddonSandboxCSP(policy);
+    equal(result, expectedResult);
+  };
+
+  // Validate hard coded default csp
+  const defaultPolicy = "sandbox allow-scripts; script-src 'self';";
+  checkPolicy(defaultPolicy, null);
+
+  for (const policy of [
+    "script-src 'self';",
+    "script-src 'self'; default-src 'self';",
+  ]) {
+    checkPolicy(
+      policy,
+      "Policy is missing a required \u2018sandbox\u2019 directive"
+    );
+    checkPolicy(`sandbox allow-scripts; ${policy}`, null);
+  }
+
+  for (const policy of [
+    "sandbox allow-same-origin;",
+    "sandbox allow-scripts allow-same-origin;",
+  ]) {
+    checkPolicy(
+      policy,
+      "‘sandbox’ directive contains a forbidden 'allow-same-origin' keyword"
+    );
+  }
+
+  // check with all existing sandbox flags except for allow-same-origin
+  checkPolicy(
+    `sandbox allow-downloads allow-downloads-without-user-activation allow-forms allow-modals allow-orientation-lock allow-pointer-lock allow-popups allow-popups-to-escape-sandbox allow-presentation allow-scripts allow-storage-access-by-user-activation allow-top-navigation allow-top-navigation-by-user-activation allow-top-navigation-to-custom-protocols; script-src 'unsafe-inline' 'unsafe-eval' https: http: data: blob: 'self';`,
+    null
+  );
+});
+
+add_task(
+  { pref_set: [["security.csp.url-hashes.enabled", false]] },
+  async function test_csp_validator_url_hashes_disabled() {
+    // Without the pref, url hashes aren't parsed, and are ignored like any other
+    // unknown source expression.
+    equal(
+      cps.validateAddonCSP(
+        "script-src 'self' 'url-sha256-AAAA';",
+        Ci.nsIAddonContentPolicy.CSP_ALLOW_ANY
+      ),
+      null
+    );
+  }
+);

@@ -1,4 +1,4 @@
-# Testing
+# Remote protocol testing
 
 The Remote Protocol has unit- and functional tests located under different folders:
 
@@ -24,7 +24,7 @@ chatty, it can sometimes be useful to run the tests in sequence:
 The unit tests will appear as part of the `X` (for _xpcshell_) jobs
 on Treeherder.
 
-[xpcshell]: /testing/xpcshell/index.rst
+[xpcshell]: /testing/xpcshell/index.md
 
 ## Browser Chrome Mochitests
 
@@ -95,7 +95,7 @@ More customizations for [Mocha] can be found in its own documentation.
 
 Test expectation metadata is collected in [TestExpectations.json]
 via log parsing and a custom Mocha reporter under
-_remote/test/puppeteer/json-mocha-reporter.js_. For Nightly, overrides to these expectations
+_remote/test/puppeteer/json-mocha-reporter.cjs_. For Nightly, overrides to these expectations
 are stored in [CanaryTestExpectations.json].
 
 Check the upstream [Puppeteer test suite] documentation for instructions on
@@ -110,6 +110,14 @@ To schedule all the Remote Protocol tests on try, you can use the
 % ./mach try --preset remote-protocol
 ```
 
+This preset will schedule tests related to the Remote Protocol component on
+various platforms. You can reduce the number of tasks by filtering on platforms
+(e.g. linux) or build type (e.g. opt):
+
+```shell
+% ./mach try --preset remote-protocol -xq "'linux 'opt"
+```
+
 But you can also schedule tests by selecting relevant jobs yourself:
 
 ```shell
@@ -121,6 +129,6 @@ But you can also schedule tests by selecting relevant jobs yourself:
 [Mocha]: https://mochajs.org/
 [exclusive tests]: https://mochajs.org/#exclusive-tests
 [track progress]: https://puppeteer.github.io/ispuppeteerfirefoxready/
-[try preset]: /tools/try/presets
-[TestExpectations.json]: https://searchfox.org/mozilla-central/source/remote/test/puppeteer/test/TestExpectations.json
-[CanaryTestExpectations.json]: https://searchfox.org/mozilla-central/source/remote/test/puppeteer/test/CanaryTestExpectations.json
+[try preset]: /tools/try/presets.md
+[TestExpectations.json]: https://searchfox.org/firefox-main/source/remote/test/puppeteer/test/TestExpectations.json
+[CanaryTestExpectations.json]: https://searchfox.org/firefox-main/source/remote/test/puppeteer/test/CanaryTestExpectations.json

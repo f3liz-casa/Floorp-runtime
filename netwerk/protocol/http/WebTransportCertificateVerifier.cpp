@@ -1,13 +1,13 @@
-/* -*- Mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "WebTransportCertificateVerifier.h"
+
 #include "ScopedNSSTypes.h"
-#include "nss/mozpkix/pkixutil.h"
-#include "nss/mozpkix/pkixcheck.h"
 #include "hasht.h"
+#include "nss/mozpkix/pkixcheck.h"
+#include "nss/mozpkix/pkixutil.h"
 
 namespace mozilla::psm {
 
@@ -53,6 +53,15 @@ class ServerCertHashesTrustDomain : public mozilla::pkix::TrustDomain {
       mozilla::pkix::Input signature,
       mozilla::pkix::Input subjectPublicKeyInfo) override;
 
+  virtual mozilla::pkix::Result CheckMLDSAParameterSetIsAcceptable(
+      mozilla::pkix::EndEntityOrCA endEntityOrCA,
+      mozilla::pkix::MLDSAParameterSet parameterSet) override;
+
+  virtual mozilla::pkix::Result VerifyMLDSASignedData(
+      mozilla::pkix::Input data, mozilla::pkix::MLDSAParameterSet parameterSet,
+      mozilla::pkix::Input signature,
+      mozilla::pkix::Input subjectPublicKeyInfo) override;
+
   virtual mozilla::pkix::Result DigestBuf(
       mozilla::pkix::Input item, mozilla::pkix::DigestAlgorithm digestAlg,
       /*out*/ uint8_t* digestBuf, size_t digestBufLen) override;
@@ -67,8 +76,7 @@ class ServerCertHashesTrustDomain : public mozilla::pkix::TrustDomain {
       const mozilla::pkix::CertID& certID, mozilla::pkix::Time time,
       mozilla::pkix::Duration validityDuration,
       /*optional*/ const mozilla::pkix::Input* stapledOCSPResponse,
-      /*optional*/ const mozilla::pkix::Input* aiaExtension,
-      /*optional*/ const mozilla::pkix::Input* sctExtension) override;
+      /*optional*/ const mozilla::pkix::Input* aiaExtension) override;
 
   virtual mozilla::pkix::Result IsChainValid(
       const mozilla::pkix::DERArray& certChain, mozilla::pkix::Time time,
@@ -147,6 +155,22 @@ mozilla::pkix::Result ServerCertHashesTrustDomain::VerifyECDSASignedData(
   return mozilla::pkix::Result::FATAL_ERROR_LIBRARY_FAILURE;
 }
 
+mozilla::pkix::Result
+ServerCertHashesTrustDomain::CheckMLDSAParameterSetIsAcceptable(
+    mozilla::pkix::EndEntityOrCA endEntityOrCA,
+    mozilla::pkix::MLDSAParameterSet parameterSet) {
+  // serverCertificateHashes only permits ECDSA keys.
+  return mozilla::pkix::Result::ERROR_UNSUPPORTED_KEYALG;
+}
+
+mozilla::pkix::Result ServerCertHashesTrustDomain::VerifyMLDSASignedData(
+    mozilla::pkix::Input data, mozilla::pkix::MLDSAParameterSet parameterSet,
+    mozilla::pkix::Input signature, mozilla::pkix::Input subjectPublicKeyInfo) {
+  MOZ_ASSERT_UNREACHABLE("not expecting this to be called");
+
+  return mozilla::pkix::Result::FATAL_ERROR_LIBRARY_FAILURE;
+}
+
 mozilla::pkix::Result ServerCertHashesTrustDomain::DigestBuf(
     mozilla::pkix::Input item, mozilla::pkix::DigestAlgorithm digestAlg,
     /*out*/ uint8_t* digestBuf, size_t digestBufLen) {
@@ -169,8 +193,7 @@ mozilla::pkix::Result ServerCertHashesTrustDomain::CheckRevocation(
     const mozilla::pkix::CertID& certID, mozilla::pkix::Time time,
     mozilla::pkix::Duration validityDuration,
     /*optional*/ const mozilla::pkix::Input* stapledOCSPResponse,
-    /*optional*/ const mozilla::pkix::Input* aiaExtension,
-    /*optional*/ const mozilla::pkix::Input* sctExtension) {
+    /*optional*/ const mozilla::pkix::Input* aiaExtension) {
   MOZ_ASSERT_UNREACHABLE("not expecting this to be called");
 
   return mozilla::pkix::Result::FATAL_ERROR_LIBRARY_FAILURE;

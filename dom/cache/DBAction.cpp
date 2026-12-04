@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -11,6 +9,7 @@
 #include "mozStorageCID.h"
 #include "mozilla/AppShutdown.h"
 #include "mozilla/Assertions.h"
+#include "mozilla/GeckoTrace.h"
 #include "mozilla/dom/cache/Connection.h"
 #include "mozilla/dom/cache/DBSchema.h"
 #include "mozilla/dom/cache/FileUtils.h"
@@ -85,20 +84,19 @@ void DBAction::RunOnTarget(
 
   // If there is no previous Action, then we must open one.
   if (!conn) {
-    QM_TRY_UNWRAP(conn,
-                  OpenConnection(*aDirectoryMetadata, *dbDir, aMaybeCipherKey),
-                  QM_VOID, resolveErr);
-    MOZ_DIAGNOSTIC_ASSERT(conn);
+    QM_TRY_INSPECT(const auto& rawConn,
+                   OpenConnection(*aDirectoryMetadata, *dbDir, aMaybeCipherKey),
+                   QM_VOID, resolveErr);
+    MOZ_DIAGNOSTIC_ASSERT(rawConn);
 
-    // Save this connection in the shared Data object so later Actions can
-    // use it.  This avoids opening a new connection for every Action.
+    // Use our special wrapped connection class. This will let us perform
+    // some clean up operations once the connection is closed.
+    conn = new Connection(rawConn);
+    // Save this connection in the shared Data object so later Actions can use
+    // it. This avoids opening a new connection and running cleanup operations
+    // for every Action.
     if (aOptionalData) {
-      // Since we know this connection will be around for as long as the
-      // Cache is open, use our special wrapped connection class.  This
-      // will let us perform certain operations once the Cache origin
-      // is closed.
-      nsCOMPtr<mozIStorageConnection> wrapped = new Connection(conn);
-      aOptionalData->SetConnection(wrapped);
+      aOptionalData->SetConnection(conn);
     }
   }
 
@@ -145,6 +143,8 @@ void SyncDBAction::RunWithDBOnTarget(
 Result<nsCOMPtr<mozIStorageConnection>, nsresult> OpenDBConnection(
     const CacheDirectoryMetadata& aDirectoryMetadata, nsIFile& aDBFile,
     const Maybe<CipherKey>& aMaybeCipherKey) {
+  GECKO_TRACE_SCOPE("dom::cache", "OpenDBConnection");
+
   MOZ_ASSERT(!NS_IsMainThread());
   MOZ_DIAGNOSTIC_ASSERT(aDirectoryMetadata.mDirectoryLockId >= -1);
   MOZ_DIAGNOSTIC_ASSERT_IF(aDirectoryMetadata.mIsPrivate, aMaybeCipherKey);

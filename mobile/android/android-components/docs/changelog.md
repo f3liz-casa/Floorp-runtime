@@ -4,9 +4,266 @@ title: Changelog
 permalink: /changelog/
 ---
 
-# 143.0 (In Development)
+# 162.0 (In Development)
+* **concept-engine**
+  * Added an optional `title` to `HitResult.IMAGE_SRC`.
+  * 🆕 Added `EngineSession.requestPictureInPicture` and `EngineSession.exitPictureInPicture` to ask the engine for a picture-in-picture window for the video a session is playing, and to tell it the window has been closed so it can release the state it holds. [Bug 2075323](https://bugzilla.mozilla.org/show_bug.cgi?id=2075323)
+  * 🆕 Added `Settings.creditCardSecurityCodeEnabled` to control whether credit card security codes (CVV) are captured from web forms. [Bug 2089899](https://bugzilla.mozilla.org/show_bug.cgi?id=2089899)
+* **support-utils**
+  * 🆕 Added `String.validateCreditCardNumber()`, which checks that a credit card number has only digits, matches a known card network and passes the Luhn check. It moved here from Fenix. [Bug 2090313](https://bugzilla.mozilla.org/show_bug.cgi?id=2090313)
+  * 🆕 Added `CertificateDetails`, with `X509Certificate.toCertificateDetails()`, `CertificateDetails.toIssuedTo()` and `CertificateDetails.issuerDisplayName()`, for showing who a website's certificate was issued to and who verified it, and the `eu_trust_mark` and `eu_trust_mark_inverted` drawables for showing the EU trust mark of a Qualified Website Authentication Certificate (QWAC). They moved here from Fenix so Focus can use them too. [Bug 2082529](https://bugzilla.mozilla.org/show_bug.cgi?id=2082529)
+  * 🆕 Added `SwitchTabIntent`, holding the action and extra of the intent asking the app to bring the browser back on a tab. [Bug 2090245](https://bugzilla.mozilla.org/show_bug.cgi?id=2090245)
+* **support-locale**
+  * Added a new API `LocaleManager#onAttachBaseContext` that applies only the configuration changes for the locale without cached values. Should only be used in `attachBaseContext` overrides for `Application` and `Activity` classes.
+    *  The API, similar to the others in `LocaleManager` assumes `enableSplit` is disabled for App Bundle splits; languages will be in the base package.
+  * ⚠️ **Breaking change**: Renamed `LocaleManager#updateResources` to `LocaleManager#onConfigurationChanged` to make it's API use case clear. Should only be used in `onConfigurationChanged` overrides typically in `Application`, `Activity`, `Fragment` classes.
+* **support-test**
+  * 🆕 Added `assertNoUncaughtException`.
+* **feature-importer**
+    * ⚠️ **Breaking change**: `BookmarkImporter` is replaced by `ImporterScreen`, which takes a `FileImporter` and the dialog title, so it can import both bookmarks and passwords. The file picker uses the new `FileImporter.mimeType`. `ImporterMiddleware` takes a `FileImporter`. `ImporterAction.FileSelected` takes a nullable `Uri`, where `null` means the user canceled picking a file, and replaces `ImporterAction.FileSelectionCanceled`. `ImporterEvent` is now `Parcelable`, and `ImporterEvent.Failure` and `ImporterAction.ImportFailed` carry a `FileImporterError`. [Bug 2041577](https://bugzilla.mozilla.org/show_bug.cgi?id=2041577)
+* **lib-bookmarks-file**
+    * ⚠️ **Breaking change**: `htmlImporter` is now an extension of `FileImporter.Companion`. It takes a `FileParser<BookmarksParseResult>`, returns a `FileImporter<BookmarksImportResult>` and reports failures as a `FileImporterException`. [Bug 2041577](https://bugzilla.mozilla.org/show_bug.cgi?id=2041577)
+* **lib-passwords-file**
+    * ⚠️ **Breaking change**: `csvImporter` is now an extension of `FileImporter.Companion`. It takes a `FileParser<PasswordsParseResult>` and returns a `FileImporter<PasswordsImportResult>`. [Bug 2041577](https://bugzilla.mozilla.org/show_bug.cgi?id=2041577)
+* **lib-bookmark-parser-jsoup**
+    * ⚠️ **Breaking change**: `jsoupParser` is now an extension of `FileParser.Companion` and returns a `FileParser<BookmarksParseResult>`. Parse failures are reported as a `FileParserException` carrying a `BookmarksParseError`. [Bug 2041577](https://bugzilla.mozilla.org/show_bug.cgi?id=2041577)
+* **lib-password-parser-csv**
+    * ⚠️ **Breaking change**: `CsvPasswordsFileParser` implements `FileParser<PasswordsParseResult>`. Parse failures are reported as a `FileParserException` carrying a `PasswordsParseError`. [Bug 2041577](https://bugzilla.mozilla.org/show_bug.cgi?id=2041577)
+* **concept-bookmarks-file**, **concept-passwords-file** and **feature-password-importer**
+    * ⚠️ **Breaking change**: Removed. Use `FileImporter` from `concept-file-importer` and `feature-importer` instead. [Bug 2041577](https://bugzilla.mozilla.org/show_bug.cgi?id=2041577)
+* **concept-bookmarks-parser**
+    * ⚠️ **Breaking change**: Removed. Use `FileParser<BookmarksParseResult>` from `concept-file-parser`, with `BookmarksParseResult` and `BookmarksParseError` from `lib-bookmark-parser-jsoup`, instead of `BookmarksFileParser` and `BookmarksParserError`. [Bug 2041577](https://bugzilla.mozilla.org/show_bug.cgi?id=2041577)
+* **concept-passwords-parser**
+    * ⚠️ **Breaking change**: Removed. Use `FileParser<PasswordsParseResult>` from `concept-file-parser`, with `PasswordsParseResult` and `PasswordsParseError` from `lib-password-parser-csv`, instead of `PasswordsFileParser` and `PasswordsParserError`. [Bug 2041577](https://bugzilla.mozilla.org/show_bug.cgi?id=2041577)
+* **compose-draggable**
+    * Added `fixedItems` to `createListInteractionState` for list items which cannot be dragged but can have other items moved next to or dropped onto them. [Bug 2086549](https://bugzilla.mozilla.org/show_bug.cgi?id=2086549)
+    * A list item moved by live reordering now animates into its new position when dropped. [Bug 2086549](https://bugzilla.mozilla.org/show_bug.cgi?id=2086549)
+    * ⚠️ **Breaking change**: `InteractionState.List` finds the item in a `LazyListState` with `getLazyListItemInfo`, instead of `getLazyGridItemInfo` which now only exists on `InteractionState.Grid`. Removed `InteractionState.List.copyWithNewIndex`, as lists look up the dragged item by its key, so `InteractionState.List.Active.index` stays the index the item had when the drag started. [Bug 2086549](https://bugzilla.mozilla.org/show_bug.cgi?id=2086549)
+    * A dragged list item no longer jumps back to where it was when live reordering moves it. [Bug 2086549](https://bugzilla.mozilla.org/show_bug.cgi?id=2086549)
+    * ⚠️ **Breaking change**: Added `ListInteractionState.onDraggedItemPositioned` and `ListInteractionState.updateListLayoutCoordinates`, which custom `ListInteractionState` implementations must implement, to keep a dragged list item under the finger also when the list lays it out out of view. [Bug 2086549](https://bugzilla.mozilla.org/show_bug.cgi?id=2086549)
+    * `InteractableDragItemContainer` for lists and for grids keeps the dragged item composed while it is scrolled out of view, callers no longer need to. [Bug 2086549](https://bugzilla.mozilla.org/show_bug.cgi?id=2086549)
+    * ⚠️ **Breaking change**: Replaced `ListInteractionState.previousItemAnimatableOffset` with `ListInteractionState.computeDroppedItemOffset`, which custom `ListInteractionState` implementations must implement, to keep a dropped list item where it was let go of when the list moves it only after that, as without live reordering, instead of drawing it for a frame away from there. [Bug 2086549](https://bugzilla.mozilla.org/show_bug.cgi?id=2086549)
+    * Added `scrollZoneHeight` to `createListInteractionState`, for the height of the areas at the start and at the end of a list in which a dragged item scrolls it once it went past the edge of the list there, instead of a third of the first visible item. [Bug 2086549](https://bugzilla.mozilla.org/show_bug.cgi?id=2086549)
+    * The areas at the start and at the end of a list in which a dragged item scrolls it by default are no longer sized from the dragged item when this is the first visible item. [Bug 2086552](https://bugzilla.mozilla.org/show_bug.cgi?id=2086552)
+    * Added `ItemInteractionHandler.onDragEnd`, called instead of `onDragCancel` when the user lets go of a dragged item without dropping it onto another item. By default it calls `onDragCancel`. [Bug 2086550](https://bugzilla.mozilla.org/show_bug.cgi?id=2086550)
+    * Added `interceptInteractionMode` to `createListInteractionState`, to retarget or reject the interaction the list finds for a dragged item. The interaction it returns is optionally shown via a Rect parameter and acted upon when the user lets go. [Bug 2090877](https://bugzilla.mozilla.org/show_bug.cgi?id=2090877)
+* **feature-pictureinpicture**
+    * 🆕 New component showing the video a tab is playing in a picture-in-picture window. [Bug 2075323](https://bugzilla.mozilla.org/show_bug.cgi?id=2075323)
+* **browser-state**
+    * 🆕 Added `PictureInPictureAction` and `BrowserState.pictureInPictureWindow`, which track the picture-in-picture window and the session it shows. [Bug 2075323](https://bugzilla.mozilla.org/show_bug.cgi?id=2075323)
+* **feature-media**
+    * ⚠️ **Breaking change**: Removed `AbstractMediaSessionService.ACTION_SWITCH_TAB` and `AbstractMediaSessionService.EXTRA_TAB_ID`. Use `SwitchTabIntent` from `support-utils` instead. [Bug 2090245](https://bugzilla.mozilla.org/show_bug.cgi?id=2090245)
+* **concept-storage**
+  * ⚠️ **Breaking change**: `cardCvv` no longer has a default value in `CreditCard`, `NewCreditCardFields` and `UpdatableCreditCardFields`. Added a required `cardCvv` to `CreditCardEntry`. [Bug 2089899](https://bugzilla.mozilla.org/show_bug.cgi?id=2089899)
+* **browser-engine-gecko**
+  * The credit card security code now passes between GeckoView and `CreditCardEntry`, and the stored security code goes to GeckoView when it fetches credit cards. [Bug 2089899](https://bugzilla.mozilla.org/show_bug.cgi?id=2089899)
+* **service-sync-autofill**
+  * `GeckoCreditCardsAddressesStorageDelegate` saves the security code from `CreditCardEntry`. [Bug 2089899](https://bugzilla.mozilla.org/show_bug.cgi?id=2089899)
+* **feature-prompts**
+  * 🆕 Added `CreditCardDelegate.isSecurityCodeSaveEnabled`, `CreditCardDelegate.saveSecurityCode` and `CreditCardDelegate.onSaveSecurityCodeChanged`. When `isSecurityCodeSaveEnabled` is true, the save credit card prompt shows the security code, a "Save security codes" toggle, and an edit button that opens an edit card sheet. [Bug 2089899](https://bugzilla.mozilla.org/show_bug.cgi?id=2089899)
+  * **Behavior change**: When `isSecurityCodeSaveEnabled` is false, the save credit card prompt no longer confirms the security code. [Bug 2089899](https://bugzilla.mozilla.org/show_bug.cgi?id=2089899)
+* **feature-media**
+    * ⚠️ **Breaking change**: `RecordingDevicesMiddleware` now requires an explicit `CoroutineScope` to be provided by callers. The constructor no longer supplies a default scope value, improving lifecycle ownership and scope management. [Bug 2086075](https://la.org/show_bug.cgi?id=2086075)
+* **service-firefox-accounts** and **concept-sync**
+    * 🆕 Added an optional parameter determining whether or not to ignore cache when calling `DeviceConstellation.refreshDevices`. [Bug 2088410](https://bugzilla.mozilla.org/show_bug.cgi?id=2088410)
+* **feature-customtabs**
+    * 🆕 Added an optional `desktopMode` to `CustomTabIntentProcessor` to create custom tabs in desktop or mobile mode regardless of the browser default. [Bug 2095645](https://bugzilla.mozilla.org/show_bug.cgi?id=2095645)
+* **feature-tabs**
+    * 🆕 Added an optional `desktopMode` to `CustomTabsUseCases.AddCustomTabUseCase`, overriding `BrowserState.desktopMode`. [Bug 2095645](https://bugzilla.mozilla.org/show_bug.cgi?id=2095645)
+
+# 161.0
+* **browser-state**
+    * Added `TabSessionState.listenToPageActive` and `ListenToPageAction` (`ListenToPageActivated`, `ListenToPageDeactivated`) to track which tab is being read out loud by Listen to Page. [Bug 2072957](https://bugzilla.mozilla.org/show_bug.cgi?id=2072957)
+* **feature-media**
+    * ⚠️ **Breaking change**: Added `MediaSessionDelegate.handleMediaUpdated`, which `MediaSessionFeature` calls instead of the playing, paused or stopped handler when only the media tab's title, URL or icon changed. [Bug 2085570](https://bugzilla.mozilla.org/show_bug.cgi?id=2085570)
+* **lib-installation-blockstore**
+    * New component that checks for app reinstalls. [Bug 2084343](https://bugzilla.mozilla.org/show_bug.cgi?id=2084343)
+* **browser-state**, **feature-search**
+    * 🆕 Added `SearchEngineAccessPoint.partnerCode`, the partner code the access point's URLs were built with, for consumers that need the code itself rather than a search URL. [Bug 2086236](https://bugzilla.mozilla.org/show_bug.cgi?id=2086236)
+* **browser-state**, **feature-search**
+    * 🆕 Added `SearchEngine.accessPoints`, the per search access point URLs and telemetry suffixes a search-config-v3 engine defines, along with the `SearchEngine.accessPoint` extension that resolves one with a fallback to `default`, and `buildSearchUrl` and `buildSuggestionsURL` overloads that take an access point. Engines from a configuration that does not vary by access point are unaffected. [Bug 2075348](https://bugzilla.mozilla.org/show_bug.cgi?id=2075348)
 * **support-ktx**
-  * 🚒 Bug fixed [Bug 1987065](https://bugzilla.mozilla.org/show_bug.cgi?id=1987065). Added back the API checks for `Window.setupPersistentInsets` and `ImeInsetsSynchronizer.setup` as on Android <13 the insets framework is not reliable.
+    * Added `String.toSnakeCase`, which returns a camelCase or PascalCase string in snake_case. [Bug 2084683](https://bugzilla.mozilla.org/show_bug.cgi?id=2084683)
+* **feature-app-links**
+    * ⚠️ **Breaking change**: `launchInApp` on `AppLinksInterceptor`, `AppLinksUseCases` and `AppLinksFeature`, and `shouldPrompt` on `AppLinksFeature` now receive the url being opened so the decision can vary by host. [Bug 2083207](https://bugzilla.mozilla.org/show_bug.cgi?id=2083207)
+
+# 160.0
+* **concept-engine**
+    * ⚠️ **Breaking change**: Removed `ServiceState.OptedOut`. Gecko does not report an opted-out IP Protection service state. [Bug 2082578](https://bugzilla.mozilla.org/show_bug.cgi?id=2082578)
+* **service-firefox-accounts**
+    * ⚠️ **Breaking change**: Removed `AccountState.Authenticating`. [Bug 2041509](https://bugzilla.mozilla.org/show_bug.cgi?id=2041509)
+* **feature-search**
+    * 🆕 Added `SearchEngineSelectorConfig.useSearchConfigV3`, which makes `SearchEngineSelectorRepository` read the configuration from the `search-config-v3` Remote Settings collection through the v3 `SearchEngineSelector` APIs. The partner code and telemetry suffix come from the `default` search access point, and an engine with no partner code for it has the partner code parameter omitted from its URLs rather than appended empty. [Bug 2075347](https://bugzilla.mozilla.org/show_bug.cgi?id=2075347)
+* **feature-awesomebar**
+    * Suggestions from `HistoryStorageSuggestionProvider`, including those `CombinedHistorySuggestionProvider` gets from history storage, now have the `HISTORY` flag, like the other history and bookmark suggestions. [Bug 2047486](https://bugzilla.mozilla.org/show_bug.cgi?id=2047486)
+    * `SessionSuggestionProvider` falls back to the URL formatted by `URLStringUtils.toLosslessDisplayUrl` when a tab has no title. [Bug 2047486](https://bugzilla.mozilla.org/show_bug.cgi?id=2047486)
+* **compose-awesomebar**
+    * The descriptions of bookmark and history suggestions, and their titles when Places made them from the URL, are shown formatted by `URLStringUtils.toLosslessDisplayUrl`. [Bug 2047486](https://bugzilla.mozilla.org/show_bug.cgi?id=2047486)
+* **support-utils**
+    * `URLStringUtils.isURLLike` (and so `isSearchTerm` and `String.isUrl`) now accepts spaces in the path, query or fragment of an HTTP/S URL such as `https://example.com/a b`, and of a scheme-less one with a port, an IP address as its host, or a `?` or `#` after its first `/`. Spaces in the scheme or authority are still rejected. [Bug 1813919](https://bugzilla.mozilla.org/show_bug.cgi?id=1813919)
+    * `URLStringUtils.toNormalizedURL` and `String.toNormalizedUrl` now encode the spaces in the path, query and fragment of an HTTP/S URL as `%20`, using the new `URLStringUtils.encodeSpacesAfterAuthority`. [Bug 1813919](https://bugzilla.mozilla.org/show_bug.cgi?id=1813919)
+    * Added `URLStringUtils.toLosslessDisplayUrl` and `URLStringUtils.toLosslessEditableUrl`, which decode the path, query and fragment of an HTTP/S URL when that is lossless, following desktop's `losslessDecodeDisplaySpec`. `toLosslessDisplayUrl` keeps spaces as `%20`, and `URLStringUtils.toDisplayUrl` now applies it. [Bug 2047486](https://bugzilla.mozilla.org/show_bug.cgi?id=2047486)
+* **support-ktx**
+    * `String.toShortUrl` now decodes the URL it returns when it cannot shorten it, using `URLStringUtils.toLosslessDisplayUrl`. [Bug 2047486](https://bugzilla.mozilla.org/show_bug.cgi?id=2047486)
+* **ui-richtext**
+    * 🆕 Added `StreamingParser`, which parses a markdown document as it arrives in chunks, reparsing only the part of it that can still change. [Bug 2059255](https://bugzilla.mozilla.org/show_bug.cgi?id=2059255)
+* **browser-engine-gecko**
+    * Download filenames from `onExternalResponse` are now validated by Gecko with the same rules as desktop, so `GeckoEngineSession` no longer applies the `String.sanitizeFileName` helper from **support-ktx** to them. [Bug 1822968](https://bugzilla.mozilla.org/show_bug.cgi?id=1822968)
+* **compose-base**
+    * 🆕 Added `Slider`, an Acorn implementation of the M3 Slider component for Jetpack Compose. [Bug 2067129](https://bugzilla.mozilla.org/show_bug.cgi?id=2067129)
+
+# 159.0
+* **feature-readerview**
+    * 🆕 Added `ReaderViewFeature.colorSchemeOverride`, which forces reader view to be displayed with a given `ColorScheme` without overwriting the one the user configured. [Bug 2069110](https://bugzilla.mozilla.org/show_bug.cgi?id=2069110)
+* **concept-engine**, **browser-engine-gecko**, **browser-engine-system**, **browser-state**, **feature-app-links**
+    * ⚠️ **Breaking change**: `EngineSession.Observer.onLaunchIntentRequest` and `AppIntentState` take a `sourceUrl`, the URL of the page the launch was requested from, or null when the launch was not requested from a page. [Bug 2068801](https://bugzilla.mozilla.org/show_bug.cgi?id=2068801)
+* **compose-draggable**
+    * 🆕 Added `compose-draggable` component, which provides a common component for draggable and reorderable lists and grids. [Bug 2066533](https://bugzilla.mozilla.org/show_bug.cgi?id=2066533)
+
+# 158.0
+* **feature-accounts-push**
+    * 🆕 Added a `SendTabUseCases.SendToDeviceUseCase` overload that takes a list of devices, sending every tab to every device. [Bug 2056922](https://bugzilla.mozilla.org/show_bug.cgi?id=2056922)
+* **service-pocket**
+    * ⚠️ **Breaking change**: Removed `useMerinoClient` from `ContentRecommendationsRequestConfig`. The content recommendations are always fetched with the Merino client. [Bug 2069992](https://bugzilla.mozilla.org/show_bug.cgi?id=2069992)
+* **support-base**
+    * 🆕 Added `PowerManagerInfoProvider.isPowerSaveMode`, which reports whether the device is in power save (battery saver) mode. [Bug 2068693](https://bugzilla.mozilla.org/show_bug.cgi?id=2068693)
+
+# 157.0
+
+# 156.0
+* **browser-domains**
+    * ⚠️ **Breaking change**: Removed the deprecated `DomainAutoCompleteProvider` class. Use `ShippedDomainsProvider` or `CustomDomainsProvider` instead.
+* **browser-state**
+    * ⚠️ **Breaking change**: Removed `TabPartition` and `TabGroup` from `BrowserState`.
+* **feature-accounts**
+    * 🆕 Added `FxaCapability.PAIRING_V2`, which advertises `capabilities.pairingVersion` in the `fxaccounts:fxa_status` WebChannel response and enables the `fxaccounts:pair_oauth_start` WebChannel command.
+* **support-ktx**
+    * 🆕 Added `File.toSampledBitmap` and `InputStream.toSampledBitmap`, which subsample as they decode so an image is never allocated at full resolution. [Bug 2061502](https://bugzilla.mozilla.org/show_bug.cgi?id=2061502)
+    * ⚠️ **Breaking change**: `String.base64ToBitmap` now takes the target width and height, in pixels, and subsamples to suit. [Bug 2061502](https://bugzilla.mozilla.org/show_bug.cgi?id=2061502)
+* **feature-addons**, **feature-prompts**
+    * Add-on and identity credential icons are now decoded at the size they are displayed at. [Bug 2061502](https://bugzilla.mozilla.org/show_bug.cgi?id=2061502)
+* **compose-base**
+    * 🆕 Added `Modifier.debouncedToggleable`to prevent rapid successive toggles from calling `onValueChange`. [Bug 2064179](https://bugzilla.mozilla.org/show_bug.cgi?id=2064179)
+    * 🆕 `Modifier.debouncedClickable` now accepts a `Role` for accessibility services. [Bug 2064181](https://bugzilla.mozilla.org/show_bug.cgi?id=2064181)
+
+# 155.0
+* **feature-search**
+    * ⚠️ **Breaking change**: Removed the `readJson` parameter from `SerpTelemetryRepository`, along with the `search/search_telemetry_v2.json` asset it read. The `search-telemetry-v2` records now come exclusively from Remote Settings, which serves the dump packaged with application-services. [Bug 2063025](https://bugzilla.mozilla.org/show_bug.cgi?id=2063025)
+
+# 154.0
+* **browser-icons**
+    * ⚠️ **Breaking change**: Removed the `useMerinoManifest` parameter from `BrowserIcons`. The Merino manifest is now always used as the icon source. Removed `TippyTopIconPreparer` and the `IconRequest.Resource.Type.TIPPY_TOP` resource type. [Bug 2047476](https://bugzilla.mozilla.org/show_bug.cgi?id=2047476)
+* **support-base**
+    * 🆕 Added `Action.NEXT` and `Action.PREVIOUS` to the `Fact`.
+* **feature-media**
+    * 🆕 The media notification now emits `Action.NEXT` and `Action.PREVIOUS` facts when the next/previous track buttons are tapped.
+* **compose-base**
+    * 🆕 Added a version of `FloatingActionButton` that accepts a custom icon composable. [Bug 2050581](https://bugzilla.mozilla.org/show_bug.cgi?id=2050581)
+* **browser-engine-gecko**
+    * Fixed the autocomplete selection prompts (login, credit card, and address) not being dismissed when the associated input field loses focus. [Bug 2040184](https://bugzilla.mozilla.org/show_bug.cgi?id=2040184)
+* **feature-webcompat-reporter**
+    * 🆕 Added `sendGleanBrokenSiteReport` which sends a broken site report using Glean. [Bug 2054543](https://bugzilla.mozilla.org/show_bug.cgi?id=2054543)).
+* **concept-engine**, **browser-engine-gecko**, **browser-engine-system**, **browser-state**, **support-test-fakes**
+    * ⚠️ **Breaking change**: Removed the cookie banner handling feature. Removed the `mozilla.components.concept.engine.cookiehandling` package (`CookieBannersStorage`) and `GeckoCookieBannersStorage`, `EngineSession.CookieBannerHandlingMode`, `EngineSession.CookieBannerHandlingStatus`, `EngineSession.Observer.onCookieBannerChange`, `EngineSession.hasCookieBannerRuleForSession`, the `Settings.cookieBannerHandling*` settings, the `cookieBanner*` parameters of `TrackingProtectionPolicy.toContentBlockingSetting`, `CookieBannerAction` and `SessionState.cookieBanner` (also removed from `SessionState.createCopy`). [Bug 2058143](https://bugzilla.mozilla.org/show_bug.cgi?id=2058143)
+
+# 153.0
+* **support-utils**
+  * 🆕 Added `DiskLruCacheStore` to provide shared `DiskLruCache` read, write, remove, and clear helpers for disk-backed components.
+  * 🆕 Added `CacheDirectoryMigration` to help migrating the cache directory used by `DiskLruCache`.
+* **concept-sync**, **service-firefox-accounts**
+    * ⚠️ **Breaking change**: Removed `OAuthAccount.beginOAuthFlow`, `OAuthAccount.beginPairingFlow`, `OAuthAccount.completeOAuthFlow` and the `AuthFlowUrl` type. Sign-in is now driven entirely through the state machine via `FxaAccountManager.beginAuthentication` / `finishAuthentication`.
+
+# 152.0
+* **browser-engine-gecko**
+    * 🆕 New `getTrackingProtectionEventsByDateRange`, `sumAllTrackingProtectionEvents` and `getEarliestTrackingProtectionDate` APIs to query the tracking protection database from Gecko. [Bug 2031989](https://bugzilla.mozilla.org/show_bug.cgi?id=2031989)
+* **feature-session**
+    * 🆕 New `FetchTrackingEventsUseCase`, `FetchTotalTrackersBlockedUseCase` and `FetchEarliestTrackingDateUseCase` usecases to query for tracking protection related dertails from the current engine. [Bug 2031989](https://bugzilla.mozilla.org/show_bug.cgi?id=2031989)
+
+# 151.0
+* **browser-engine-gecko**
+  * 🆕 New Engine Settings API - `useContentBlockingDatabase` that allows controlling whether the content blocking database is enabled. [Bug 2030082](https://bugzilla.mozilla.org/show_bug.cgi?id=2030082)
+
+# 150.0
+* **browser-engine-gecko**
+  * 🆕 The content blocking log will now inform also of blocked cross-site cookies. [Bug 2020898](https://bugzilla.mozilla.org/show_bug.cgi?id=2020898)
+* **support-utils**
+  * The `Browsers().isDefaultBrowser()` method has been removed in favor of a more performant version available as a `Browsers.isDefaultBrowser()` static method. [Bug 2008662](https://bugzilla.mozilla.org/show_bug.cgi?id=2008662)
+
+* **service-firefox-accounts**
+  * ⚠️ **Breaking change**: Removed `currentDeviceId` and `sessionToken` from `mozilla.components.service.fxa.store.Account`.
+  * Added the `FxaAccountManager.connectedAccount` method, which will return an `OAuthAccount` only if the user is in the `Connected` state.
+
+* **support-test**
+    * ⚠️ **Breaking change**: Removed `MainCoroutineRule`. Inject Main Dispatcher if you need to override it in tests. [Bug 1984347](https://bugzilla.mozilla.org/show_bug.cgi?id=1984347)
+
+# 149.0
+* **lib-state**
+  * ⚠️ **Breaking change**: Removed the composableStore API from `ComposeExtensions.kt` in favor of the newer one from `StoreProvider.kt`. [Bug 2017822](https://bugzilla.mozilla.org/show_bug.cgi?id=2017822)
+* **feature-search**
+  * `RegionMiddleware` will not anymore handle `BrowserStore`'s `InitAction`. If you need the region set when the application starts ensure either of `UpdateDistribution` or `RefreshSearchEnginesAction` is dispatched. [Bug 2012962](https://bugzilla.mozilla.org/show_bug.cgi?id=2012962)
+
+* **browser-engine-gecko**
+  * 🆕 New Settings API `DownloadDelegate` that used for `getSuggestedFilename` inside `GeckoEngineSession`.[Bug 2014471](https://bugzilla.mozilla.org/show_bug.cgi?id=2014471)
+* **browser-engine-gecko** and **concept-engine**
+  * 🆕 New Engine Settings API `firefoxRelay` that can be see to different modes with `FirefoxRelayMode`.
+  * Updated GeckoEngine and BrowserPreferencesRuntime to accommodate registering and unregistering multiple browser preferences at a time for observation. [Bug 2006095](https://bugzilla.mozilla.org/show_bug.cgi?id=2006095)
+  * Added `processBackPressed` API to `EngineSession` to handle back navigation events to dismiss some HTML elements such as &lt;dialog&gt;. [Bug 1966467](https://bugzilla.mozilla.org/show_bug.cgi?id=1966467)
+
+* **concept-storage**
+  * Introduced `Login.hint` for context on the login origin that an embedder can use to determine how to handle it.
+
+* **lib-state**
+  * ⚠️ **Breaking change**: Removed flowScoped with the default `coroutineScope` set to `MainScope()`. Always provide your own `CoroutineDispatcher`.
+
+# 148.0
+* **support-utils**
+  * `keyboardAsState` available to use in Jetpack Compose code to know when the IME is shown or hidden. This works more reliably on older Android versions than the frameworks `isImeVisible` API. [Bug 1988730](https://bugzilla.mozilla.org/show_bug.cgi?id=1988730).
+* **browser-engine-gecko** and **concept-engine**
+  * Add optional link text support to HitResult.UNKNOWN to allow getting the text associated with a link in response to a long click
+* **feature-contextmenu**
+  * 🆕 New: "Copy link text" context menu candidate to allow for the ability to copy link text [Bug 1809303](https://bugzilla.mozilla.org/show_bug.cgi?id=1809303)
+* **lib-state**
+  * ⚠️ **Breaking change**: Removed `MiddlewareContext`. You can now pass in a `Store` directly when invoking a `Middleware`. [Bug 2005443](https://bugzilla.mozilla.org/show_bug.cgi?id=2005443).
+* **lib-crash**
+  * 🆕 New `CrashReporter.registerDeferredInitializer()` allows registering a lazy initializer for CrashReporter that is evaluated only when `requireInstance` is accessed, avoiding immediate initialization of dependencies [Bug 2005839](https://bugzilla.mozilla.org/show_bug.cgi?id=2005839)
+
+# 147.0
+* **browser-state**:
+  * ⚠️ **Breaking change**: New `Unknown` third state for the `SecurityStatus` of the connection used in a tab. The `secure` property has been migrated to `isSecure`. [Bug 2000617](https://bugzilla.mozilla.org/show_bug.cgi?id=2000617).
+* **lib-state**
+    * ⚠️ **Breaking change**: Removed thread marshalling from Stores [Bug 1980348](https://bugzilla.mozilla.org/show_bug.cgi?id=1980348).
+        * `Store.dispatch` is now invoked on the calling thread.
+        * `Store.dispatch` no longer spawns a new `Job` (it now returns `Unit`).
+    * ⚠️ **Breaking change**: Removed UIStore [Bug 1980350](https://bugzilla.mozilla.org/show_bug.cgi?id=1980350)
+* **ui-widgets**
+  * 🆕 New `EngineViewScrollingDataBehavior` meant to only be used to animate a bottom toolbar/banner in sync with the current webpage [Bug 1991654](https://bugzilla.mozilla.org/show_bug.cgi?id=1991654).
+* **concept-engine** and **browser-engine-gecko**
+  * 🆕 New `verticalScrollPosition` and `verticalScrollDelta` APIs exposing the current scroll position and delta of the webpage [Bug 1990215](https://bugzilla.mozilla.org/show_bug.cgi?id=1990215).
+* **lib-state**
+  * 🆕 New `fragmentStore`, `activityStore`, `composableStore` and `navBackStackStore` APIs available to build a new Store and persist its State in a ViewModel ensuring that it survives Activity recreations. These APIs supersede the existing ones and avoid the possibility of memory leaks. [Bug 1996676](https://bugzilla.mozilla.org/show_bug.cgi?id=1996676).
+  * ⚠️ **Breaking change**: The `lazyStore` API was removed in favor of the new `fragmentStore`, `activityStore` and `composableStore` APIs. [Bug 1996676](https://bugzilla.mozilla.org/show_bug.cgi?id=1996676).
+
+# 146.0
+
+# 145.0
+* **support-ktx**
+  * 🚒 Bug fixed [Bug 1979064](https://bugzilla.mozilla.org/show_bug.cgi?id=1979064). Added back the API checks for `Window.setupPersistentInsets` and `ImeInsetsSynchronizer.setup` as on Android <13 the insets framework is not reliable.
+* **support-appservices**
+  * ⚠️ **Breaking change**: Updated the `AppServicesInitializer.init` to take in a configuration object instead of individual components.
+* **feature-framebusting**
+  * 🆕 New `GeckoSession.PromptDelegate.RedirectPrompt` prompt that is displayed when a third-party redirect is blocked. [Bug 1988107](https://bugzilla.mozilla.org/show_bug.cgi?id=1988107)
+* **feature-sitepermissions**
+  * 🚒 Bug fixed [Bug 1986429](https://bugzilla.mozilla.org/show_bug.cgi?id=1986429). Ensure that when accepting website notification permission, the user is prompted for system-level notification opt-in, if the system permission was not enabled.
+
+# 144.0
+* **feature-customtabs**
+  * 🚒 Bug fixed [Bug 1983103](https://bugzilla.mozilla.org/show_bug.cgi?id=1983103). Fixed issues with system status bars not being correctly themed for custom tabs and PWAs when used on devices with edge-to-edge enabled.
+* **support-ktx**
+  * 🆕 New `Window.setSystemBarsBackground()` allows to still theme the status bar, navigation bar and other insets background in landscape mode even when edge-to-edge is enabled and Android doesn't theme these anymore. [Bug 1981861](https://bugzilla.mozilla.org/show_bug.cgi?id=1981861)
+* **feature-sitepermissions**
+  * 🆕 New `SitePermissionsLearnMoreUrlProvider` interface that allows customizing whether to show "learn more" links in permission prompts and what URl to link to. [Bug 1985629](https://bugzilla.mozilla.org/show_bug.cgi?id=1985629)
+
+# 143.0
 * **feature-downloads**:
   * `AbstractFetchDownloadService.onDestroy` will now cancel all non-completed downloads. [Bug 1977393](https://bugzilla.mozilla.org/show_bug.cgi?id=1977393)
 * **concept-engine** and **browser-engine-gecko**

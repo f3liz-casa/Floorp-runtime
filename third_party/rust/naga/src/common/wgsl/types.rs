@@ -317,6 +317,21 @@ where
             ctx.write_scalar(scalar, out)?;
             out.write_str(">")?;
         }
+        TypeInner::CooperativeMatrix {
+            columns,
+            rows,
+            scalar,
+            role,
+        } => {
+            write!(
+                out,
+                "coop_mat{}x{}<{},{}>",
+                columns as u32,
+                rows as u32,
+                scalar.try_to_wgsl().unwrap_or_default(),
+                role.to_wgsl(),
+            )?;
+        }
         TypeInner::Pointer { base, space } => {
             let (address, maybe_access) = address_space_str(space);
             // Everything but `AddressSpace::Handle` gives us a `address` name, but
@@ -380,6 +395,7 @@ where
             let caps = if vertex_return { "<vertex_return>" } else { "" };
             write!(out, "ray_query{caps}")?
         }
+        TypeInner::HitObject => write!(out, "hit_object")?,
     }
 
     Ok(())

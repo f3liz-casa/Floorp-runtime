@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -16,16 +14,18 @@
 #include <unordered_set>
 #include <utility>
 
-#include "mozilla/gfx/Point.h"  // for IntSize
-#include "mozilla/gfx/Types.h"  // for SurfaceFormat
-#include "mozilla/ipc/Shmem.h"
-#include "mozilla/layers/CompositorTypes.h"  // for TextureFlags, etc
-#include "mozilla/layers/LayersSurfaces.h"   // for SurfaceDescriptor
-#include "mozilla/layers/TextureHost.h"
 #include "mozilla/Monitor.h"
 #include "mozilla/StaticPtr.h"
 #include "mozilla/ThreadSafeWeakPtr.h"
 #include "mozilla/UniquePtr.h"
+#include "mozilla/gfx/Point.h"  // for IntSize
+#include "mozilla/gfx/Types.h"  // for SurfaceFormat
+#include "mozilla/ipc/SharedMemoryMapping.h"
+#include "mozilla/ipc/Shmem.h"
+#include "mozilla/layers/CompositorTypes.h"  // for TextureFlags, etc
+#include "mozilla/layers/LayersSurfaces.h"   // for SurfaceDescriptor
+#include "mozilla/layers/TextureClient.h"
+#include "mozilla/layers/TextureHost.h"
 #include "mozilla/webrender/WebRenderTypes.h"
 
 class nsISerialEventTarget;
@@ -42,14 +42,13 @@ class SharedSurface;
 
 namespace webgpu {
 class SharedTexture;
-}
+struct FrontBufferSnapshot;
+}  // namespace webgpu
 
 namespace layers {
 
 class CompositableHost;
 class RemoteTextureHostWrapper;
-class TextureData;
-class TextureHost;
 
 struct RemoteTextureInfo {
   RemoteTextureInfo(const RemoteTextureId aTextureId,
@@ -86,14 +85,14 @@ class SharedResourceWrapper {
 
   static UniquePtr<SharedResourceWrapper> SharedSurface(
       const std::shared_ptr<gl::SharedSurface>& aSharedSurface) {
-    return MakeUnique<SharedResourceWrapper>(Tag::SharedSurface,
-                                             aSharedSurface);
+    return std::make_unique<SharedResourceWrapper>(Tag::SharedSurface,
+                                                   aSharedSurface);
   }
 
   static UniquePtr<SharedResourceWrapper> SharedTexture(
       const std::shared_ptr<webgpu::SharedTexture>& aSharedTexture) {
-    return MakeUnique<SharedResourceWrapper>(Tag::SharedTexture,
-                                             aSharedTexture);
+    return std::make_unique<SharedResourceWrapper>(Tag::SharedTexture,
+                                                   aSharedTexture);
   }
 
   SharedResourceWrapper(
@@ -126,6 +125,8 @@ class SharedResourceWrapper {
     MOZ_ASSERT_UNREACHABLE("unexpected to be called");
     return nullptr;
   }
+
+  void ClearTextureHost();
 };
 
 class RemoteTextureRecycleBin final {
@@ -137,7 +138,7 @@ class RemoteTextureRecycleBin final {
  private:
   friend class RemoteTextureMap;
 
-  ~RemoteTextureRecycleBin();
+  ~RemoteTextureRecycleBin() = default;
 
   struct RecycledTextureHolder {
     gfx::IntSize mSize;
@@ -166,12 +167,15 @@ class RemoteTextureRecycleBin final {
  * a given top-level protocol, without having to directly refer to the original
  * top-level protocol.
  */
-class RemoteTextureTxnScheduler final {
+class RemoteTextureTxnScheduler final
+    : public SupportsThreadSafeWeakPtr<RemoteTextureTxnScheduler> {
  public:
-  NS_INLINE_DECL_THREADSAFE_REFCOUNTING(RemoteTextureTxnScheduler)
+  MOZ_DECLARE_REFCOUNTED_TYPENAME(RemoteTextureTxnScheduler)
 
   static already_AddRefed<RemoteTextureTxnScheduler> Create(
       mozilla::ipc::IProtocol* aProtocol);
+
+  ~RemoteTextureTxnScheduler();
 
   void NotifyTxn(RemoteTextureTxnId aTxnId);
 
@@ -180,7 +184,6 @@ class RemoteTextureTxnScheduler final {
 
   RemoteTextureTxnScheduler(base::ProcessId aForPid, RemoteTextureTxnType aType)
       : mForPid(aForPid), mType(aType) {}
-  ~RemoteTextureTxnScheduler();
 
   bool WaitForTxn(const MonitorAutoLock& aProofOfLock,
                   RemoteTextureOwnerId aOwnerId, RemoteTextureTxnId aTxnId);
@@ -238,9 +241,8 @@ class RemoteTextureOwnerClient final {
                    const SurfaceDescriptor& aDesc);
   void PushDummyTexture(const RemoteTextureId aTextureId,
                         const RemoteTextureOwnerId aOwnerId);
-  void GetLatestBufferSnapshot(const RemoteTextureOwnerId aOwnerId,
-                               const mozilla::ipc::Shmem& aDestShmem,
-                               const gfx::IntSize& aSize);
+  webgpu::FrontBufferSnapshot GetLatestBufferSnapshot(
+      const RemoteTextureOwnerId aOwnerId);
   UniquePtr<TextureData> GetRecycledTextureData(
       const gfx::IntSize& aSize, gfx::SurfaceFormat aFormat,
       TextureType aTextureType,
@@ -260,7 +262,7 @@ class RemoteTextureOwnerClient final {
   const base::ProcessId mForPid;
 
  protected:
-  ~RemoteTextureOwnerClient();
+  ~RemoteTextureOwnerClient() = default;
 
   RemoteTextureOwnerIdSet mOwnerIds;
   RefPtr<RemoteTextureRecycleBin> mSharedRecycleBin;
@@ -276,8 +278,8 @@ class RemoteTextureMap {
   static void Shutdown();
   static RemoteTextureMap* Get() { return sInstance; }
 
-  RemoteTextureMap();
-  ~RemoteTextureMap();
+  RemoteTextureMap() = default;
+  ~RemoteTextureMap() = default;
 
   // Push remote texture data and gl::SharedSurface from texture owner.
   // The texture data is used for creating TextureHost.
@@ -296,10 +298,8 @@ class RemoteTextureMap {
                      const RemoteTextureOwnerId aOwnerId,
                      const base::ProcessId aForPid);
 
-  void GetLatestBufferSnapshot(const RemoteTextureOwnerId aOwnerId,
-                               const base::ProcessId aForPid,
-                               const mozilla::ipc::Shmem& aDestShmem,
-                               const gfx::IntSize& aSize);
+  webgpu::FrontBufferSnapshot GetLatestBufferSnapshot(
+      const RemoteTextureOwnerId aOwnerId, const base::ProcessId aForPid);
 
   void RegisterTextureOwner(
       const RemoteTextureOwnerId aOwnerId, const base::ProcessId aForPid,
@@ -308,6 +308,9 @@ class RemoteTextureMap {
                               const base::ProcessId aForPid);
   void UnregisterTextureOwners(const RemoteTextureOwnerIdSet& aOwnerIds,
                                const base::ProcessId aForPid);
+
+  // Forgets the pending ready checks of a process that has gone away.
+  void ClearDestroyedProcess(const base::ProcessId aForPid);
 
   void ClearRecycledTextures(
       const RemoteTextureOwnerIdSet& aOwnerIds, const base::ProcessId aForPid,
@@ -337,13 +340,18 @@ class RemoteTextureMap {
                                           const RemoteTextureOwnerId aOwnerId,
                                           const base::ProcessId aForPid);
 
+  // Returns true if the texture is ready. Otherwise aCallback will be called
+  // once it should be checked again, unless aRequester cancels it with
+  // CancelRemoteTextureReadyCheck first.
   bool CheckRemoteTextureReady(
-      const RemoteTextureInfo& aInfo,
+      const RemoteTextureInfo& aInfo, const void* aRequester,
       std::function<void(const RemoteTextureInfo&)>&& aCallback);
 
   bool WaitRemoteTextureReady(const RemoteTextureInfo& aInfo);
 
-  void SuppressRemoteTextureReadyCheck(const RemoteTextureInfo& aInfo);
+  // Cancels the pending ready checks aRequester made for aInfo's owner.
+  void CancelRemoteTextureReadyCheck(const RemoteTextureInfo& aInfo,
+                                     const void* aRequester);
 
   UniquePtr<TextureData> GetRecycledTextureData(
       const RemoteTextureOwnerId aOwnerId, const base::ProcessId aForPid,
@@ -387,10 +395,12 @@ class RemoteTextureMap {
 
   struct RenderingReadyCallbackHolder {
     RenderingReadyCallbackHolder(
-        const RemoteTextureId aTextureId,
+        const RemoteTextureId aTextureId, const void* aRequester,
         std::function<void(const RemoteTextureInfo&)>&& aCallback);
 
     const RemoteTextureId mTextureId;
+    // Identifies who made the ready check, so it may be cancelled.
+    const void* const mRequester;
     // callback of RemoteTexture ready
     std::function<void(const RemoteTextureInfo&)> mCallback;
   };
@@ -435,7 +445,6 @@ class RemoteTextureMap {
     const RefPtr<TextureHost> mRemoteTextureHostWrapper;
     // Hold compositable ref of remote texture of the RemoteTextureId.
     CompositableTextureHostRef mRemoteTextureHost;
-    bool mReadyCheckSuppressed = false;
   };
 
   void UpdateTexture(const MonitorAutoLock& aProofOfLock,
@@ -471,6 +480,13 @@ class RemoteTextureMap {
       const MonitorAutoLock& aProofOfLock, const RemoteTextureOwnerId aOwnerId,
       const base::ProcessId aForPid);
 
+  // Whether the owner was registered and has since been unregistered, so it
+  // will never push another texture. This is only known while a
+  // RemoteTextureHostWrapper for the owner exists.
+  bool IsTextureOwnerGone(const MonitorAutoLock& aProofOfLock,
+                          const RemoteTextureOwnerId aOwnerId,
+                          const base::ProcessId aForPid);
+
   void NotifyTxn(const MonitorAutoLock& aProofOfLock,
                  const RemoteTextureOwnerId aOwnerId,
                  const base::ProcessId aForPid);
@@ -478,7 +494,7 @@ class RemoteTextureMap {
   void UnregisterTxnScheduler(base::ProcessId aForPid,
                               RemoteTextureTxnType aType);
 
-  Monitor mMonitor MOZ_UNANNOTATED;
+  Monitor mMonitor MOZ_UNANNOTATED{"RemoteTextureMap::mMonitor"};
 
   std::map<std::pair<base::ProcessId, RemoteTextureOwnerId>,
            UniquePtr<WaitingTextureOwner>>
@@ -488,12 +504,23 @@ class RemoteTextureMap {
            UniquePtr<TextureOwner>>
       mTextureOwners;
 
+  // Texture owners named by live RemoteTextureHostWrappers. This tells an owner
+  // that has been unregistered apart from one that is not registered yet, for
+  // as long as anything may still wait for it.
+  struct TextureOwnerConsumers {
+    uint32_t mWrapperCount = 0;
+    bool mWasRegistered = false;
+  };
+  std::map<std::pair<base::ProcessId, RemoteTextureOwnerId>,
+           TextureOwnerConsumers>
+      mTextureOwnerConsumers;
+
   std::map<std::pair<base::ProcessId, RemoteTextureId>,
            UniquePtr<RemoteTextureHostWrapperHolder>>
       mRemoteTextureHostWrapperHolders;
 
   std::map<std::pair<base::ProcessId, RemoteTextureTxnType>,
-           RemoteTextureTxnScheduler*>
+           ThreadSafeWeakPtr<RemoteTextureTxnScheduler>>
       mTxnSchedulers;
 
   static StaticAutoPtr<RemoteTextureMap> sInstance;

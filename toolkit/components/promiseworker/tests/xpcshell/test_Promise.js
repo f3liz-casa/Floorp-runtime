@@ -36,6 +36,18 @@ worker.log = function (...args) {
   info("Controller: " + args.join(" "));
 };
 
+add_setup(() => {
+  // Ensures that when the test ends, our worker doesn't have any deferred
+  // jobs remaining that might be leaking memory.
+  registerCleanupFunction(() => {
+    Assert.equal(
+      worker._deferredJobs.size,
+      0,
+      "Deferred jobs list should be empty."
+    );
+  });
+});
+
 // Test that simple messages work
 add_task(async function test_simple_args() {
   let message = ["test_simple_args", Math.random()];
@@ -141,6 +153,17 @@ add_task(async function test_throw_error() {
     Assert.ok(false, "should have thrown");
   } catch (ex) {
     Assert.equal(ex.message, "Error: error message");
+  }
+});
+
+add_task(async function test_throw_dom_exception() {
+  try {
+    await worker.post("throwDOMException", ["error message", "NotFoundError"]);
+    Assert.ok(false, "should have thrown");
+  } catch (ex) {
+    Assert.ok(DOMException.isInstance(ex), "should be a DOMException");
+    Assert.equal(ex.name, "NotFoundError");
+    Assert.equal(ex.message, "error message");
   }
 });
 

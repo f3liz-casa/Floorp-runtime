@@ -61,6 +61,18 @@ bool nsHtml5Tokenizer::EnsureBufferSpace(int32_t aLength) {
   return true;
 }
 
+MOZ_COLD MOZ_NEVER_INLINE void
+nsHtml5Tokenizer::EnsureBufferSpaceShouldNeverHappen(int32_t aLength) {
+  MOZ_DIAGNOSTIC_ASSERT(false,
+                        "This is never supposed to happen. Please file a bug "
+                        "with steps to reproduce!");
+  if (!EnsureBufferSpace(aLength)) {
+    MOZ_CRASH(
+        "Unrecovable allocation failure in situation that should never happen. "
+        "Please file a bug with steps to reproduce!");
+  }
+}
+
 bool nsHtml5Tokenizer::TemplatePushedOrHeadPopped() {
   if (encodingDeclarationHandler) {
     return encodingDeclarationHandler->TemplatePushedOrHeadPopped();
@@ -107,6 +119,15 @@ void nsHtml5Tokenizer::SetViewSourceOpSink(nsAHtml5TreeOpSink* aOpSink) {
 }
 
 void nsHtml5Tokenizer::RewindViewSource() { mViewSource->Rewind(); }
+
+nsHtml5String nsHtml5Tokenizer::TryAtomizeForSingleDigit() {
+  nsHtml5String result =
+      nsHtml5Portability::newSingleDigitAttributeValue(strBuf, strBufLen);
+  if (result) {
+    clearStrBufAfterUse();
+  }
+  return result;
+}
 
 void nsHtml5Tokenizer::errWarnLtSlashInRcdata() {}
 
@@ -287,6 +308,32 @@ void nsHtml5Tokenizer::errLtGt() {
 void nsHtml5Tokenizer::errProcessingInstruction() {
   if (MOZ_LIKELY(mViewSource)) {
     mViewSource->AddErrorToCurrentNode("errProcessingInstruction");
+  }
+}
+
+void nsHtml5Tokenizer::errEofInProcessingInstruction() {
+  if (MOZ_LIKELY(mViewSource)) {
+    mViewSource->AddErrorToCurrentNode("errEofInProcessingInstruction");
+  }
+}
+
+void nsHtml5Tokenizer::errInvalidFirstCharacterOfProcessingInstructionTarget() {
+  if (MOZ_LIKELY(mViewSource)) {
+    mViewSource->AddErrorToCurrentNode(
+        "errInvalidFirstCharacterOfProcessingInstructionTarget");
+  }
+}
+
+void nsHtml5Tokenizer::errInvalidProcessingInstructionTarget() {
+  if (MOZ_LIKELY(mViewSource)) {
+    mViewSource->AddErrorToCurrentNode("errInvalidProcessingInstructionTarget");
+  }
+}
+
+void nsHtml5Tokenizer::errDisallowedProcessingInstructionTarget() {
+  if (MOZ_LIKELY(mViewSource)) {
+    mViewSource->AddErrorToCurrentNode(
+        "errDisallowedProcessingInstructionTarget");
   }
 }
 

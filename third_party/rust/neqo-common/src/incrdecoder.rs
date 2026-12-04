@@ -4,7 +4,7 @@
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
 
-use std::{cmp::min, mem};
+use std::{cmp::min, mem, num::NonZeroUsize};
 
 use crate::codec::Decoder;
 
@@ -103,14 +103,9 @@ pub struct IncrementalDecoderIgnore {
 
 impl IncrementalDecoderIgnore {
     /// Make a new ignoring decoder.
-    ///
-    /// # Panics
-    ///
-    /// If the amount to ignore is zero.
     #[must_use]
-    pub fn new(n: usize) -> Self {
-        assert_ne!(n, 0);
-        Self { remaining: n }
+    pub const fn new(n: NonZeroUsize) -> Self {
+        Self { remaining: n.get() }
     }
 
     #[must_use]
@@ -127,7 +122,10 @@ impl IncrementalDecoderIgnore {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use std::num::NonZeroUsize;
+
     use super::{
         Decoder, IncrementalDecoderBuffer, IncrementalDecoderIgnore, IncrementalDecoderUint,
     };
@@ -236,7 +234,7 @@ mod tests {
     fn ignore() {
         let db = Encoder::from_hex("12345678ff");
 
-        let decoder = IncrementalDecoderIgnore::new(4);
+        let decoder = IncrementalDecoderIgnore::new(NonZeroUsize::new(4).unwrap());
 
         for tail in 1..db.len() {
             let split = db.len() - tail;
@@ -261,5 +259,20 @@ mod tests {
             assert_eq!(dec.min_remaining(), 0);
             assert!(res);
         }
+    }
+
+    #[test]
+    fn decoding_in_progress() {
+        let mut dec = IncrementalDecoderUint::default();
+        assert!(!dec.decoding_in_progress());
+        let mut dv = Decoder::new(&[0x40]); // Start of 2-byte varint
+        assert!(dec.consume(&mut dv).is_none());
+        assert!(dec.decoding_in_progress());
+    }
+
+    #[test]
+    fn buffer_min_remaining() {
+        let dec = IncrementalDecoderBuffer::new(5);
+        assert_eq!(dec.min_remaining(), 5);
     }
 }

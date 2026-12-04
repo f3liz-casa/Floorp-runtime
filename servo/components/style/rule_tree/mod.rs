@@ -6,7 +6,9 @@
 
 //! The rule tree.
 
-use crate::applicable_declarations::{ApplicableDeclarationList, CascadePriority};
+use crate::applicable_declarations::{
+    ApplicableDeclarationBlock, ApplicableDeclarationList, CascadePriority,
+};
 use crate::properties::{LonghandIdSet, PropertyDeclarationBlock};
 use crate::shared_lock::{Locked, StylesheetGuards};
 use crate::stylesheets::layer_rule::LayerOrder;
@@ -15,14 +17,36 @@ use smallvec::SmallVec;
 use std::io::{self, Write};
 
 mod core;
-mod level;
+pub mod level;
 mod map;
 mod source;
 mod unsafe_box;
 
 pub use self::core::{RuleTree, StrongRuleNode};
-pub use self::level::{CascadeLevel, ShadowCascadeOrder};
-pub use self::source::StyleSource;
+pub use self::level::{CascadeLevel, CascadeOrigin, ShadowCascadeOrder};
+pub use self::source::{StyleSource, StyleSourceBorrow};
+
+bitflags! {
+    /// Flags that are part of the cascade priority, and that we use to track
+    /// information about where the rule came from.
+    #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+    pub struct RuleCascadeFlags: u8 {
+        /// Whether the rule is inside a @starting-style block.
+        const STARTING_STYLE = 1 << 0;
+        /// Whether the rule is inside an @appearance-base block.
+        const APPEARANCE_BASE = 1 << 1;
+    }
+}
+
+malloc_size_of::malloc_size_of_is_0!(RuleCascadeFlags);
+
+/// The result of rule replacement.
+pub struct RuleReplacementResult {
+    /// The new rule node if any node was replaced.
+    pub new_path: Option<StrongRuleNode>,
+    /// Whether any important rules may have changed.
+    pub important_changed: bool,
+}
 
 impl RuleTree {
     fn dump<W: Write>(&self, guards: &StylesheetGuards, writer: &mut W) {
@@ -48,16 +72,15 @@ impl RuleTree {
         guards: &StylesheetGuards,
     ) -> StrongRuleNode
     where
-        I: Iterator<Item = (StyleSource, CascadePriority)>,
+        I: Iterator<Item = (StyleSourceBorrow<'a>, CascadePriority)>,
     {
-        use self::CascadeLevel::*;
         let mut current = self.root().clone();
 
         let mut found_important = false;
 
-        let mut important_author = SmallVec::<[(StyleSource, CascadePriority); 4]>::new();
-        let mut important_user = SmallVec::<[(StyleSource, CascadePriority); 4]>::new();
-        let mut important_ua = SmallVec::<[(StyleSource, CascadePriority); 4]>::new();
+        let mut important_author = SmallVec::<[(StyleSourceBorrow, CascadePriority); 4]>::new();
+        let mut important_user = SmallVec::<[(StyleSourceBorrow, CascadePriority); 4]>::new();
+        let mut important_ua = SmallVec::<[(StyleSourceBorrow, CascadePriority); 4]>::new();
         let mut transition = None;
 
         for (source, priority) in iter {
@@ -71,12 +94,10 @@ impl RuleTree {
 
             if any_important {
                 found_important = true;
-                match level {
-                    AuthorNormal { .. } => {
-                        important_author.push((source.clone(), priority.important()))
-                    },
-                    UANormal => important_ua.push((source.clone(), priority.important())),
-                    UserNormal => important_user.push((source.clone(), priority.important())),
+                match level.origin() {
+                    CascadeOrigin::Author => important_author.push((source, priority.important())),
+                    CascadeOrigin::UA => important_ua.push((source, priority.important())),
+                    CascadeOrigin::User => important_user.push((source, priority.important())),
                     _ => {},
                 };
             }
@@ -91,7 +112,7 @@ impl RuleTree {
             // breaking inspector's expectations, we'd need to run
             // selector-matching again at the inspector's request. That may or
             // may not be a better trade-off.
-            if matches!(level, Transitions) && found_important {
+            if level.origin() == CascadeOrigin::Transitions && found_important {
                 // There can be at most one transition, and it will come at
                 // the end of the iterator. Stash it and apply it after
                 // !important rules.
@@ -112,8 +133,8 @@ impl RuleTree {
         //
         // Important rules are sorted differently from unimportant ones by
         // shadow order and cascade order.
-        if !important_author.is_empty() &&
-            important_author.first().unwrap().1 != important_author.last().unwrap().1
+        if !important_author.is_empty()
+            && important_author.first().unwrap().1 != important_author.last().unwrap().1
         {
             // We only need to sort if the important rules come from
             // different trees, but we need this sort to be stable.
@@ -138,16 +159,18 @@ impl RuleTree {
             current = current.ensure_child(self.root(), source, priority);
         }
 
+        if !crate::pref!("layout.css.transitions-override-ua")
+            && let Some(source) = transition.take()
+        {
+            current = current.ensure_child(self.root(), source, CascadePriority::TRANSITIONS);
+        }
+
         for (source, priority) in important_ua.drain(..) {
             current = current.ensure_child(self.root(), source, priority);
         }
 
         if let Some(source) = transition {
-            current = current.ensure_child(
-                self.root(),
-                source,
-                CascadePriority::new(Transitions, LayerOrder::root()),
-            );
+            current = current.ensure_child(self.root(), source, CascadePriority::TRANSITIONS);
         }
 
         current
@@ -160,8 +183,18 @@ impl RuleTree {
         applicable_declarations: &mut ApplicableDeclarationList,
         guards: &StylesheetGuards,
     ) -> StrongRuleNode {
+        let mut prev = None;
         self.insert_ordered_rules_with_important(
-            applicable_declarations.drain(..).map(|d| d.for_rule_tree()),
+            applicable_declarations.drain(..).filter_map(|d| {
+                // for_rule_tree keeps only these two, so adjacent entries that
+                // agree on them contribute the same thing to the rule path.
+                let key = (d.source.key(), d.cascade_priority);
+                if prev == Some(key) {
+                    return None;
+                }
+                prev = Some(key);
+                Some(d.for_rule_tree())
+            }),
             guards,
         )
     }
@@ -170,14 +203,14 @@ impl RuleTree {
     /// return the corresponding rule node representing the last inserted one.
     pub fn insert_ordered_rules<'a, I>(&self, iter: I) -> StrongRuleNode
     where
-        I: Iterator<Item = (StyleSource, CascadePriority)>,
+        I: Iterator<Item = (StyleSourceBorrow<'a>, CascadePriority)>,
     {
         self.insert_ordered_rules_from(self.root().clone(), iter)
     }
 
     fn insert_ordered_rules_from<'a, I>(&self, from: StrongRuleNode, iter: I) -> StrongRuleNode
     where
-        I: Iterator<Item = (StyleSource, CascadePriority)>,
+        I: Iterator<Item = (StyleSourceBorrow<'a>, CascadePriority)>,
     {
         let mut current = from;
         for (source, priority) in iter {
@@ -186,153 +219,160 @@ impl RuleTree {
         current
     }
 
-    /// Replaces a rule in a given level (if present) for another rule.
-    ///
-    /// Returns the resulting node that represents the new path, or None if
-    /// the old path is still valid.
-    pub fn update_rule_at_level(
+    /// Replaces the pres hints level.
+    pub fn replace_pres_hints(
+        &self,
+        hints: &[ApplicableDeclarationBlock],
+        path: &mut StrongRuleNode,
+    ) {
+        let result = self.replace_rules_at_level(
+            path,
+            CascadePriority::PRES_HINTS,
+            |n| n.cascade_priority() == CascadePriority::PRES_HINTS,
+            hints
+                .iter()
+                .rev()
+                .map(|d| (d.source.to_owned(), d.cascade_priority)),
+        );
+        debug_assert!(
+            !result.important_changed,
+            "Pres hints shouldn't have important rules"
+        );
+        if let Some(new_path) = result.new_path {
+            *path = new_path;
+        }
+    }
+
+    /// Replaces a rule in a given level (if present) for another rule, returning whether any
+    /// important rules may have changed.
+    pub fn replace_single_rule_at_level(
         &self,
         level: CascadeLevel,
         layer_order: LayerOrder,
         pdb: Option<ArcBorrow<Locked<PropertyDeclarationBlock>>>,
-        path: &StrongRuleNode,
-        guards: &StylesheetGuards,
-        important_rules_changed: &mut bool,
-    ) -> Option<StrongRuleNode> {
-        // TODO(emilio): Being smarter with lifetimes we could avoid a bit of
-        // the refcount churn.
-        let mut current = path.clone();
-        *important_rules_changed = false;
-
-        // First walk up until the first less-or-equally specific rule.
-        let mut children = SmallVec::<[_; 10]>::new();
-        while current.cascade_priority().cascade_level() > level {
-            children.push((
-                current.style_source().unwrap().clone(),
-                current.cascade_priority(),
-            ));
-            current = current.parent().unwrap().clone();
-        }
-
-        let cascade_priority = CascadePriority::new(level, layer_order);
-
-        // Then remove the one at the level we want to replace, if any.
-        //
-        // NOTE: Here we assume that only one rule can be at the level + priority we're replacing,
-        // which holds because we only use this for HTML style attribute, animations and transition
-        // rules.
-        //
-        // This is certainly true for HTML style attribute rules, animations, transitions, and
-        // SMIL.
-        if current.cascade_priority() == cascade_priority {
-            *important_rules_changed |= level.is_important();
-
-            let current_decls = current.style_source().unwrap().get();
-
-            // If the only rule at the level we're replacing is exactly the
-            // same as `pdb`, we're done, and `path` is still valid.
+        path: &mut StrongRuleNode,
+    ) -> bool {
+        let priority = CascadePriority::new(level, layer_order, RuleCascadeFlags::empty());
+        let need_insert = std::cell::Cell::new(true);
+        let should_remove = |node: &StrongRuleNode| {
+            if node.cascade_priority() != priority {
+                return false;
+            }
             if let Some(ref pdb) = pdb {
-                // If the only rule at the level we're replacing is exactly the
-                // same as `pdb`, we're done, and `path` is still valid.
-                //
-                // TODO(emilio): Another potential optimization is the one where
-                // we can just replace the rule at that level for `pdb`, and
-                // then we don't need to re-create the children, and `path` is
-                // also equally valid. This is less likely, and would require an
-                // in-place mutation of the source, which is, at best, fiddly,
-                // so let's skip it for now.
-                let is_here_already = ArcBorrow::ptr_eq(pdb, &current_decls.borrow_arc());
-                if is_here_already {
-                    debug!("Picking the fast path in rule replacement");
-                    return None;
+                let current_decls = node.style_source().unwrap().get();
+                if ArcBorrow::ptr_eq(pdb, &current_decls.borrow_arc()) {
+                    need_insert.set(false);
+                    return false;
                 }
             }
-
-            current = current.parent().unwrap().clone();
-        }
-
-        // Insert the rule if it's relevant at this level in the cascade.
-        //
-        // These optimizations are likely to be important, because the levels where replacements
-        // apply (style and animations) tend to trigger pretty bad styling cases already.
-        if let Some(pdb) = pdb {
-            if level.is_important() {
-                if pdb.read_with(level.guard(guards)).any_important() {
-                    current = current.ensure_child(
-                        self.root(),
-                        StyleSource::from_declarations(pdb.clone_arc()),
-                        cascade_priority,
-                    );
-                    *important_rules_changed = true;
-                }
-            } else {
-                if pdb.read_with(level.guard(guards)).any_normal() {
-                    current = current.ensure_child(
-                        self.root(),
-                        StyleSource::from_declarations(pdb.clone_arc()),
-                        cascade_priority,
-                    );
-                }
+            true
+        };
+        let new_rule = std::iter::from_fn(|| {
+            if !need_insert.replace(false) {
+                return None;
             }
+            Some((StyleSource::from_declarations(pdb?.clone_arc()), priority))
+        });
+        let result = self.replace_rules_at_level(path, priority, should_remove, new_rule);
+        if let Some(new_path) = result.new_path {
+            *path = new_path;
         }
-
-        // Now the rule is in the relevant place, push the children as
-        // necessary.
-        let rule = self.insert_ordered_rules_from(current, children.drain(..).rev());
-        Some(rule)
+        result.important_changed
     }
 
-    /// Returns new rule nodes without Transitions level rule.
-    pub fn remove_transition_rule_if_applicable(&self, path: &StrongRuleNode) -> StrongRuleNode {
-        // Return a clone if there is no transition level.
-        if path.cascade_level() != CascadeLevel::Transitions {
-            return path.clone();
+    /// Returns whether this rule node has any @starting-style rule.
+    pub fn has_starting_style(path: &StrongRuleNode) -> bool {
+        path.self_and_ancestors().any(|node| {
+            node.cascade_priority()
+                .flags()
+                .intersects(RuleCascadeFlags::STARTING_STYLE)
+        })
+    }
+
+    /// Returns new rule nodes without transitions level rule.
+    pub fn remove_transition_rule_if_applicable(
+        &self,
+        path: &StrongRuleNode,
+    ) -> Option<StrongRuleNode> {
+        self.replace_rules_at_level(
+            path,
+            CascadePriority::TRANSITIONS,
+            |n| n.cascade_priority() == CascadePriority::TRANSITIONS,
+            std::iter::empty(),
+        )
+        .new_path
+    }
+
+    /// Returns a rule node with all the rules for which should_remove returns true removed, and any
+    /// new rules (in descending cascade order) inserted at insert_priority.
+    ///
+    /// Assumes anything lower than insert_priority should not be looked at.
+    fn replace_rules_at_level(
+        &self,
+        path: &StrongRuleNode,
+        insert_priority: CascadePriority,
+        mut should_remove: impl FnMut(&StrongRuleNode) -> bool,
+        new_level_children: impl Iterator<Item = (StyleSource, CascadePriority)>,
+    ) -> RuleReplacementResult {
+        let mut last = None;
+        let iter = path
+            .self_and_ancestors()
+            .take_while(|node| node.cascade_priority() >= insert_priority);
+        let mut changed = false;
+        let mut children = SmallVec::<[_; 10]>::new();
+        let mut important_changed = false;
+        for node in iter {
+            let prio = node.cascade_priority();
+            if !should_remove(node) {
+                children.push((node.style_source().unwrap().clone(), prio));
+            } else {
+                important_changed |= prio.is_important();
+                changed = true;
+            }
+            last = Some(node);
         }
 
-        path.parent().unwrap().clone()
+        for (new_child_source, new_child_prio) in new_level_children {
+            children.push((new_child_source, new_child_prio));
+            important_changed |= new_child_prio.is_important();
+            changed = true;
+        }
+
+        let new_path = changed.then(|| {
+            let from = match last {
+                Some(last) => last.parent().unwrap().clone(),
+                None => path.clone(),
+            };
+            self.insert_ordered_rules_from(
+                from,
+                children.iter().rev().map(|(s, p)| (s.borrow(), *p)),
+            )
+        });
+
+        RuleReplacementResult {
+            new_path,
+            important_changed,
+        }
     }
 
     /// Returns new rule node without rules from declarative animations.
-    pub fn remove_animation_rules(&self, path: &StrongRuleNode) -> StrongRuleNode {
-        // Return a clone if there are no animation rules.
-        if !path.has_animation_or_transition_rules() {
-            return path.clone();
-        }
-
-        let iter = path
-            .self_and_ancestors()
-            .take_while(|node| node.cascade_level() >= CascadeLevel::SMILOverride);
-        let mut last = path;
-        let mut children = SmallVec::<[_; 10]>::new();
-        for node in iter {
-            if !node.cascade_level().is_animation() {
-                children.push((
-                    node.style_source().unwrap().clone(),
-                    node.cascade_priority(),
-                ));
-            }
-            last = node;
-        }
-
-        let rule = self
-            .insert_ordered_rules_from(last.parent().unwrap().clone(), children.drain(..).rev());
-        rule
+    pub fn remove_animation_rules(&self, path: &StrongRuleNode) -> Option<StrongRuleNode> {
+        self.replace_rules_at_level(
+            path,
+            CascadePriority::SMIL,
+            |n| n.cascade_level().is_animation(),
+            std::iter::empty(),
+        )
+        .new_path
     }
 }
 
 impl StrongRuleNode {
     /// Get an iterator for this rule node and its ancestors.
-    pub fn self_and_ancestors(&self) -> SelfAndAncestors {
+    pub fn self_and_ancestors(&self) -> SelfAndAncestors<'_> {
         SelfAndAncestors {
             current: Some(self),
         }
-    }
-
-    /// Returns true if there is either animation or transition level rule.
-    pub fn has_animation_or_transition_rules(&self) -> bool {
-        self.self_and_ancestors()
-            .take_while(|node| node.cascade_level() >= CascadeLevel::SMILOverride)
-            .any(|node| node.cascade_level().is_animation())
     }
 
     /// Get a set of properties whose CascadeLevel are higher than Animations
@@ -356,10 +396,13 @@ impl StrongRuleNode {
         // override animations.
         let iter = self
             .self_and_ancestors()
-            .skip_while(|node| node.cascade_level() == CascadeLevel::Transitions)
-            .take_while(|node| node.cascade_level() > CascadeLevel::Animations);
+            .take_while(|node| node.cascade_level() > CascadeLevel::new(CascadeOrigin::Animations));
         let mut result = (LonghandIdSet::new(), false);
         for node in iter {
+            if node.cascade_level().is_animation() {
+                // Note that this skips transitions too.
+                continue;
+            }
             let style = node.style_source().unwrap();
             for (decl, important) in style
                 .read(node.cascade_level().guard(guards))
@@ -392,9 +435,8 @@ impl<'a> Iterator for SelfAndAncestors<'a> {
     type Item = &'a StrongRuleNode;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.current.map(|node| {
+        self.current.inspect(|node| {
             self.current = node.parent();
-            node
         })
     }
 }

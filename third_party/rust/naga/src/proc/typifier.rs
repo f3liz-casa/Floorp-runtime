@@ -143,6 +143,17 @@ impl Clone for TypeResolution {
                     columns,
                     scalar,
                 },
+                Ti::CooperativeMatrix {
+                    columns,
+                    rows,
+                    scalar,
+                    role,
+                } => Ti::CooperativeMatrix {
+                    columns,
+                    rows,
+                    scalar,
+                    role,
+                },
                 Ti::Pointer { base, space } => Ti::Pointer { base, space },
                 Ti::ValuePointer {
                     size,
@@ -205,6 +216,7 @@ impl From<crate::proc::MissingSpecialType> for ResolveError {
     }
 }
 
+#[expect(missing_debug_implementations, reason = "would be way too verbose?")]
 pub struct ResolveContext<'a> {
     pub constants: &'a Arena<crate::Constant>,
     pub overrides: &'a Arena<crate::Override>,
@@ -476,7 +488,7 @@ impl<'a> ResolveContext<'a> {
                     None => Ti::Scalar(scalar),
                 }),
                 ref other => {
-                    log::error!("Pointer type {other:?}");
+                    log::error!("Pointer {pointer:?} type {other:?}");
                     return Err(ResolveError::InvalidPointer(pointer));
                 }
             },
@@ -587,6 +599,20 @@ impl<'a> ResolveContext<'a> {
                         (&Ti::Scalar { .. }, _) => res_right.clone(),
                         (_, &Ti::Scalar { .. }) => res_left.clone(),
                         (&Ti::Vector { .. }, &Ti::Vector { .. }) => res_left.clone(),
+                        (
+                            &Ti::CooperativeMatrix {
+                                columns: _,
+                                rows,
+                                scalar,
+                                role,
+                            },
+                            &Ti::CooperativeMatrix { columns, .. },
+                        ) => TypeResolution::Value(Ti::CooperativeMatrix {
+                            columns,
+                            rows,
+                            scalar,
+                            role,
+                        }),
                         (tl, tr) => {
                             return Err(ResolveError::IncompatibleOperands(format!(
                                 "{tl:?} * {tr:?}"
@@ -704,47 +730,24 @@ impl<'a> ResolveContext<'a> {
 
                 rule.conclusion.into_resolution(self.special_types)?
             }
-            crate::Expression::As {
-                expr,
-                kind,
-                convert,
-            } => match *past(expr)?.inner_with(types) {
-                Ti::Scalar(crate::Scalar { width, .. }) => {
-                    TypeResolution::Value(Ti::Scalar(crate::Scalar {
-                        kind,
-                        width: convert.unwrap_or(width),
-                    }))
-                }
-                Ti::Vector {
+            crate::Expression::As { expr, target } => match *past(expr)?.inner_with(types) {
+                Ti::Scalar(_) => TypeResolution::Value(Ti::Scalar(target)),
+                Ti::Vector { size, .. } => TypeResolution::Value(Ti::Vector {
                     size,
-                    scalar: crate::Scalar { kind: _, width },
-                } => TypeResolution::Value(Ti::Vector {
-                    size,
-                    scalar: crate::Scalar {
-                        kind,
-                        width: convert.unwrap_or(width),
-                    },
+                    scalar: target,
                 }),
-                Ti::Matrix {
+                Ti::Matrix { columns, rows, .. } => TypeResolution::Value(Ti::Matrix {
                     columns,
                     rows,
-                    mut scalar,
-                } => {
-                    if let Some(width) = convert {
-                        scalar.width = width;
-                    }
-                    TypeResolution::Value(Ti::Matrix {
-                        columns,
-                        rows,
-                        scalar,
-                    })
-                }
+                    scalar: target,
+                }),
                 ref other => {
                     return Err(ResolveError::IncompatibleOperands(format!(
-                        "{other:?} as {kind:?}"
+                        "{other:?} as {target:?}"
                     )))
                 }
             },
+            crate::Expression::Bitcast { ty, .. } => TypeResolution::Handle(ty),
             crate::Expression::CallResult(function) => {
                 let result = self.functions[function]
                     .result
@@ -772,10 +775,43 @@ impl<'a> ResolveContext<'a> {
                     .ok_or(ResolveError::MissingSpecialType)?;
                 TypeResolution::Handle(result)
             }
+            crate::Expression::HitObjectQuery { query, .. } => match query {
+                crate::HitObjectQuery::IsEmpty
+                | crate::HitObjectQuery::IsHit
+                | crate::HitObjectQuery::IsMiss => {
+                    TypeResolution::Value(Ti::Scalar(crate::Scalar::BOOL))
+                }
+                crate::HitObjectQuery::Intersection => {
+                    let result = self
+                        .special_types
+                        .ray_intersection
+                        .ok_or(ResolveError::MissingSpecialType)?;
+                    TypeResolution::Handle(result)
+                }
+            },
             crate::Expression::SubgroupBallotResult => TypeResolution::Value(Ti::Vector {
                 scalar: crate::Scalar::U32,
                 size: crate::VectorSize::Quad,
             }),
+            crate::Expression::CooperativeLoad {
+                columns,
+                rows,
+                role,
+                ref data,
+            } => {
+                let scalar = past(data.pointer)?
+                    .inner_with(types)
+                    .pointer_base_type()
+                    .and_then(|tr| tr.inner_with(types).scalar())
+                    .ok_or(ResolveError::InvalidPointer(data.pointer))?;
+                TypeResolution::Value(Ti::CooperativeMatrix {
+                    columns,
+                    rows,
+                    scalar,
+                    role,
+                })
+            }
+            crate::Expression::CooperativeMultiplyAdd { a: _, b: _, c } => past(c)?.clone(),
         })
     }
 }

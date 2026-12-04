@@ -1,6 +1,4 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*-
- * vim: set ts=8 sts=2 et sw=2 tw=80:
- * This Source Code Form is subject to the terms of the Mozilla Public
+/* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
@@ -403,6 +401,11 @@ bool NameOpEmitter::emitAssignment() {
       break;
     case NameLocation::Kind::FrameSlot: {
       JSOp op = JSOp::SetLocal;
+
+      // Class body bindings must not be mutated after initialization.
+      MOZ_ASSERT_IF(loc_.isSynthetic() || loc_.isPrivateMethod(),
+                    isInitialize());
+
       // Lexicals, Synthetics and Private Methods have very similar handling
       // around a variety of areas, including initialization.
       if (loc_.isLexical() || loc_.isPrivateMethod() || loc_.isSynthetic()) {
@@ -436,6 +439,11 @@ bool NameOpEmitter::emitAssignment() {
     }
     case NameLocation::Kind::EnvironmentCoordinate: {
       JSOp op = JSOp::SetAliasedVar;
+
+      // Class body bindings must not be mutated after initialization.
+      MOZ_ASSERT_IF(loc_.isSynthetic() || loc_.isPrivateMethod(),
+                    isInitialize());
+
       // Lexicals, Synthetics and Private Methods have very similar handling
       // around a variety of areas, including initialization.
       if (loc_.isLexical() || loc_.isPrivateMethod() || loc_.isSynthetic()) {

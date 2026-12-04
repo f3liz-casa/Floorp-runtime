@@ -40,7 +40,9 @@ CPPSRCS = \
       ssl_loopback_unittest.cc \
       ssl_masking_unittest.cc \
       ssl_misc_unittest.cc \
+      ssl_ocsp_stapling_unittest.cc \
       ssl_option_unittest.cc \
+      ssl_peer_cert_unittest.cc \
       ssl_record_unittest.cc \
       ssl_recordsep_unittest.cc \
       ssl_recordsize_unittest.cc \
@@ -48,6 +50,7 @@ CPPSRCS = \
       ssl_resumption_unittest.cc \
       ssl_skip_unittest.cc \
       ssl_staticrsa_unittest.cc \
+      ssl_timers_unittest.cc \
       ssl_tls13compat_unittest.cc \
       ssl_v2_client_hello_unittest.cc \
       ssl_version_unittest.cc \
@@ -58,11 +61,11 @@ CPPSRCS = \
       tls_ech_unittest.cc \
       tls_filter.cc \
       tls_hkdf_unittest.cc \
+      tls_mldsa_unittest.cc \
       tls_mlkem_unittest.cc \
       tls_protect.cc \
       tls_psk_unittest.cc \
       tls_subcerts_unittest.cc \
-      tls_xyber_unittest.cc \
       $(SSLKEYLOGFILE_FILES) \
       $(NULL)
 
@@ -76,6 +79,7 @@ PROGRAM = ssl_gtest
 EXTRA_LIBS += \
       $(DIST)/lib/$(LIB_PREFIX)gtest.$(LIB_SUFFIX) \
       $(DIST)/lib/$(LIB_PREFIX)cpputil.$(LIB_SUFFIX) \
+      $(DIST)/lib/$(LIB_PREFIX)gtestutil.$(LIB_SUFFIX) \
       $(NULL)
 
 USE_STATIC_LIBS = 1

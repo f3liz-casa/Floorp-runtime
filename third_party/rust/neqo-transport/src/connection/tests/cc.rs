@@ -6,20 +6,21 @@
 
 use std::time::Duration;
 
-use neqo_common::{qdebug, qinfo, Datagram, Ecn};
+use neqo_common::{Datagram, Ecn, to_u64};
+use tracing::{debug, info};
 
 use super::{
-    super::Output, ack_bytes, assert_full_cwnd, connect_rtt_idle, cwnd, cwnd_avail, cwnd_packets,
-    default_client, default_server, fill_cwnd, induce_persistent_congestion, send_something,
-    CLIENT_HANDSHAKE_1RTT_PACKETS, DEFAULT_RTT, POST_HANDSHAKE_CWND,
+    super::Output, CLIENT_HANDSHAKE_1RTT_PACKETS, DEFAULT_RTT, POST_HANDSHAKE_CWND, ack_bytes,
+    assert_full_cwnd, connect_rtt_idle, cwnd, cwnd_avail, cwnd_packets, default_client,
+    default_server, fill_cwnd, induce_persistent_congestion, send_something,
 };
 use crate::{
+    CongestionControl, ConnectionParameters,
     connection::tests::{connect_with_rtt, new_client, new_server, now},
     packet,
     recovery::{ACK_ONLY_SIZE_LIMIT, PACKET_THRESHOLD},
     sender::PACING_BURST_SIZE,
     stream_id::StreamType,
-    CongestionControlAlgorithm, ConnectionParameters,
 };
 
 #[test]
@@ -58,7 +59,9 @@ enum CongestionSignal {
 }
 
 fn cc_slow_start_to_cong_avoidance_recovery_period(congestion_signal: CongestionSignal) {
-    let mut client = default_client();
+    // This test needs to calculate largest_acked, which is difficult if packet number
+    // randomization is enabled.
+    let mut client = new_client(ConnectionParameters::default().randomize_first_pn(false));
     let mut server = default_server();
     let now = connect_rtt_idle(&mut client, &mut server, DEFAULT_RTT);
 
@@ -95,7 +98,7 @@ fn cc_slow_start_to_cong_avoidance_recovery_period(congestion_signal: Congestion
     // Client: send more
     let (mut c_tx_dgrams, mut now) = fill_cwnd(&mut client, stream_id, now);
     assert_full_cwnd(&c_tx_dgrams, POST_HANDSHAKE_CWND * 2, client.plpmtu());
-    let flight2_largest = flight1_largest + u64::try_from(c_tx_dgrams.len()).unwrap();
+    let flight2_largest = flight1_largest + to_u64(c_tx_dgrams.len());
 
     // Server: Receive and generate ack again, but this time add congestion
     // signal first.
@@ -212,9 +215,11 @@ fn single_packet_on_recovery() {
 
 /// Verify that CC moves out of recovery period when packet sent after start
 /// of recovery period is acked.
-fn cc_cong_avoidance_recovery_period_to_cong_avoidance(cc_algorithm: CongestionControlAlgorithm) {
-    let mut client = new_client(ConnectionParameters::default().cc_algorithm(cc_algorithm));
-    let mut server = new_server(ConnectionParameters::default().cc_algorithm(cc_algorithm));
+fn cc_cong_avoidance_recovery_period_to_cong_avoidance(congestion_control: CongestionControl) {
+    let mut client =
+        new_client(ConnectionParameters::default().congestion_control(congestion_control));
+    let mut server =
+        new_server(ConnectionParameters::default().congestion_control(congestion_control));
     let now = connect_rtt_idle(&mut client, &mut server, DEFAULT_RTT);
 
     // Create stream 0
@@ -242,13 +247,13 @@ fn cc_cong_avoidance_recovery_period_to_cong_avoidance(cc_algorithm: CongestionC
     // Should be in CARP now.
     now += DEFAULT_RTT / 2;
     assert!(cwnd_before_loss > cwnd_after_loss);
-    qinfo!("moving to congestion avoidance {}", cwnd(&client));
+    info!("moving to congestion avoidance {}", cwnd(&client));
 
     for i in 0..6 {
-        qinfo!("iteration {i}");
+        info!("iteration {i}");
 
         let (c_tx_dgrams, next_now) = fill_cwnd(&mut client, stream_id, now);
-        qinfo!(
+        info!(
             "client sending {} bytes into cwnd of {}",
             c_tx_dgrams.iter().map(Datagram::len).sum::<usize>(),
             cwnd(&client)
@@ -259,17 +264,21 @@ fn cc_cong_avoidance_recovery_period_to_cong_avoidance(cc_algorithm: CongestionC
         client.process_input(s_ack, now);
     }
 
-    assert!(cwnd_before_loss < cwnd(&client));
+    assert!(
+        cwnd_before_loss < cwnd(&client),
+        "cwnd_before_loss = {cwnd_before_loss} cwnd(&client) = {}",
+        cwnd(&client)
+    );
 }
 
 #[test]
 fn cc_cong_avoidance_recovery_period_to_cong_avoidance_new_reno() {
-    cc_cong_avoidance_recovery_period_to_cong_avoidance(CongestionControlAlgorithm::NewReno);
+    cc_cong_avoidance_recovery_period_to_cong_avoidance(CongestionControl::NewReno);
 }
 
 #[test]
 fn cc_cong_avoidance_recovery_period_to_cong_avoidance_cubic() {
-    cc_cong_avoidance_recovery_period_to_cong_avoidance(CongestionControlAlgorithm::Cubic);
+    cc_cong_avoidance_recovery_period_to_cong_avoidance(CongestionControl::Cubic);
 }
 
 #[test]
@@ -381,7 +390,7 @@ fn ack_are_not_cc() {
 
     // The server hasn't received any of these packets yet, the server
     // won't ACK, but if it sends an ack-eliciting packet instead.
-    qdebug!("[{server}] Sending ack-eliciting");
+    debug!("[{server}] Sending ack-eliciting");
     let other_stream = server.stream_create(StreamType::BiDi).unwrap();
     assert_eq!(other_stream, 1);
     server.stream_send(other_stream, b"dropped").unwrap();
@@ -395,10 +404,10 @@ fn ack_are_not_cc() {
     assert!(ack_eliciting_packet.is_some());
 
     // The client can ack the server packet even if cc windows is full.
-    qdebug!("[{client}] Process ack-eliciting");
+    debug!("[{client}] Process ack-eliciting");
     let ack_pkt = client.process(ack_eliciting_packet, now).dgram();
     assert!(ack_pkt.is_some());
-    qdebug!("[{server}] Handle ACK");
+    debug!("[{server}] Handle ACK");
     let prev_ack_count = server.stats().frame_rx.ack;
     server.process_input(ack_pkt.unwrap(), now);
     assert_eq!(server.stats().frame_rx.ack, prev_ack_count + 1);

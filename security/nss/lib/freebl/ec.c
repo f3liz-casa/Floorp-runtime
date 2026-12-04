@@ -630,8 +630,15 @@ SECStatus
 ED_VerifyMessage(ECPublicKey *key, const SECItem *signature,
                  const SECItem *msg)
 {
-    if (!msg || !signature || !signature->data || signature->len != Ed25519_SIGN_LEN) {
+    if (!msg || !signature) {
         PORT_SetError(SEC_ERROR_INVALID_ARGS);
+        return SECFailure;
+    }
+
+    /* A signature of the wrong length is a bad signature, not a bad
+     * argument. */
+    if (!signature->data || signature->len != Ed25519_SIGN_LEN) {
+        PORT_SetError(SEC_ERROR_BAD_SIGNATURE);
         return SECFailure;
     }
 
@@ -709,4 +716,22 @@ EC_DerivePublicKey(const SECItem *privateKey, const ECParams *ecParams, SECItem 
     }
 
     return method->pt_mul(publicKey, (SECItem *)privateKey, NULL);
+}
+
+/* Supported only for P-256, P-384 and P-521*/
+SECStatus
+EC_DecompressPublicKey(const SECItem *publicCompressed, const ECParams *ecParams, SECItem *publicUncompressed)
+{
+    /* I don't think that we need a special ECMethod extension for decompression. */
+    switch (ecParams->name) {
+        case ECCurve_NIST_P256:
+            return ec_secp256r1_decompress(publicCompressed, publicUncompressed);
+        case ECCurve_NIST_P384:
+            return ec_secp384r1_decompress(publicCompressed, publicUncompressed);
+        case ECCurve_NIST_P521:
+            return ec_secp521r1_decompress(publicCompressed, publicUncompressed);
+        default:
+            PORT_SetError(SEC_ERROR_UNSUPPORTED_ELLIPTIC_CURVE);
+            return SECFailure;
+    }
 }

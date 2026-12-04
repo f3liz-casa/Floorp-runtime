@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use neqo_common::qtrace;
+use tracing::trace;
 
 use crate::recovery;
 
@@ -55,11 +55,11 @@ impl IdleTimeout {
     pub fn expiry(&self, now: Instant, pto: Duration) -> Instant {
         let delay = max(self.timeout, pto * 3);
         let t = self.start(now) + delay;
-        qtrace!("IdleTimeout::expiry@{now:?} pto={pto:?} => {t:?}");
+        trace!("IdleTimeout::expiry@{now:?} pto={pto:?} => {t:?}");
         t
     }
 
-    pub fn on_packet_sent(&mut self, now: Instant) {
+    pub const fn on_packet_sent(&mut self, now: Instant) {
         // Only reset idle timeout if we've received a packet since the last
         // time we reset the timeout here.
         match self.state {
@@ -133,11 +133,11 @@ impl IdleTimeout {
         }
     }
 
-    pub fn lost_keep_alive(&mut self) {
+    pub const fn lost_keep_alive(&mut self) {
         self.keep_alive_outstanding = false;
     }
 
-    pub fn ack_keep_alive(&mut self) {
+    pub const fn ack_keep_alive(&mut self) {
         self.keep_alive_outstanding = false;
     }
 }

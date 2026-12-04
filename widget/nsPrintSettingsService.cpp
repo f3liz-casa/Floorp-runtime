@@ -1,29 +1,25 @@
-/* -*- Mode: C++; tab-width: 2; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "nsPrintSettingsService.h"
 
+#include "mozilla/Preferences.h"
+#include "mozilla/StaticPrefs_print.h"
 #include "mozilla/embedding/PPrintingTypes.h"
 #include "mozilla/layout/RemotePrintJobChild.h"
-#include "mozilla/RefPtr.h"
+#include "nsArray.h"
 #include "nsCoord.h"
 #include "nsIPrinterList.h"
-#include "nsReadableUtils.h"
+#include "nsIStringEnumerator.h"
 #include "nsPrintSettingsImpl.h"
+#include "nsPrintfCString.h"
+#include "nsReadableUtils.h"
 #include "nsServiceManagerUtils.h"
 #include "nsSize.h"
-
-#include "nsArray.h"
 #include "nsXPCOM.h"
 #include "nsXULAppAPI.h"
-
-#include "nsIStringEnumerator.h"
 #include "stdlib.h"
-#include "mozilla/StaticPrefs_print.h"
-#include "mozilla/Preferences.h"
-#include "nsPrintfCString.h"
 
 using namespace mozilla;
 using namespace mozilla::embedding;
@@ -71,7 +67,6 @@ static const char kPrintFooterStrCenter[] = "print_footercenter";
 static const char kPrintFooterStrRight[] = "print_footerright";
 
 // Additional Prefs
-static const char kPrintReversed[] = "print_reversed";
 static const char kPrintInColor[] = "print_in_color";
 static const char kPrintPaperId[] = "print_paper_id";
 static const char kPrintPaperSizeUnit[] = "print_paper_size_unit";
@@ -146,7 +141,6 @@ nsPrintSettingsService::SerializeToPrintData(nsIPrintSettings* aSettings,
   aSettings->GetPaperHeight(&data->paperHeight());
   aSettings->GetPaperSizeUnit(&data->paperSizeUnit());
 
-  aSettings->GetPrintReversed(&data->printReversed());
   aSettings->GetPrintInColor(&data->printInColor());
   aSettings->GetOrientation(&data->orientation());
 
@@ -225,7 +219,6 @@ nsPrintSettingsService::DeserializeToPrintSettings(const PrintData& data,
   settings->SetPaperHeight(data.paperHeight());
   settings->SetPaperSizeUnit(data.paperSizeUnit());
 
-  settings->SetPrintReversed(data.printReversed());
   settings->SetPrintInColor(data.printInColor());
   settings->SetOrientation(data.orientation());
 
@@ -494,13 +487,6 @@ nsresult nsPrintSettingsService::ReadPrefs(nsIPrintSettings* aPS,
     }
   }
 
-  if (aFlags & nsIPrintSettings::kInitSaveReversed) {
-    if (GETBOOLPREF(kPrintReversed, &b)) {
-      aPS->SetPrintReversed(b);
-      noValidPrefsFound = false;
-    }
-  }
-
   if (aFlags & nsIPrintSettings::kInitSaveInColor) {
     if (GETBOOLPREF(kPrintInColor, &b)) {
       aPS->SetPrintInColor(b);
@@ -702,12 +688,6 @@ nsresult nsPrintSettingsService::WritePrefs(nsIPrintSettings* aPS,
   if (aFlags & nsIPrintSettings::kInitSaveBGImages) {
     b = aPS->GetPrintBGImages();
     Preferences::SetBool(GetPrefName(kPrintBGImages, aPrinterName), b);
-  }
-
-  if (aFlags & nsIPrintSettings::kInitSaveReversed) {
-    if (NS_SUCCEEDED(aPS->GetPrintReversed(&b))) {
-      Preferences::SetBool(GetPrefName(kPrintReversed, aPrinterName), b);
-    }
   }
 
   if (aFlags & nsIPrintSettings::kInitSaveInColor) {
@@ -918,7 +898,9 @@ nsPrintSettingsService::InitPrintSettingsFromPrefs(nsIPrintSettings* aPS,
   NS_ENSURE_SUCCESS(rv, rv);
 
   if (prtName.IsEmpty()) {
-    NS_WARNING("Caller should supply a printer name.");
+    // The name is deliberately empty when the caller doesn't want printer
+    // specific prefs to be used.
+    NS_WARNING_ASSERTION(!aUsePNP, "Caller should supply a printer name.");
     return NS_OK;
   }
 

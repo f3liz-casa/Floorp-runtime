@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 2; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim:set ts=2 sw=2 sts=2 et cindent: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -9,14 +7,15 @@
 
 #include "AudioParam.h"
 #include "AudioScheduledSourceNode.h"
+#include "mozilla/StateMirroring.h"
+#include "mozilla/StateWatching.h"
 #include "mozilla/dom/ConstantSourceNodeBinding.h"
 
 namespace mozilla::dom {
 
 class AudioContext;
 
-class ConstantSourceNode final : public AudioScheduledSourceNode,
-                                 public MainThreadMediaTrackListener {
+class ConstantSourceNode final : public AudioScheduledSourceNode {
  public:
   explicit ConstantSourceNode(AudioContext* aContext);
 
@@ -40,8 +39,6 @@ class ConstantSourceNode final : public AudioScheduledSourceNode,
   void Start(double aWhen, ErrorResult& rv) override;
   void Stop(double aWhen, ErrorResult& rv) override;
 
-  void NotifyMainThreadTrackEnded() override;
-
   const char* NodeType() const override { return "ConstantSourceNode"; }
 
   size_t SizeOfExcludingThis(MallocSizeOf aMallocSizeOf) const override;
@@ -51,8 +48,12 @@ class ConstantSourceNode final : public AudioScheduledSourceNode,
   virtual ~ConstantSourceNode();
 
  private:
+  void OnTrackEnded();
+
   RefPtr<AudioParam> mOffset;
   bool mStartCalled;
+  WatchManager<ConstantSourceNode> mWatchManager;
+  Mirror<bool> mTrackEnded;
 };
 
 }  // namespace mozilla::dom

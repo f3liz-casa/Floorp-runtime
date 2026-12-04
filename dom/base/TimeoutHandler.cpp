@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -98,7 +96,7 @@ NS_IMPL_CYCLE_COLLECTION_CLASS(CallbackTimeoutHandler)
 NS_IMPL_CYCLE_COLLECTION_UNLINK_BEGIN(CallbackTimeoutHandler)
   NS_IMPL_CYCLE_COLLECTION_UNLINK(mGlobal)
   NS_IMPL_CYCLE_COLLECTION_UNLINK(mFunction)
-  tmp->ReleaseJSObjects();
+  tmp->mArgs.Clear();
 NS_IMPL_CYCLE_COLLECTION_UNLINK_END
 
 NS_IMPL_CYCLE_COLLECTION_TRAVERSE_BEGIN_INTERNAL(CallbackTimeoutHandler)
@@ -147,16 +145,22 @@ NS_INTERFACE_MAP_END
 NS_IMPL_CYCLE_COLLECTING_ADDREF(CallbackTimeoutHandler)
 NS_IMPL_CYCLE_COLLECTING_RELEASE(CallbackTimeoutHandler)
 
-void CallbackTimeoutHandler::ReleaseJSObjects() {
-  mArgs.Clear();
-  mozilla::DropJSObjectsWithKey(this);
+// This conversion is safe because JS::Heap<T> and T share the same
+// representation, and the codegen for Call() takes care of the Heap<>'s read
+// barrier.
+// TODO(emilio, bug 1986753): Remove this.
+static const nsTArray<JS::Value>& CastArgs(
+    const nsTArray<JS::Heap<JS::Value>>& aArgs) {
+  static_assert(sizeof(JS::Value) == sizeof(JS::Heap<JS::Value>),
+                "JS::Heap<Value> must be binary compatible with Value.");
+  return *reinterpret_cast<const nsTArray<JS::Value>*>(&aArgs);
 }
 
 bool CallbackTimeoutHandler::Call(const char* aExecutionReason) {
   IgnoredErrorResult rv;
   JS::Rooted<JS::Value> ignoredVal(RootingCx());
-  MOZ_KnownLive(mFunction)->Call(MOZ_KnownLive(mGlobal), mArgs, &ignoredVal, rv,
-                                 aExecutionReason);
+  MOZ_KnownLive(mFunction)->Call(MOZ_KnownLive(mGlobal), CastArgs(mArgs),
+                                 &ignoredVal, rv, aExecutionReason);
   return !rv.IsUncatchableException();
 }
 

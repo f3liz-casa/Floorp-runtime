@@ -3,19 +3,23 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 /**
- * @typedef {Object} UIState
+ * @typedef {object} UIState
  * @property {string} status The Sync/FxA status, see STATUS_* constants.
  * @property {string} [email] The FxA email configured to log-in with Sync.
  * @property {string} [displayName] The user's FxA display name.
  * @property {string} [avatarURL] The user's FxA avatar URL.
  * @property {Date} [lastSync] The last sync time.
  * @property {boolean} [syncing] Whether or not we are currently syncing.
+ * @property {boolean} [hasSyncKeys] Whether the user has sync keys available.
  */
+
+import { SCOPE_APP_SYNC } from "resource://gre/modules/FxAccountsCommon.sys.mjs";
 
 const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
   LOGIN_FAILED_LOGIN_REJECTED: "resource://services-sync/constants.sys.mjs",
   Weave: "resource://services-sync/main.sys.mjs",
+  WeaveService: "moz-src:///services/sync/Weave.sys.mjs",
 });
 
 const TOPICS = [
@@ -173,6 +177,8 @@ const UIStateInternal = {
       state.avatarURL = userData.avatar;
       state.avatarIsDefault = userData.avatarDefault;
       state.syncEnabled = !!syncUserName;
+      state.hasSyncKeys =
+        await this.fxAccounts.keys.hasKeysForScope(SCOPE_APP_SYNC);
     }
     state.status = status;
   },
@@ -212,10 +218,7 @@ const UIStateInternal = {
 
     // Referencing Weave.Service will implicitly initialize sync, and we don't
     // want to force that - so first check if it is ready.
-    let service = Cc["@mozilla.org/weave/service;1"].getService(
-      Ci.nsISupports
-    ).wrappedJSObject;
-    if (!service.ready) {
+    if (!lazy.WeaveService.ready) {
       return false;
     }
     // LOGIN_FAILED_LOGIN_REJECTED explicitly means "you must log back in".

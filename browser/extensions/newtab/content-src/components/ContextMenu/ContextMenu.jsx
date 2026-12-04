@@ -44,7 +44,7 @@ export class ContextMenu extends React.PureComponent {
   render() {
     // Disabling focus on the menu span allows the first tab to focus on the first menu item instead of the wrapper.
     return (
-      // eslint-disable-next-line jsx-a11y/interactive-supports-focus
+      // eslint-disable-next-line jsx-a11y-x/interactive-supports-focus
       <span className="context-menu">
         <ul
           role="menu"
@@ -161,9 +161,7 @@ export class _ContextMenuItem extends React.PureComponent {
           onKeyDown={this.onKeyDown}
           onKeyUp={this.onKeyUp}
           ref={option.first ? this.focusFirst : null}
-          aria-haspopup={
-            option.id === "newtab-menu-edit-topsites" ? "dialog" : null
-          }
+          aria-haspopup={option.ariaHasPopup || null}
         >
           <span data-l10n-id={option.string_id || option.id} />
         </button>

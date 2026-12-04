@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -22,6 +20,12 @@ class RecordedTextureData final : public TextureData {
                       TextureType aWebglTextureType = TextureType::Unknown);
 
   void FillInfo(TextureData::Info& aInfo) const final;
+
+  // Must be called before the first Lock, which creates the remote DrawTarget.
+  void SetPreferAcceleration(bool aPreferAcceleration) {
+    MOZ_ASSERT(!mInited);
+    mPreferAcceleration = aPreferAcceleration;
+  }
 
   void InvalidateContents() final;
 
@@ -74,12 +78,13 @@ class RecordedTextureData final : public TextureData {
   RefPtr<gfx::DrawTargetRecording> mDT;
   RefPtr<gfx::SourceSurface> mSnapshot;
   RefPtr<gfx::SourceSurface> mSnapshotWrapper;
-  OpenMode mLockedMode;
+  OpenMode mLockedMode = OpenMode::OPEN_NONE;
   RemoteTextureId mLastRemoteTextureId;
   RefPtr<layers::FwdTransactionTracker> mFwdTransactionTracker;
   bool mUsedRemoteTexture = false;
   bool mInvalidContents = true;
   bool mInited = false;
+  bool mPreferAcceleration = false;
 };
 
 }  // namespace layers

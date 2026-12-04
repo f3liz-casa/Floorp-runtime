@@ -1,4 +1,3 @@
-// -*- indent-tabs-mode: nil; js-indent-level: 2 -*-
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this file,
  * You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -13,38 +12,47 @@ import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 
 ChromeUtils.defineLazyGetter(lazy, "logConsole", () => {
   return console.createInstance({
-    prefix: "FingerprintingWebCompatService",
+    logModule: "FingerprintingWebCompatService",
     maxLogLevelPref:
       "privacy.fingerprintingProtection.WebCompatService.logLevel",
   });
 });
 
-const SCHEMA = `{
-  "type": "object",
-  "title": "Fingerprinting Overrides",
-  "$schema": "http://json-schema.org/draft-07/schema#",
-  "required": [
-    "firstPartyDomain",
-    "overrides"
-  ],
-  "properties": {
-    "overrides": {
-      "type": "string",
-      "pattern": "^[+-][A-Za-z]+(?:,[+-][A-Za-z]+)*$",
-      "description": "The fingerprinting overrides. See https://searchfox.org/mozilla-central/source/toolkit/components/resistfingerprinting/RFPTargets.inc for details."
+// A domain is either "*" or a hostname whose last label is either alphabetic
+// (2-63 characters, covering long gTLDs such as .photography) or an IDN TLD in
+// punycode form (xn--...).
+const DOMAIN_PATTERN =
+  "^(\\*|(?:(?!-)[A-Za-z0-9-]{1,63}(?<!-)\\.)+(?:[A-Za-z]{2,63}|xn--[A-Za-z0-9-]{1,59}))$";
+
+// Note: this must be an object. JsonSchema.Validator silently accepts any
+// instance when it is handed a JSON string instead of a schema object.
+const SCHEMA = {
+  type: "object",
+  title: "Fingerprinting Overrides",
+  $schema: "http://json-schema.org/draft-07/schema#",
+  required: ["firstPartyDomain", "overrides"],
+  properties: {
+    overrides: {
+      type: "string",
+      pattern: "^[+-][A-Za-z]+(?:,[+-][A-Za-z]+)*$",
+      description:
+        "The fingerprinting overrides. See https://searchfox.org/firefox-main/source/toolkit/components/resistfingerprinting/RFPTargets.inc for details.",
     },
-    "firstPartyDomain": {
-      "type": "string",
-      "pattern": "^(\\*|(?!-)[A-Za-z0-9-]{1,63}(?<!-)\\.)+[A-Za-z]{2,6}$",
-      "description": "The first-party domain associated with the override. Use '*' to match all domains. Only legit domains allowed."
+    firstPartyDomain: {
+      type: "string",
+      pattern: DOMAIN_PATTERN,
+      description:
+        "The first-party domain associated with the override. Use '*' to match all domains. Only legit domains allowed.",
     },
-    "thirdPartyDomain": {
-      "type": "string",
-      "pattern": "^(\\*|(?!-)[A-Za-z0-9-]{1,63}(?<!-)\\.)+[A-Za-z]{2,6}$",
-      "description": "The third-party domain associated with the override. Use '*' to match all domains. Only legit domains allowed. Leave this field empty if the override is only for the first-party context."
-    }
-  }
-}`;
+    thirdPartyDomain: {
+      type: "string",
+      // An empty string is treated the same as an absent thirdPartyDomain.
+      pattern: `^$|${DOMAIN_PATTERN}`,
+      description:
+        "The third-party domain associated with the override. Use '*' to match all domains. Only legit domains allowed. Leave this field empty if the override is only for the first-party context.",
+    },
+  },
+};
 
 const COLLECTION_NAME = "fingerprinting-protection-overrides";
 const PREF_GRANULAR_OVERRIDES =
@@ -113,7 +121,6 @@ export class FingerprintingWebCompatService {
     this.#granularOverrides = new Set();
 
     this.#rs = lazy.RemoteSettings(COLLECTION_NAME);
-    this.#validator = new lazy.JsonSchema.Validator(SCHEMA);
   }
 
   async init() {
@@ -135,6 +142,7 @@ export class FingerprintingWebCompatService {
     // Register listener to import overrides when the overrides pref changes.
     Services.prefs.addObserver(PREF_GRANULAR_OVERRIDES, this);
     Services.prefs.addObserver(PREF_GRANULAR_OVERRIDES_BASELINE, this);
+    Services.prefs.addObserver(PREF_REMOTE_OVERRIDES_ENABLED, this);
 
     // Register the sync event for the remote settings updates.
     this.#rs.on("sync", async _ => {
@@ -154,6 +162,11 @@ export class FingerprintingWebCompatService {
     lazy.logConsole.debug("Init completes");
   }
 
+  // Lazily create the schema validator when needed
+  #getSchemaValidator() {
+    return (this.#validator ??= new lazy.JsonSchema.Validator(SCHEMA));
+  }
+
   // Import fingerprinting overrides from the local granular pref.
   #importPrefOverrides() {
     lazy.logConsole.debug("importLocalGranularOverrides");
@@ -169,11 +182,13 @@ export class FingerprintingWebCompatService {
       try {
         overrides = JSON.parse(pref || "[]");
       } catch (error) {
+        // Skip only this pref; a malformed baseline pref must not prevent the
+        // FPP pref (or vice versa) from being imported.
         lazy.logConsole.error(
           `Failed to parse granular override JSON string: Not a valid JSON.`,
           error
         );
-        return;
+        continue;
       }
 
       // Ensure we have an array we can iterate over and not an object.
@@ -181,12 +196,18 @@ export class FingerprintingWebCompatService {
         lazy.logConsole.error(
           "Failed to parse granular overrides JSON String: Not an array."
         );
-        return;
+        continue;
       }
 
+      // Skip creating the validator if there's nothing to validate.
+      if (overrides.length === 0) {
+        continue;
+      }
+
+      const validator = this.#getSchemaValidator();
       for (let override of overrides) {
         // Validate the override.
-        let { valid, errors } = this.#validator.validate(override);
+        let { valid, errors } = validator.validate(override);
 
         if (!valid) {
           lazy.logConsole.debug("Override validation error", override, errors);
@@ -254,18 +275,42 @@ export class FingerprintingWebCompatService {
     );
 
     // Set the remote override to the RFP service.
-    Services.rfp.setFingerprintingOverrides(Array.from(overrides));
+    Services.rfp.setFingerprintingOverrides(overrides);
   }
 
   observe(subject, topic, prefName) {
     if (
       prefName != PREF_GRANULAR_OVERRIDES &&
-      prefName != PREF_GRANULAR_OVERRIDES_BASELINE
+      prefName != PREF_GRANULAR_OVERRIDES_BASELINE &&
+      prefName != PREF_REMOTE_OVERRIDES_ENABLED
     ) {
       return;
     }
 
+    if (prefName === PREF_REMOTE_OVERRIDES_ENABLED) {
+      if (!lazy.remoteOverridesEnabled) {
+        this.#remoteOverrides.clear();
+        this.#populateOverrides();
+      } else {
+        this.#importRemoteSettingsOverrides().then(() =>
+          this.#populateOverrides()
+        );
+      }
+      return;
+    }
+
     this.#importPrefOverrides();
+    this.#populateOverrides();
+  }
+
+  refreshOverrides() {
+    lazy.logConsole.debug("refreshOverrides");
+
+    // Nothing has been imported yet, so there is nothing to refresh.
+    if (!this.#initialized) {
+      return;
+    }
+
     this.#populateOverrides();
   }
 
@@ -274,5 +319,6 @@ export class FingerprintingWebCompatService {
 
     Services.prefs.removeObserver(PREF_GRANULAR_OVERRIDES, this);
     Services.prefs.removeObserver(PREF_GRANULAR_OVERRIDES_BASELINE, this);
+    Services.prefs.removeObserver(PREF_REMOTE_OVERRIDES_ENABLED, this);
   }
 }

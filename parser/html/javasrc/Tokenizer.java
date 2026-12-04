@@ -231,6 +231,16 @@ public class Tokenizer implements Locator, Locator2 {
 
     public static final int COMMENT_LESSTHAN_BANG_DASH_DASH = 79;
 
+    public static final int PROCESSING_INSTRUCTION_OPEN = 80;
+
+    public static final int PROCESSING_INSTRUCTION_TARGET = 81;
+
+    public static final int AFTER_PROCESSING_INSTRUCTION_TARGET = 82;
+
+    public static final int PROCESSING_INSTRUCTION_DATA = 83;
+
+    public static final int PROCESSING_INSTRUCTION_QUESTIONABLE = 84;
+
     /**
      * Magic value for UTF-16 operations.
      */
@@ -241,6 +251,9 @@ public class Tokenizer implements Locator, Locator2 {
      * those characters on certain parse errors.
      */
     private static final @NoLength char[] LT_GT = { '<', '>' };
+
+    private static final @NoLength char[] XML_STYLESHEET = { 'x', 'm', 'l',
+            '-', 's', 't', 'y', 'l', 'e', 's', 'h', 'e', 'e', 't' };
 
     /**
      * UTF-16 code unit array containing less than and solidus for emitting
@@ -483,6 +496,17 @@ public class Tokenizer implements Locator, Locator2 {
     private String systemIdentifier;
 
     /**
+     * The target of the current processing instruction token.
+     */
+    private String piTarget;
+
+    /**
+     * Whether <code>&lt;?</code> starts a processing instruction instead of
+     * a bogus comment.
+     */
+    private boolean processingInstructionsEnabled;
+
+    /**
      * The attribute holder.
      */
     private HtmlAttributes attributes;
@@ -570,6 +594,8 @@ public class Tokenizer implements Locator, Locator2 {
         this.doctypeName = null;
         this.publicIdentifier = null;
         this.systemIdentifier = null;
+        this.piTarget = null;
+        this.processingInstructionsEnabled = false;
         this.attributes = null;
         this.shouldSuspend = false;
         this.keepBuffer = false;
@@ -629,6 +655,8 @@ public class Tokenizer implements Locator, Locator2 {
         this.doctypeName = null;
         this.publicIdentifier = null;
         this.systemIdentifier = null;
+        this.piTarget = null;
+        this.processingInstructionsEnabled = false;
         // [NOCPP[
         this.attributes = null;
         // ]NOCPP]
@@ -645,6 +673,11 @@ public class Tokenizer implements Locator, Locator2 {
 
     public void setInterner(Interner interner) {
         this.interner = interner;
+    }
+
+    public void setProcessingInstructionsEnabled(
+            boolean processingInstructionsEnabled) {
+        this.processingInstructionsEnabled = processingInstructionsEnabled;
     }
 
     public void initLocation(String newPublicId, String newSystemId) {
@@ -932,7 +965,7 @@ public class Tokenizer implements Locator, Locator2 {
 
     // ]NOCPP]
 
-    HtmlAttributes emptyAttributes() {
+    @Inline HtmlAttributes emptyAttributes() {
         // [NOCPP[
         if (newAttributesEachTime) {
             return new HtmlAttributes(mappingLangToXmlLang);
@@ -944,7 +977,7 @@ public class Tokenizer implements Locator, Locator2 {
         // ]NOCPP]
     }
 
-    @Inline private void appendCharRefBuf(char c) {
+    private void appendCharRefBuf(char c) {
         // CPPONLY: assert charRefBufLen < charRefBuf.length:
         // CPPONLY:     "RELEASE: Attempted to overrun charRefBuf!";
         charRefBuf[charRefBufLen++] = c;
@@ -983,27 +1016,30 @@ public class Tokenizer implements Locator, Locator2 {
      *            the UTF-16 code unit to append
      */
     @Inline private void appendStrBuf(char c) {
-        // CPPONLY: assert strBufLen < strBuf.length: "Previous buffer length insufficient.";
         // CPPONLY: if (strBufLen == strBuf.length) {
-        // CPPONLY:     if (!EnsureBufferSpace(1)) {
-        // CPPONLY:         assert false: "RELEASE: Unable to recover from buffer reallocation failure";
-        // CPPONLY:     } // TODO: Add telemetry when outer if fires but inner does not
+        // CPPONLY:     EnsureBufferSpaceShouldNeverHappen(1);
         // CPPONLY: }
         strBuf[strBufLen++] = c;
     }
 
-    /**
-     * The buffer as a String. Currently only used for error reporting.
-     *
-     * <p>
-     * C++ memory note: The return value must be released.
-     *
-     * @return the buffer as a string
-     */
-    protected String strBufToString() {
+    @Inline protected String strBufToString() {
         String str = Portability.newStringFromBuffer(strBuf, 0, strBufLen
-            // CPPONLY: , tokenHandler, !newAttributesEachTime && attributeName == AttributeName.CLASS
+            // CPPONLY: , tokenHandler, null
         );
+        clearStrBufAfterUse();
+        return str;
+    }
+
+    @Inline protected String strBufToAttributeValueString() {
+        // CPPONLY: String digitAtom = TryAtomizeForSingleDigit();
+        // CPPONLY: if (digitAtom) {
+        // CPPONLY:   return digitAtom;
+        // CPPONLY: }
+        // CPPONLY:
+        // CPPONLY: String str = AtomizeAttributeValueOrNewString();
+        // [NOCPP[
+        String str = Portability.newStringFromBuffer(strBuf, 0, strBufLen);
+        // ]NOCPP]
         clearStrBufAfterUse();
         return str;
     }
@@ -1014,7 +1050,7 @@ public class Tokenizer implements Locator, Locator2 {
      *
      * @return the buffer as local name
      */
-    private void strBufToDoctypeName() {
+    @Inline private void strBufToDoctypeName() {
         doctypeName = Portability.newLocalNameFromBuffer(strBuf, strBufLen, interner);
         clearStrBufAfterUse();
     }
@@ -1025,7 +1061,7 @@ public class Tokenizer implements Locator, Locator2 {
      * @throws SAXException
      *             if the token handler threw
      */
-    private void emitStrBuf() throws SAXException {
+    @Inline private void emitStrBuf() throws SAXException {
         if (strBufLen > 0) {
             tokenHandler.characters(strBuf, 0, strBufLen);
             clearStrBufAfterUse();
@@ -1094,13 +1130,12 @@ public class Tokenizer implements Locator, Locator2 {
         // ]NOCPP]
     }
 
-    private void appendStrBuf(@NoLength char[] buffer, int offset, int length) throws SAXException {
-        int newLen = Portability.checkedAdd(strBufLen, length);
-        // CPPONLY: assert newLen <= strBuf.length: "Previous buffer length insufficient.";
+    @Inline private void appendStrBuf(@NoLength char[] buffer, int offset, int length) throws SAXException {
+        // Years of crash stats have shown that the this addition doesn't overflow, as it logically
+        // shouldn't.
+        int newLen = strBufLen + length;
         // CPPONLY: if (strBuf.length < newLen) {
-        // CPPONLY:     if (!EnsureBufferSpace(length)) {
-        // CPPONLY:         assert false: "RELEASE: Unable to recover from buffer reallocation failure";
-        // CPPONLY:     } // TODO: Add telemetry when outer if fires but inner does not
+        // CPPONLY:     EnsureBufferSpaceShouldNeverHappen(length);
         // CPPONLY: }
         System.arraycopy(buffer, offset, strBuf, strBufLen, length);
         strBufLen = newLen;
@@ -1144,6 +1179,51 @@ public class Tokenizer implements Locator, Locator2 {
         }
         // ]NOCPP]
         clearStrBufAfterUse();
+        cstart = pos + 1;
+        suspendIfRequestedAfterCurrentNonTextToken();
+    }
+
+    /**
+     * Checks whether the processing instruction target accumulated after the
+     * initial U+003F in the buffer is an ASCII case-insensitive match for
+     * "xml" or "xml-stylesheet".
+     */
+    private boolean isDisallowedPiTarget() {
+        int targetLength = strBufLen - 1;
+        if (targetLength != 3 && targetLength != 14) {
+            return false;
+        }
+        for (int i = 0; i < targetLength; i++) {
+            char folded = strBuf[i + 1];
+            if (folded >= 'A' && folded <= 'Z') {
+                folded += 0x20;
+            }
+            if (folded != XML_STYLESHEET[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Takes the target out of the buffer, leaving the buffer ready for
+     * accumulating the processing instruction data. The initial U+003F stays
+     * in the buffer only while the bogus comment fallback is still possible,
+     * so it is excluded here.
+     */
+    private void finishPiTarget() {
+        piTarget = Portability.newStringFromBuffer(strBuf, 1, strBufLen - 1
+            // CPPONLY: , tokenHandler, null
+        );
+        clearStrBufAfterUse();
+    }
+
+    private void emitProcessingInstruction(int pos) throws SAXException {
+        // CPPONLY: RememberGt(pos);
+        tokenHandler.processingInstruction(piTarget, strBuf, 0, strBufLen);
+        clearStrBufAfterUse();
+        Portability.releaseString(piTarget);
+        piTarget = null;
         cstart = pos + 1;
         suspendIfRequestedAfterCurrentNonTextToken();
     }
@@ -1388,7 +1468,7 @@ public class Tokenizer implements Locator, Locator2 {
         }
         // ]NOCPP]
         if (attributeName != null) {
-            String val = strBufToString(); // Ownership transferred to
+            String val = strBufToAttributeValueString(); // Ownership transferred to
             // HtmlAttributes
             // CPPONLY: if (mViewSource) {
             // CPPONLY:   mViewSource.MaybeLinkifyAttributeValue(attributeName, val);
@@ -1455,12 +1535,6 @@ public class Tokenizer implements Locator, Locator2 {
          */
         int pos = start - 1;
 
-        /**
-         * The index of the first <code>char</code> in <code>buf</code> that is
-         * part of a coalesced run of character tokens or
-         * <code>Integer.MAX_VALUE</code> if there is not a current run being
-         * coalesced.
-         */
         switch (state) {
             case DATA:
             case RCDATA:
@@ -1486,19 +1560,24 @@ public class Tokenizer implements Locator, Locator2 {
                 break;
         }
 
-        /**
-         * The number of <code>char</code>s in <code>buf</code> that have
-         * meaning. (The rest of the array is garbage and should not be
-         * examined.)
-         */
         // CPPONLY: if (mViewSource) {
         // CPPONLY:   mViewSource.SetBuffer(buffer);
-        // CPPONLY:   pos = stateLoop(state, c, pos, buffer.getBuffer(), false, returnState, buffer.getEnd());
+        // CPPONLY:   if (htmlaccelEnabled()) {
+        // CPPONLY:     pos = StateLoopViewSourceSIMD(state, c, pos, buffer.getBuffer(), false, returnState, buffer.getEnd());
+        // CPPONLY:   } else {
+        // CPPONLY:     pos = StateLoopViewSourceALU(state, c, pos, buffer.getBuffer(), false, returnState, buffer.getEnd());
+        // CPPONLY:   }
         // CPPONLY:   mViewSource.DropBuffer((pos == buffer.getEnd()) ? pos : pos + 1);
         // CPPONLY: } else if (tokenHandler.WantsLineAndColumn()) {
-        // CPPONLY:   pos = stateLoop(state, c, pos, buffer.getBuffer(), false, returnState, buffer.getEnd());
+        // CPPONLY:   if (htmlaccelEnabled()) {
+        // CPPONLY:     pos = StateLoopLineColSIMD(state, c, pos, buffer.getBuffer(), false, returnState, buffer.getEnd());
+        // CPPONLY:   } else {
+        // CPPONLY:     pos = StateLoopLineColALU(state, c, pos, buffer.getBuffer(), false, returnState, buffer.getEnd());
+        // CPPONLY:   }
+        // CPPONLY: } else if (htmlaccelEnabled()) {
+        // CPPONLY:   pos = StateLoopFastestSIMD(state, c, pos, buffer.getBuffer(), false, returnState, buffer.getEnd());
         // CPPONLY: } else {
-        // CPPONLY:   pos = stateLoop(state, c, pos, buffer.getBuffer(), false, returnState, buffer.getEnd());
+        // CPPONLY:   pos = StateLoopFastestALU(state, c, pos, buffer.getBuffer(), false, returnState, buffer.getEnd());
         // CPPONLY: }
         // [NOCPP[
         pos = stateLoop(state, c, pos, buffer.getBuffer(), false, returnState,
@@ -1547,7 +1626,7 @@ public class Tokenizer implements Locator, Locator2 {
     }
     // ]NOCPP]
 
-    @SuppressWarnings("unused") private int stateLoop(int state, char c,
+    @SuppressWarnings("unused") @Inline private int stateLoop(int state, char c,
             int pos, @NoLength char[] buf, boolean reconsume, int returnState,
             int endPos) throws SAXException {
         boolean reportedConsecutiveHyphens = false;
@@ -1626,7 +1705,11 @@ public class Tokenizer implements Locator, Locator2 {
                         if (reconsume) {
                             reconsume = false;
                         } else {
-                            if (++pos == endPos) {
+                            ++pos;
+                            // Perhaps at some point, it will be appropriate to do SIMD in Java, but not today.
+                            // The line below advances pos by some number of code units that this state is indifferent to.
+                            // CPPONLY: pos += accelerateAdvancementData(buf, pos, endPos);
+                            if (pos == endPos) {
                                 break stateloop;
                             }
                             c = checkChar(buf, pos);
@@ -1756,6 +1839,22 @@ public class Tokenizer implements Locator, Locator2 {
                                 // CPPONLY: pos);
                                 // CPPONLY: continue stateloop;
                                 // CPPONLY: }
+                                if (processingInstructionsEnabled) {
+                                    /*
+                                     * U+003F QUESTION MARK (?) Set the
+                                     * temporary buffer to the empty string.
+                                     * Switch to the processing instruction
+                                     * open state.
+                                     *
+                                     * The U+003F is kept at the start of the
+                                     * buffer so that converting the buffer to
+                                     * a comment needs no further work.
+                                     */
+                                    clearStrBufBeforeUse();
+                                    appendStrBuf(c);
+                                    state = transition(state, Tokenizer.PROCESSING_INSTRUCTION_OPEN, reconsume, pos);
+                                    continue stateloop;
+                                }
                                 /*
                                  * U+003F QUESTION MARK (?) Parse error.
                                  */
@@ -2201,7 +2300,11 @@ public class Tokenizer implements Locator, Locator2 {
                         if (reconsume) {
                             reconsume = false;
                         } else {
-                            if (++pos == endPos) {
+                            ++pos;
+                            // Perhaps at some point, it will be appropriate to do SIMD in Java, but not today.
+                            // The line below advances pos by some number of code units that this state is indifferent to.
+                            // CPPONLY: pos += accelerateAdvancementAttributeValueDoubleQuoted(buf, pos, endPos);
+                            if (pos == endPos) {
                                 break stateloop;
                             }
                             c = checkChar(buf, pos);
@@ -2698,7 +2801,11 @@ public class Tokenizer implements Locator, Locator2 {
                     // CPPONLY: MOZ_FALLTHROUGH;
                 case COMMENT:
                     commentloop: for (;;) {
-                        if (++pos == endPos) {
+                        ++pos;
+                        // Perhaps at some point, it will be appropriate to do SIMD in Java, but not today.
+                        // The line below advances pos by some number of code units that this state is indifferent to.
+                        // CPPONLY: pos += accelerateAdvancementComment(buf, pos, endPos);
+                        if (pos == endPos) {
                             break stateloop;
                         }
                         c = checkChar(buf, pos);
@@ -3194,7 +3301,11 @@ public class Tokenizer implements Locator, Locator2 {
                         if (reconsume) {
                             reconsume = false;
                         } else {
-                            if (++pos == endPos) {
+                            ++pos;
+                            // Perhaps at some point, it will be appropriate to do SIMD in Java, but not today.
+                            // The line below advances pos by some number of code units that this state is indifferent to.
+                            // CPPONLY: pos += accelerateAdvancementCdataSection(buf, pos, endPos);
+                            if (pos == endPos) {
                                 break stateloop;
                             }
                             c = checkChar(buf, pos);
@@ -3281,7 +3392,11 @@ public class Tokenizer implements Locator, Locator2 {
                         if (reconsume) {
                             reconsume = false;
                         } else {
-                            if (++pos == endPos) {
+                            ++pos;
+                            // Perhaps at some point, it will be appropriate to do SIMD in Java, but not today.
+                            // The line below advances pos by some number of code units that this state is indifferent to.
+                            // CPPONLY: pos += accelerateAdvancementAttributeValueSingleQuoted(buf, pos, endPos);
+                            if (pos == endPos) {
                                 break stateloop;
                             }
                             c = checkChar(buf, pos);
@@ -3893,7 +4008,11 @@ public class Tokenizer implements Locator, Locator2 {
                         if (reconsume) {
                             reconsume = false;
                         } else {
-                            if (++pos == endPos) {
+                            ++pos;
+                            // Perhaps at some point, it will be appropriate to do SIMD in Java, but not today.
+                            // The line below advances pos by some number of code units that this state is indifferent to.
+                            // CPPONLY: pos += accelerateAdvancementPlaintext(buf, pos, endPos);
+                            if (pos == endPos) {
                                 break stateloop;
                             }
                             c = checkChar(buf, pos);
@@ -4005,7 +4124,12 @@ public class Tokenizer implements Locator, Locator2 {
                         if (reconsume) {
                             reconsume = false;
                         } else {
-                            if (++pos == endPos) {
+                            ++pos;
+                            // Perhaps at some point, it will be appropriate to do SIMD in Java, but not today.
+                            // The line below advances pos by some number of code units that this state is indifferent to.
+                            // RCDATA and DATA have the same set of characters that they are indifferent to, hence accelerateData.
+                            // CPPONLY: pos += accelerateAdvancementData(buf, pos, endPos);
+                            if (pos == endPos) {
                                 break stateloop;
                             }
                             c = checkChar(buf, pos);
@@ -4056,7 +4180,11 @@ public class Tokenizer implements Locator, Locator2 {
                         if (reconsume) {
                             reconsume = false;
                         } else {
-                            if (++pos == endPos) {
+                            ++pos;
+                            // Perhaps at some point, it will be appropriate to do SIMD in Java, but not today.
+                            // The line below advances pos by some number of code units that this state is indifferent to.
+                            // CPPONLY: pos += accelerateAdvancementRawtext(buf, pos, endPos);
+                            if (pos == endPos) {
                                 break stateloop;
                             }
                             c = checkChar(buf, pos);
@@ -4340,7 +4468,12 @@ public class Tokenizer implements Locator, Locator2 {
                         if (reconsume) {
                             reconsume = false;
                         } else {
-                            if (++pos == endPos) {
+                            ++pos;
+                            // Perhaps at some point, it will be appropriate to do SIMD in Java, but not today.
+                            // The line below advances pos by some number of code units that this state is indifferent to.
+                            // Using `accelerateAdvancementRawtext`, because this states has the same characters of interest as RAWTEXT.
+                            // CPPONLY: pos += accelerateAdvancementRawtext(buf, pos, endPos);
+                            if (pos == endPos) {
                                 break stateloop;
                             }
                             c = checkChar(buf, pos);
@@ -4536,7 +4669,11 @@ public class Tokenizer implements Locator, Locator2 {
                         if (reconsume) {
                             reconsume = false;
                         } else {
-                            if (++pos == endPos) {
+                            ++pos;
+                            // Perhaps at some point, it will be appropriate to do SIMD in Java, but not today.
+                            // The line below advances pos by some number of code units that this state is indifferent to.
+                            // CPPONLY: pos += accelerateAdvancementScriptDataEscaped(buf, pos, endPos);
+                            if (pos == endPos) {
                                 break stateloop;
                             }
                             c = checkChar(buf, pos);
@@ -6257,6 +6394,248 @@ public class Tokenizer implements Locator, Locator2 {
                         }
                     }
                     // no fallthrough, reordering opportunity
+                case PROCESSING_INSTRUCTION_OPEN:
+                    if (++pos == endPos) {
+                        break stateloop;
+                    }
+                    c = checkChar(buf, pos);
+                    /*
+                     * Consume the next input character:
+                     */
+                    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                            || c == '_') {
+                        /*
+                         * ASCII alpha, U+005F LOW LINE (_) Reconsume in the
+                         * processing instruction target state.
+                         */
+                        appendStrBuf(c);
+                        state = transition(state, Tokenizer.PROCESSING_INSTRUCTION_TARGET, reconsume, pos);
+                        // Reconsuming the appended character is equivalent
+                        // to falling through having consumed it.
+                    } else {
+                        /*
+                         * Anything else This is an
+                         * invalid-first-character-of-processing-instruction-target
+                         * parse error. Convert the temporary buffer to a
+                         * comment. Reconsume in the bogus comment state.
+                         */
+                        errInvalidFirstCharacterOfProcessingInstructionTarget();
+                        reconsume = true;
+                        state = transition(state, Tokenizer.BOGUS_COMMENT, reconsume, pos);
+                        continue stateloop;
+                    }
+                    // CPPONLY: MOZ_FALLTHROUGH;
+                case PROCESSING_INSTRUCTION_TARGET:
+                    pitargetloop: for (;;) {
+                        if (++pos == endPos) {
+                            break stateloop;
+                        }
+                        c = checkChar(buf, pos);
+                        /*
+                         * Consume the next input character:
+                         */
+                        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                                || (c >= '0' && c <= '9') || c == '-'
+                                || c == '_') {
+                            /*
+                             * ASCII alphanumeric, U+002D HYPHEN-MINUS (-),
+                             * U+005F LOW LINE (_) Append the current input
+                             * character to the temporary buffer.
+                             */
+                            appendStrBuf(c);
+                            continue;
+                        }
+                        switch (c) {
+                            case '\r':
+                            case '\n':
+                            case '\u000C':
+                            case ' ':
+                            case '\t':
+                            case '?':
+                            case '>':
+                                /*
+                                 * Let target be the concatenation of the code
+                                 * points in the temporary buffer.
+                                 */
+                                if (isDisallowedPiTarget()) {
+                                    /*
+                                     * If target is an ASCII case-insensitive
+                                     * match for "xml" or "xml-stylesheet",
+                                     * this is a
+                                     * disallowed-processing-instruction-target
+                                     * parse error. Convert the temporary
+                                     * buffer to a comment. Reconsume in the
+                                     * bogus comment state.
+                                     */
+                                    errDisallowedProcessingInstructionTarget();
+                                    reconsume = true;
+                                    state = transition(state, Tokenizer.BOGUS_COMMENT, reconsume, pos);
+                                    continue stateloop;
+                                }
+                                /*
+                                 * Otherwise, create a processing instruction
+                                 * token whose target is target and data is
+                                 * the empty string. Reconsume in the after
+                                 * processing instruction target state.
+                                 */
+                                finishPiTarget();
+                                reconsume = true;
+                                state = transition(state, Tokenizer.AFTER_PROCESSING_INSTRUCTION_TARGET, reconsume, pos);
+                                // `break` optimizes; `continue stateloop;` would be valid
+                                break pitargetloop;
+                            default:
+                                /*
+                                 * Anything else This is an
+                                 * invalid-processing-instruction-target parse
+                                 * error. Convert the temporary buffer to a
+                                 * comment. Reconsume in the bogus comment
+                                 * state.
+                                 */
+                                errInvalidProcessingInstructionTarget();
+                                if (c == '\u0000') {
+                                    c = '\uFFFD';
+                                }
+                                reconsume = true;
+                                state = transition(state, Tokenizer.BOGUS_COMMENT, reconsume, pos);
+                                continue stateloop;
+                        }
+                    }
+                    // CPPONLY: MOZ_FALLTHROUGH;
+                case AFTER_PROCESSING_INSTRUCTION_TARGET:
+                    afterpitargetloop: for (;;) {
+                        if (reconsume) {
+                            reconsume = false;
+                        } else {
+                            if (++pos == endPos) {
+                                break stateloop;
+                            }
+                            c = checkChar(buf, pos);
+                        }
+                        /*
+                         * Consume the next input character:
+                         */
+                        switch (c) {
+                            case '\r':
+                                silentCarriageReturn();
+                                break stateloop;
+                            case '\n':
+                                silentLineFeed();
+                                // CPPONLY: MOZ_FALLTHROUGH;
+                            case ' ':
+                            case '\t':
+                            case '\u000C':
+                                /*
+                                 * U+0009 CHARACTER TABULATION (tab), U+000A
+                                 * LINE FEED (LF), U+000C FORM FEED (FF),
+                                 * U+0020 SPACE Ignore the character.
+                                 */
+                                continue;
+                            default:
+                                /*
+                                 * Anything else Reconsume in the processing
+                                 * instruction data state.
+                                 */
+                                reconsume = true;
+                                state = transition(state, Tokenizer.PROCESSING_INSTRUCTION_DATA, reconsume, pos);
+                                break afterpitargetloop;
+                        }
+                    }
+                    // CPPONLY: MOZ_FALLTHROUGH;
+                case PROCESSING_INSTRUCTION_DATA:
+                    pidataloop: for (;;) {
+                        if (reconsume) {
+                            reconsume = false;
+                        } else {
+                            if (++pos == endPos) {
+                                break stateloop;
+                            }
+                            c = checkChar(buf, pos);
+                        }
+                        /*
+                         * Consume the next input character:
+                         */
+                        switch (c) {
+                            case '?':
+                                /*
+                                 * U+003F QUESTION MARK (?) Switch to the
+                                 * processing instruction questionable state.
+                                 */
+                                state = transition(state, Tokenizer.PROCESSING_INSTRUCTION_QUESTIONABLE, reconsume, pos);
+                                break pidataloop;
+                            case '>':
+                                /*
+                                 * U+003E GREATER-THAN SIGN (>) Switch to the
+                                 * data state. Emit the current processing
+                                 * instruction token.
+                                 */
+                                emitProcessingInstruction(pos);
+                                state = transition(state, Tokenizer.DATA, reconsume, pos);
+                                if (shouldSuspend) {
+                                    break stateloop;
+                                }
+                                continue stateloop;
+                            case '\r':
+                                appendStrBufCarriageReturn();
+                                break stateloop;
+                            case '\n':
+                                appendStrBufLineFeed();
+                                continue;
+                            case '\u0000':
+                                /*
+                                 * The spec appends U+0000 as-is; replacing it
+                                 * with U+FFFD matches other engines and the
+                                 * fix proposed in
+                                 * https://github.com/whatwg/html/issues/13036
+                                 */
+                                c = '\uFFFD';
+                                // CPPONLY: MOZ_FALLTHROUGH;
+                            default:
+                                /*
+                                 * Anything else Append the current input
+                                 * character to the current processing
+                                 * instruction token's data.
+                                 */
+                                appendStrBuf(c);
+                                continue;
+                        }
+                    }
+                    // CPPONLY: MOZ_FALLTHROUGH;
+                case PROCESSING_INSTRUCTION_QUESTIONABLE:
+                    for (;;) {
+                        if (++pos == endPos) {
+                            break stateloop;
+                        }
+                        c = checkChar(buf, pos);
+                        /*
+                         * Consume the next input character:
+                         */
+                        switch (c) {
+                            case '>':
+                                /*
+                                 * U+003E GREATER-THAN SIGN (>) Switch to the
+                                 * data state. Emit the current processing
+                                 * instruction token.
+                                 */
+                                emitProcessingInstruction(pos);
+                                state = transition(state, Tokenizer.DATA, reconsume, pos);
+                                if (shouldSuspend) {
+                                    break stateloop;
+                                }
+                                continue stateloop;
+                            default:
+                                /*
+                                 * Anything else Append U+003F (?) to the
+                                 * current processing instruction token's
+                                 * data. Reconsume in the processing
+                                 * instruction data state.
+                                 */
+                                appendStrBuf('?');
+                                reconsume = true;
+                                state = transition(state, Tokenizer.PROCESSING_INSTRUCTION_DATA, reconsume, pos);
+                                continue stateloop;
+                        }
+                    }
+                    // no fallthrough, reordering opportunity
                 case PROCESSING_INSTRUCTION:
                     processinginstructionloop: for (;;) {
                         if (++pos == endPos) {
@@ -6348,24 +6727,24 @@ public class Tokenizer implements Locator, Locator2 {
         forceQuirks = false;
     }
 
-    private void adjustDoubleHyphenAndAppendToStrBufCarriageReturn()
+    @Inline private void adjustDoubleHyphenAndAppendToStrBufCarriageReturn()
             throws SAXException {
         silentCarriageReturn();
         adjustDoubleHyphenAndAppendToStrBufAndErr('\n', false);
     }
 
-    private void adjustDoubleHyphenAndAppendToStrBufLineFeed()
+    @Inline private void adjustDoubleHyphenAndAppendToStrBufLineFeed()
             throws SAXException {
         silentLineFeed();
         adjustDoubleHyphenAndAppendToStrBufAndErr('\n', false);
     }
 
-    private void appendStrBufLineFeed() {
+    @Inline private void appendStrBufLineFeed() {
         silentLineFeed();
         appendStrBuf('\n');
     }
 
-    private void appendStrBufCarriageReturn() {
+    @Inline private void appendStrBufCarriageReturn() {
         silentCarriageReturn();
         appendStrBuf('\n');
     }
@@ -6383,7 +6762,7 @@ public class Tokenizer implements Locator, Locator2 {
 
     // ]NOCPP]
 
-    private void emitCarriageReturn(@NoLength char[] buf, int pos)
+    @Inline private void emitCarriageReturn(@NoLength char[] buf, int pos)
             throws SAXException {
         silentCarriageReturn();
         flushChars(buf, pos);
@@ -6412,7 +6791,7 @@ public class Tokenizer implements Locator, Locator2 {
         cstart = pos + 1;
     }
 
-    private void setAdditionalAndRememberAmpersandLocation(char add) {
+    @Inline private void setAdditionalAndRememberAmpersandLocation(char add) {
         additional = add;
         // [NOCPP[
         ampersandLocation = new LocatorImpl(this);
@@ -6622,6 +7001,21 @@ public class Tokenizer implements Locator, Locator2 {
                     /*
                      * Reconsume the EOF character in the data state.
                      */
+                    break eofloop;
+                case PROCESSING_INSTRUCTION_OPEN:
+                case PROCESSING_INSTRUCTION_TARGET:
+                case AFTER_PROCESSING_INSTRUCTION_TARGET:
+                case PROCESSING_INSTRUCTION_DATA:
+                case PROCESSING_INSTRUCTION_QUESTIONABLE:
+                    /*
+                     * EOF This is an eof-in-processing-instruction parse
+                     * error. Emit an end-of-file token.
+                     */
+                    errEofInProcessingInstruction();
+                    if (piTarget != null) {
+                        Portability.releaseString(piTarget);
+                        piTarget = null;
+                    }
                     break eofloop;
                 case BOGUS_COMMENT:
                     emitComment(0, 0);
@@ -7077,7 +7471,7 @@ public class Tokenizer implements Locator, Locator2 {
      * happened in a non-text context, this method turns that deferred suspension
      * request into an immediately-pending suspension request.
      */
-    private void suspendIfRequestedAfterCurrentNonTextToken() {
+    @Inline private void suspendIfRequestedAfterCurrentNonTextToken() {
         if (suspendAfterCurrentNonTextToken) {
             suspendAfterCurrentNonTextToken = false;
             shouldSuspend = true;
@@ -7169,6 +7563,11 @@ public class Tokenizer implements Locator, Locator2 {
             case CDATA_RSQB_RSQB:
             case PROCESSING_INSTRUCTION:
             case PROCESSING_INSTRUCTION_QUESTION_MARK:
+            case PROCESSING_INSTRUCTION_OPEN:
+            case PROCESSING_INSTRUCTION_TARGET:
+            case AFTER_PROCESSING_INSTRUCTION_TARGET:
+            case PROCESSING_INSTRUCTION_DATA:
+            case PROCESSING_INSTRUCTION_QUESTIONABLE:
                 break;
             case CONSUME_CHARACTER_REFERENCE:
             case CONSUME_NCR:
@@ -7221,7 +7620,7 @@ public class Tokenizer implements Locator, Locator2 {
      * @param val
      * @throws SAXException
      */
-    private void emitOrAppendTwo(@Const @NoLength char[] val, int returnState)
+    @Inline private void emitOrAppendTwo(@Const @NoLength char[] val, int returnState)
             throws SAXException {
         if ((returnState & DATA_AND_RCDATA_MASK) != 0) {
             appendStrBuf(val[0]);
@@ -7231,7 +7630,7 @@ public class Tokenizer implements Locator, Locator2 {
         }
     }
 
-    private void emitOrAppendOne(@Const @NoLength char[] val, int returnState)
+    @Inline private void emitOrAppendOne(@Const @NoLength char[] val, int returnState)
             throws SAXException {
         if ((returnState & DATA_AND_RCDATA_MASK) != 0) {
             appendStrBuf(val[0]);
@@ -7253,6 +7652,10 @@ public class Tokenizer implements Locator, Locator2 {
             Portability.releaseString(publicIdentifier);
             publicIdentifier = null;
         }
+        if (piTarget != null) {
+            Portability.releaseString(piTarget);
+            piTarget = null;
+        }
         tagName = null;
         nonInternedTagName.setNameForNonInterned(null
                 // CPPONLY: , false
@@ -7268,7 +7671,7 @@ public class Tokenizer implements Locator, Locator2 {
         }
     }
 
-    public void requestSuspension() {
+    @Inline public void requestSuspension() {
         shouldSuspend = true;
     }
 
@@ -7311,12 +7714,16 @@ public class Tokenizer implements Locator, Locator2 {
 
     // ]NOCPP]
 
-    public boolean isInDataState() {
+    @Inline public boolean isInDataState() {
         return (stateSave == DATA);
     }
 
     public void resetToDataState() {
         clearStrBufAfterUse();
+        if (piTarget != null) {
+            Portability.releaseString(piTarget);
+            piTarget = null;
+        }
         charRefBufLen = 0;
         stateSave = Tokenizer.DATA;
         // line = 1; XXX line numbers
@@ -7392,6 +7799,14 @@ public class Tokenizer implements Locator, Locator2 {
         } else {
             publicIdentifier = Portability.newStringFromString(other.publicIdentifier);
         }
+
+        Portability.releaseString(piTarget);
+        if (other.piTarget == null) {
+            piTarget = null;
+        } else {
+            piTarget = Portability.newStringFromString(other.piTarget);
+        }
+        processingInstructionsEnabled = other.processingInstructionsEnabled;
 
         containsHyphen = other.containsHyphen;
         if (other.tagName == null) {
@@ -7514,6 +7929,21 @@ public class Tokenizer implements Locator, Locator2 {
     }
 
     protected void errProcessingInstruction() throws SAXException {
+    }
+
+    protected void errEofInProcessingInstruction() throws SAXException {
+    }
+
+    protected void errInvalidFirstCharacterOfProcessingInstructionTarget()
+            throws SAXException {
+    }
+
+    protected void errInvalidProcessingInstructionTarget()
+            throws SAXException {
+    }
+
+    protected void errDisallowedProcessingInstructionTarget()
+            throws SAXException {
     }
 
     protected void errUnescapedAmpersandInterpretedAsCharacterReference()

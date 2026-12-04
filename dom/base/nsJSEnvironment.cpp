@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -10,6 +8,7 @@
 #include "mozilla/HoldDropJSObjects.h"
 #include "nsAtom.h"
 #include "nsCOMPtr.h"
+#include "nsCRT.h"
 #include "nsContentUtils.h"
 #include "nsCycleCollector.h"
 #include "nsDOMCID.h"
@@ -29,6 +28,7 @@
 #include "nsIXPConnect.h"
 #include "nsJSUtils.h"
 #include "nsPIDOMWindow.h"
+#include "nsPIDOMWindowInlines.h"
 #include "nsPresContext.h"
 #include "nsReadableUtils.h"
 #include "nsServiceManagerUtils.h"
@@ -67,6 +67,7 @@
 #include "mozilla/StaticPrefs_dom.h"
 #include "mozilla/StaticPrefs_javascript.h"
 #include "mozilla/StaticPtr.h"
+#include "mozilla/TaskController.h"
 #include "mozilla/dom/BindingUtils.h"
 #include "mozilla/dom/BrowsingContext.h"
 #include "mozilla/dom/CanvasRenderingContext2DBinding.h"
@@ -78,6 +79,7 @@
 #include "mozilla/dom/RootedDictionary.h"
 #include "mozilla/dom/ScriptSettings.h"
 #include "mozilla/dom/SerializedStackHolder.h"
+#include "mozilla/dom/TimeoutHandler.h"
 #include "mozilla/dom/TimeoutManager.h"
 #include "mozilla/glean/DomMetrics.h"
 #include "nsCycleCollectionNoteRootCallback.h"
@@ -86,7 +88,6 @@
 #include "nsIArray.h"
 #include "nsJSPrincipals.h"
 #include "nsRefreshDriver.h"
-#include "nsViewManager.h"
 #include "prthread.h"
 #include "xpcpublic.h"
 #if defined(MOZ_MEMORY)
@@ -396,7 +397,7 @@ void DispatchScriptErrorEvent(nsPIDOMWindowInner* win,
                               xpc::ErrorReport* xpcReport,
                               JS::Handle<JS::Value> exception,
                               JS::Handle<JSObject*> exceptionStack) {
-  nsContentUtils::AddScriptRunner(new ScriptErrorEvent(
+  nsContentUtils::AddScriptRunner(MakeAndAddRef<ScriptErrorEvent>(
       win, rootingCx, xpcReport, exception, exceptionStack));
 }
 
@@ -482,10 +483,6 @@ nsJSContext::nsJSContext(bool aGCOnDestruction,
 nsJSContext::~nsJSContext() {
   mGlobalObjectRef = nullptr;
 
-  Destroy();
-}
-
-void nsJSContext::Destroy() {
   if (mGCOnDestruction) {
     sScheduler->PokeGC(JS::GCReason::NSJSCONTEXT_DESTROY, mWindowProxy);
   }
@@ -503,7 +500,6 @@ NS_IMPL_CYCLE_COLLECTION_TRACE_END
 NS_IMPL_CYCLE_COLLECTION_UNLINK_BEGIN(nsJSContext)
   tmp->mGCOnDestruction = false;
   tmp->mWindowProxy = nullptr;
-  tmp->Destroy();
   NS_IMPL_CYCLE_COLLECTION_UNLINK(mGlobalObjectRef)
 NS_IMPL_CYCLE_COLLECTION_UNLINK_END
 NS_IMPL_CYCLE_COLLECTION_TRAVERSE_BEGIN(nsJSContext)
@@ -802,7 +798,7 @@ nsresult nsJSContext::AddSupportsPrimitiveTojsvals(JSContext* aCx,
 
       p->GetData(&data);
 
-      *aArgv = ::JS_NumberValue(data);
+      aArgv->setNumber(data);
 
       break;
     }
@@ -814,7 +810,7 @@ nsresult nsJSContext::AddSupportsPrimitiveTojsvals(JSContext* aCx,
 
       p->GetData(&data);
 
-      *aArgv = ::JS_NumberValue(data);
+      aArgv->setNumber(data);
 
       break;
     }
@@ -1092,8 +1088,8 @@ static void MaybeNotifyStats(const CycleCollectorResults& aResults,
   nsCOMPtr<nsIObserverService> observerService =
       mozilla::services::GetObserverService();
   if (observerService) {
-    observerService->NotifyObservers(nullptr, "cycle-collection-statistics",
-                                     json.get());
+    observerService->NotifyWhenScriptSafe(
+        nullptr, "cycle-collection-statistics", json.get());
   }
 }
 
@@ -1264,7 +1260,11 @@ void nsJSContext::EndCycleCollectionCallback(
   else if (
       StaticPrefs::
           dom_memory_foreground_content_processes_have_larger_page_cache()) {
-    jemalloc_free_dirty_pages();
+    if (auto* tc = TaskController::Get()) {
+      tc->RequestMemoryCleanup("CC completed");
+    } else {
+      jemalloc_free_dirty_pages();
+    }
   }
 #endif
 }
@@ -1277,7 +1277,7 @@ bool CCGCScheduler::CCRunnerFired(TimeStamp aDeadline) {
   } else if (mPreferFasterCollection) {
     // We found some idle time, try to utilize that a bit more given that
     // we're in a mode where idle time is rare.
-    aDeadline = aDeadline + TimeDuration::FromMilliseconds(5.0);
+    aDeadline = aDeadline + TimeDuration::FromMilliseconds(5);
   }
 
   bool didDoWork = false;
@@ -1376,16 +1376,6 @@ void nsJSContext::MaybeRunNextCollectorSlice(nsIDocShell* aDocShell,
   if (!rootDocument ||
       rootDocument->GetReadyStateEnum() != Document::READYSTATE_COMPLETE ||
       rootDocument->IsInBackgroundWindow()) {
-    return;
-  }
-
-  PresShell* presShell = rootDocument->GetPresShell();
-  if (!presShell) {
-    return;
-  }
-
-  nsViewManager* vm = presShell->GetViewManager();
-  if (!vm) {
     return;
   }
 
@@ -1544,14 +1534,18 @@ static void DOMGCSliceCallback(JSContext* aCx, JS::GCProgress aProgress,
       }
 
       MOZ_ASSERT(sCurrentGCStartTime);
-      glean::dom::gc_in_progress.AccumulateRawDuration(TimeStamp::Now() -
-                                                       sCurrentGCStartTime);
+      glean::dom::gc_in_progress.ProcessGet().AccumulateRawDuration(
+          TimeStamp::Now() - sCurrentGCStartTime);
 
 #if defined(MOZ_MEMORY)
       if (freeDirty &&
           StaticPrefs::
               dom_memory_foreground_content_processes_have_larger_page_cache()) {
-        jemalloc_free_dirty_pages();
+        if (auto* tc = TaskController::Get()) {
+          tc->RequestMemoryCleanup("GC completed");
+        } else {
+          jemalloc_free_dirty_pages();
+        }
       }
 #endif
       break;
@@ -1791,8 +1785,10 @@ static bool ConsumeStream(JSContext* aCx, JS::Handle<JSObject*> aObj,
 
 static JS::SliceBudget CreateGCSliceBudget(JS::GCReason aReason,
                                            int64_t aMillis) {
+  IdleTaskManager* manager = TaskController::Get()->GetIdleTaskManager();
+  bool isIdle = bool(manager->State().GetCachedIdleDeadline());
   return sScheduler->CreateGCSliceBudget(
-      mozilla::TimeDuration::FromMilliseconds(aMillis), false, false);
+      mozilla::TimeDuration::FromMilliseconds(aMillis), isIdle, false);
 }
 
 void nsJSContext::EnsureStatics() {
@@ -1816,8 +1812,9 @@ void nsJSContext::EnsureStatics() {
 
   JS::SetCreateGCSliceBudgetCallback(jsapi.cx(), CreateGCSliceBudget);
 
-  JS::InitDispatchsToEventLoop(jsapi.cx(), DispatchToEventLoop,
-                               DelayedDispatchToEventLoop, nullptr);
+  JS::InitAsyncTaskCallbacks(jsapi.cx(), DispatchToEventLoop,
+                             DelayedDispatchToEventLoop, nullptr, nullptr,
+                             nullptr);
 
   JS::InitConsumeStreamCallback(jsapi.cx(), ConsumeStream,
                                 FetchUtil::ReportJSStreamError);
@@ -1870,6 +1867,13 @@ void nsJSContext::EnsureStatics() {
       SetMemoryPrefChangedCallbackInt,
       "javascript.options.mem.gc_max_parallel_marking_threads",
       (void*)JSGC_MAX_MARKING_THREADS);
+
+#ifdef JS_GC_CONCURRENT_MARKING
+  Preferences::RegisterCallbackAndCall(
+      SetMemoryPrefChangedCallbackBool,
+      "javascript.options.mem.gc_experimental_concurrent_marking",
+      (void*)JSGC_CONCURRENT_MARKING_ENABLED);
+#endif
 
   Preferences::RegisterCallbackAndCall(
       SetMemoryGCSliceTimePrefChangedCallback,
@@ -2009,7 +2013,7 @@ AsyncErrorReporter::AsyncErrorReporter(xpc::ErrorReport* aReport)
 
 void AsyncErrorReporter::SerializeStack(JSContext* aCx,
                                         JS::Handle<JSObject*> aStack) {
-  mStackHolder = MakeUnique<SerializedStackHolder>();
+  mStackHolder = std::make_unique<SerializedStackHolder>();
   mStackHolder->SerializeMainThreadOrWorkletStack(aCx, aStack);
 }
 
@@ -2065,7 +2069,7 @@ class nsJSArgArray final : public nsIJSArgArray {
                nsresult* prv);
 
   // nsISupports
-  NS_DECL_CYCLE_COLLECTING_ISUPPORTS
+  NS_DECL_CYCLE_COLLECTING_ISUPPORTS_FINAL
   NS_DECL_CYCLE_COLLECTION_SCRIPT_HOLDER_CLASS_AMBIGUOUS(nsJSArgArray,
                                                          nsIJSArgArray)
 
@@ -2075,26 +2079,21 @@ class nsJSArgArray final : public nsIJSArgArray {
   // nsIJSArgArray
   nsresult GetArgs(uint32_t* argc, void** argv) override;
 
-  void ReleaseJSObjects();
-
  protected:
   ~nsJSArgArray();
   JSContext* mContext;
-  JS::Heap<JS::Value>* mArgv;
-  uint32_t mArgc;
+  FallibleTArray<JS::Heap<JS::Value>> mArgv;
+  bool mHeld = false;
 };
 
 nsJSArgArray::nsJSArgArray(JSContext* aContext, uint32_t argc,
                            const JS::Value* argv, nsresult* prv)
-    : mContext(aContext), mArgv(nullptr), mArgc(argc) {
+    : mContext(aContext) {
   // copy the array - we don't know its lifetime, and ours is tied to xpcom
   // refcounting.
-  if (argc) {
-    mArgv = new (fallible) JS::Heap<JS::Value>[argc];
-    if (!mArgv) {
-      *prv = NS_ERROR_OUT_OF_MEMORY;
-      return;
-    }
+  if (!mArgv.SetLength(argc, fallible)) {
+    *prv = NS_ERROR_OUT_OF_MEMORY;
+    return;
   }
 
   // Callers are allowed to pass in a null argv even for argc > 0. They can
@@ -2103,20 +2102,16 @@ nsJSArgArray::nsJSArgArray(JSContext* aContext, uint32_t argc,
     for (uint32_t i = 0; i < argc; ++i) mArgv[i] = argv[i];
   }
 
-  if (argc > 0) {
+  if (!mArgv.IsEmpty()) {
     mozilla::HoldJSObjects(this);
+    mHeld = true;
   }
 
   *prv = NS_OK;
 }
 
-nsJSArgArray::~nsJSArgArray() { ReleaseJSObjects(); }
-
-void nsJSArgArray::ReleaseJSObjects() {
-  delete[] mArgv;
-
-  if (mArgc > 0) {
-    mArgc = 0;
+nsJSArgArray::~nsJSArgArray() {
+  if (mHeld) {
     mozilla::DropJSObjects(this);
   }
 }
@@ -2125,16 +2120,14 @@ void nsJSArgArray::ReleaseJSObjects() {
 NS_IMPL_CYCLE_COLLECTION_CLASS(nsJSArgArray)
 
 NS_IMPL_CYCLE_COLLECTION_UNLINK_BEGIN(nsJSArgArray)
-  tmp->ReleaseJSObjects();
+  tmp->mArgv.Clear();
 NS_IMPL_CYCLE_COLLECTION_UNLINK_END
 NS_IMPL_CYCLE_COLLECTION_TRAVERSE_BEGIN(nsJSArgArray)
 NS_IMPL_CYCLE_COLLECTION_TRAVERSE_END
 
 NS_IMPL_CYCLE_COLLECTION_TRACE_BEGIN(nsJSArgArray)
-  if (tmp->mArgv) {
-    for (uint32_t i = 0; i < tmp->mArgc; ++i) {
-      NS_IMPL_CYCLE_COLLECTION_TRACE_JS_MEMBER_CALLBACK(mArgv[i])
-    }
+  for (uint32_t i = 0; i < tmp->mArgv.Length(); ++i) {
+    NS_IMPL_CYCLE_COLLECTION_TRACE_JS_MEMBER_CALLBACK(mArgv[i])
   }
 NS_IMPL_CYCLE_COLLECTION_TRACE_END
 
@@ -2148,21 +2141,23 @@ NS_IMPL_CYCLE_COLLECTING_ADDREF(nsJSArgArray)
 NS_IMPL_CYCLE_COLLECTING_RELEASE(nsJSArgArray)
 
 nsresult nsJSArgArray::GetArgs(uint32_t* argc, void** argv) {
-  *argv = (void*)mArgv;
-  *argc = mArgc;
+  *argv = (void*)mArgv.Elements();
+  *argc = mArgv.Length();
   return NS_OK;
 }
 
 // nsIArray impl
 NS_IMETHODIMP nsJSArgArray::GetLength(uint32_t* aLength) {
-  *aLength = mArgc;
+  *aLength = mArgv.Length();
   return NS_OK;
 }
 
 NS_IMETHODIMP nsJSArgArray::QueryElementAt(uint32_t index, const nsIID& uuid,
                                            void** result) {
   *result = nullptr;
-  if (index >= mArgc) return NS_ERROR_INVALID_ARG;
+  if (index >= mArgv.Length()) {
+    return NS_ERROR_INVALID_ARG;
+  }
 
   if (uuid.Equals(NS_GET_IID(nsIVariant)) ||
       uuid.Equals(NS_GET_IID(nsISupports))) {

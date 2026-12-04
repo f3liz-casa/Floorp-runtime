@@ -16,13 +16,13 @@ loader.lazyRequireGetter(
 /**
  * Start a DevTools server in a worker and add it as a child server for a given active connection.
  *
- * @params {DevToolsConnection} connection
- * @params {WorkerDebugger} dbg: The WorkerDebugger we want to create a target actor for.
- * @params {String} forwardingPrefix: The prefix that will be used to forward messages
- *                  to the DevToolsServer on the worker thread.
- * @params {Object} options: An option object that will be passed with the "connect" packet.
- * @params {Object} options.sessionData: The sessionData object that will be passed to the
- *                  worker target actor.
+ * @param {DevToolsConnection} connection
+ * @param {WorkerDebugger} dbg: The WorkerDebugger we want to create a target actor for.
+ * @param {string} forwardingPrefix: The prefix that will be used to forward messages
+ *                 to the DevToolsServer on the worker thread.
+ * @param {object} options: An option object that will be passed with the "connect" packet.
+ * @param {object} options.sessionData: The sessionData object that will be passed to the
+ *                 worker target actor.
  */
 function connectToWorker(connection, dbg, forwardingPrefix, options) {
   return new Promise((resolve, reject) => {
@@ -58,6 +58,11 @@ function connectToWorker(connection, dbg, forwardingPrefix, options) {
 
           Promise.resolve()
             .then(() => {
+              // The worker runs in a less privileged process, so never perform
+              // privileged operations on its behalf.
+              if (dbg.isOutOfProcess) {
+                throw Error("rpc is not supported for out-of-process workers");
+              }
               const method = {
                 fetch: DevToolsUtils.fetch,
               }[message.method];
@@ -83,7 +88,8 @@ function connectToWorker(connection, dbg, forwardingPrefix, options) {
                   JSON.stringify({
                     type: "rpc",
                     result: null,
-                    error: reason,
+                    // Error objects serialize to "{}", so send the message.
+                    error: String(reason?.message || reason),
                     id: message.id,
                   })
                 );
@@ -116,8 +122,11 @@ function connectToWorker(connection, dbg, forwardingPrefix, options) {
           id: dbg.id,
           name: dbg.name,
           type: dbg.type,
+          // Shared and service workers have no single owning document.
           relatedDocumentInnerWindowId:
-            dbg.window?.windowGlobalChild?.innerWindowId,
+            dbg.type === Ci.nsIWorkerDebugger.TYPE_DEDICATED
+              ? dbg.windowIDs[0]
+              : undefined,
           url: absoluteURL,
           // We don't have access to Services.prefs in Worker thread, so pass its value
           // from here.

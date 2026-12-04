@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -13,7 +11,6 @@
 #include "StorageCommon.h"
 #include "StorageUtils.h"
 #include "mozilla/StoragePrincipalHelper.h"
-#include "mozilla/Unused.h"
 #include "mozilla/dom/ContentParent.h"
 #include "mozilla/dom/LocalStorageCommon.h"
 #include "mozilla/ipc/BackgroundChild.h"
@@ -76,33 +73,16 @@ void LocalStorageCacheChild::ActorDestroy(ActorDestroyReason aWhy) {
 }
 
 mozilla::ipc::IPCResult LocalStorageCacheChild::RecvObserve(
-    const PrincipalInfo& aPrincipalInfo,
-    const PrincipalInfo& aCachePrincipalInfo,
-    const uint32_t& aPrivateBrowsingId, const nsAString& aDocumentURI,
-    const nsAString& aKey, const nsAString& aOldValue,
-    const nsAString& aNewValue) {
+    NotNull<nsIPrincipal*> aPrincipal, const uint32_t& aPrivateBrowsingId,
+    const nsAString& aDocumentURI, const nsAString& aKey,
+    const nsAString& aOldValue, const nsAString& aNewValue) {
   AssertIsOnOwningThread();
 
-  auto principalOrErr = PrincipalInfoToPrincipal(aPrincipalInfo);
-  if (NS_WARN_IF(principalOrErr.isErr())) {
-    return IPC_FAIL_NO_REASON(this);
-  }
-
-  auto cachePrincipalOrErr = PrincipalInfoToPrincipal(aCachePrincipalInfo);
-  if (NS_WARN_IF(cachePrincipalOrErr.isErr())) {
-    return IPC_FAIL_NO_REASON(this);
-  }
-
-  nsCOMPtr<nsIPrincipal> principal = principalOrErr.unwrap();
-  nsCOMPtr<nsIPrincipal> cachePrincipal = cachePrincipalOrErr.unwrap();
-
-  if (StorageUtils::PrincipalsEqual(principal, cachePrincipal)) {
-    Storage::NotifyChange(/* aStorage */ nullptr, principal, aKey, aOldValue,
-                          aNewValue,
-                          /* aStorageType */ u"localStorage", aDocumentURI,
-                          /* aIsPrivate */ !!aPrivateBrowsingId,
-                          /* aImmediateDispatch */ true);
-  }
+  Storage::NotifyChange(/* aStorage */ nullptr, aPrincipal, aKey, aOldValue,
+                        aNewValue,
+                        /* aStorageType */ u"localStorage", aDocumentURI,
+                        /* aIsPrivate */ !!aPrivateBrowsingId,
+                        /* aImmediateDispatch */ true);
 
   return IPC_OK();
 }
@@ -194,7 +174,7 @@ StorageDBChild* StorageDBChild::GetOrCreate(const uint32_t aPrivateBrowsingId) {
 
 nsTHashSet<nsCString>& StorageDBChild::OriginsHavingData() {
   if (!mOriginsHavingData) {
-    mOriginsHavingData = MakeUnique<nsTHashSet<nsCString>>();
+    mOriginsHavingData = std::make_unique<nsTHashSet<nsCString>>();
   }
 
   return *mOriginsHavingData;
@@ -360,7 +340,7 @@ mozilla::ipc::IPCResult StorageDBChild::RecvOriginsHavingData(
   // Force population of mOriginsHavingData even if there are no origins so that
   // ShouldPreloadOrigin does not generate false positives for all origins.
   if (!aOrigins.Length()) {
-    Unused << OriginsHavingData();
+    (void)OriginsHavingData();
   }
 
   for (uint32_t i = 0; i < aOrigins.Length(); ++i) {
@@ -425,7 +405,7 @@ StorageDBChild::ShutdownObserver::Observe(nsISupports* aSubject,
     return NS_ERROR_FAILURE;
   }
 
-  Unused << observerService->RemoveObserver(this, "xpcom-shutdown");
+  (void)observerService->RemoveObserver(this, "xpcom-shutdown");
 
   StorageDBChild*& storageChild = sStorageChild[mPrivateBrowsingId];
   if (storageChild) {
@@ -573,10 +553,10 @@ mozilla::ipc::IPCResult SessionStorageManagerChild::RecvClearStoragesForOrigin(
   return IPC_OK();
 }
 
-LocalStorageCacheParent::LocalStorageCacheParent(
-    const mozilla::ipc::PrincipalInfo& aPrincipalInfo,
-    const nsACString& aOriginKey, uint32_t aPrivateBrowsingId)
-    : mPrincipalInfo(aPrincipalInfo),
+LocalStorageCacheParent::LocalStorageCacheParent(nsIPrincipal* aPrincipal,
+                                                 const nsACString& aOriginKey,
+                                                 uint32_t aPrivateBrowsingId)
+    : mPrincipal(aPrincipal),
       mOriginKey(aOriginKey),
       mPrivateBrowsingId(aPrivateBrowsingId),
       mActorDestroyed(false) {
@@ -632,15 +612,12 @@ mozilla::ipc::IPCResult LocalStorageCacheParent::RecvNotify(
   MOZ_ASSERT(array);
 
   for (LocalStorageCacheParent* localStorageCacheParent : *array) {
-    if (localStorageCacheParent != this) {
-      // When bug 1443925 is fixed, we can compare mPrincipalInfo against
-      // localStorageCacheParent->PrincipalInfo() here on the background thread
-      // instead of posting it to the main thread.  The advantage of doing so is
-      // that it would save an IPC message in the case where the principals do
-      // not match.
-      Unused << localStorageCacheParent->SendObserve(
-          mPrincipalInfo, localStorageCacheParent->PrincipalInfo(),
-          mPrivateBrowsingId, aDocumentURI, aKey, aOldValue, aNewValue);
+    if (localStorageCacheParent != this &&
+        StorageUtils::PrincipalsEqual(mPrincipal,
+                                      localStorageCacheParent->Principal())) {
+      (void)localStorageCacheParent->SendObserve(
+          WrapNotNull(mPrincipal.get()), mPrivateBrowsingId, aDocumentURI, aKey,
+          aOldValue, aNewValue);
     }
   }
 
@@ -732,13 +709,16 @@ void StorageDBParent::Init() {
   if (::mozilla::ipc::BackgroundParent::IsOtherProcessActor(actor)) {
     mObserverSink = new ObserverSink(this);
     mObserverSink->Start();
+    // Content processes are not trusted to supply a valid profile path; clear
+    // it so that StorageDBThread::Init derives the correct path itself.
+    mProfilePath.Truncate();
   }
 
   StorageDBThread* storageThread = StorageDBThread::Get(mPrivateBrowsingId);
   if (storageThread) {
     nsTArray<nsCString> scopes;
     storageThread->GetOriginsHavingData(&scopes);
-    mozilla::Unused << SendOriginsHavingData(scopes);
+    (void)SendOriginsHavingData(scopes);
   }
 }
 
@@ -817,7 +797,7 @@ class SyncLoadCacheHelper : public LocalStorageCacheBridge {
     *mRv = NS_ERROR_UNEXPECTED;
   }
 
-  virtual const nsCString Origin() const override {
+  virtual nsCString Origin() const override {
     return LocalStorageManager::CreateOrigin(mSuffix, mOrigin);
   }
   virtual const nsCString& OriginNoSuffix() const override { return mOrigin; }
@@ -901,7 +881,7 @@ mozilla::ipc::IPCResult StorageDBParent::RecvAsyncAddItem(
   nsresult rv = storageThread->AsyncAddItem(
       NewCache(aOriginSuffix, aOriginNoSuffix), aKey, aValue);
   if (NS_FAILED(rv) && mIPCOpen) {
-    mozilla::Unused << SendError(rv);
+    (void)SendError(rv);
   }
 
   return IPC_OK();
@@ -919,7 +899,7 @@ mozilla::ipc::IPCResult StorageDBParent::RecvAsyncUpdateItem(
   nsresult rv = storageThread->AsyncUpdateItem(
       NewCache(aOriginSuffix, aOriginNoSuffix), aKey, aValue);
   if (NS_FAILED(rv) && mIPCOpen) {
-    mozilla::Unused << SendError(rv);
+    (void)SendError(rv);
   }
 
   return IPC_OK();
@@ -937,7 +917,7 @@ mozilla::ipc::IPCResult StorageDBParent::RecvAsyncRemoveItem(
   nsresult rv = storageThread->AsyncRemoveItem(
       NewCache(aOriginSuffix, aOriginNoSuffix), aKey);
   if (NS_FAILED(rv) && mIPCOpen) {
-    mozilla::Unused << SendError(rv);
+    (void)SendError(rv);
   }
 
   return IPC_OK();
@@ -954,7 +934,7 @@ mozilla::ipc::IPCResult StorageDBParent::RecvAsyncClear(
   nsresult rv =
       storageThread->AsyncClear(NewCache(aOriginSuffix, aOriginNoSuffix));
   if (NS_FAILED(rv) && mIPCOpen) {
-    mozilla::Unused << SendError(rv);
+    (void)SendError(rv);
   }
 
   return IPC_OK();
@@ -1023,8 +1003,7 @@ void StorageDBParent::Observe(const nsACString& aTopic,
                               const nsAString& aOriginAttributesPattern,
                               const nsACString& aOriginScope) {
   if (mIPCOpen) {
-    mozilla::Unused << SendObserve(aTopic, aOriginAttributesPattern,
-                                   aOriginScope);
+    (void)SendObserve(aTopic, aOriginAttributesPattern, aOriginScope);
   }
 }
 
@@ -1073,11 +1052,10 @@ class LoadRunnable : public Runnable {
 
     switch (mType) {
       case loadItem:
-        mozilla::Unused << mParent->SendLoadItem(mSuffix, mOrigin, mKey,
-                                                 mValue);
+        (void)mParent->SendLoadItem(mSuffix, mOrigin, mKey, mValue);
         break;
       case loadDone:
-        mozilla::Unused << mParent->SendLoadDone(mSuffix, mOrigin, mRv);
+        (void)mParent->SendLoadDone(mSuffix, mOrigin, mRv);
         break;
     }
 
@@ -1091,7 +1069,7 @@ class LoadRunnable : public Runnable {
 
 // StorageDBParent::CacheParentBridge
 
-const nsCString StorageDBParent::CacheParentBridge::Origin() const {
+nsCString StorageDBParent::CacheParentBridge::Origin() const {
   return LocalStorageManager::CreateOrigin(mOriginSuffix, mOriginNoSuffix);
 }
 
@@ -1181,7 +1159,7 @@ class UsageRunnable : public Runnable {
       return NS_OK;
     }
 
-    mozilla::Unused << mParent->SendLoadUsage(mOriginScope, mUsage);
+    (void)mParent->SendLoadUsage(mOriginScope, mUsage);
 
     mParent = nullptr;
 
@@ -1340,8 +1318,8 @@ nsresult SessionStorageObserverParent::Observe(
   MOZ_ASSERT(NS_IsMainThread());
 
   if (!mActorDestroyed) {
-    mozilla::Unused << SendObserve(nsDependentCString(aTopic),
-                                   aOriginAttributesPattern, aOriginScope);
+    (void)SendObserve(nsDependentCString(aTopic), aOriginAttributesPattern,
+                      aOriginScope);
   }
   return NS_OK;
 }
@@ -1452,9 +1430,10 @@ BackgroundSessionStorageManager* SessionStorageManagerParent::GetManager()
 }
 
 mozilla::ipc::IPCResult SessionStorageManagerParent::RecvClearStorages(
-    const OriginAttributesPattern& aPattern, const nsACString& aOriginScope) {
+    const OriginAttributesPattern& aPattern, const nsACString& aOriginScope,
+    const DomainMatchingMode& aMode) {
   ::mozilla::ipc::AssertIsOnBackgroundThread();
-  mBackgroundManager->ClearStorages(aPattern, aOriginScope);
+  mBackgroundManager->ClearStorages(aPattern, aOriginScope, aMode);
   return IPC_OK();
 }
 
@@ -1479,12 +1458,12 @@ mozilla::ipc::IPCResult SessionStorageManagerParent::RecvDeleteMe() {
  ******************************************************************************/
 
 PBackgroundLocalStorageCacheParent* AllocPBackgroundLocalStorageCacheParent(
-    const mozilla::ipc::PrincipalInfo& aPrincipalInfo,
-    const nsACString& aOriginKey, const uint32_t& aPrivateBrowsingId) {
+    nsIPrincipal* aPrincipal, const nsACString& aOriginKey,
+    const uint32_t& aPrivateBrowsingId) {
   ::mozilla::ipc::AssertIsOnBackgroundThread();
 
-  RefPtr<LocalStorageCacheParent> actor = new LocalStorageCacheParent(
-      aPrincipalInfo, aOriginKey, aPrivateBrowsingId);
+  RefPtr<LocalStorageCacheParent> actor =
+      new LocalStorageCacheParent(aPrincipal, aOriginKey, aPrivateBrowsingId);
 
   // Transfer ownership to IPDL.
   return actor.forget().take();
@@ -1492,9 +1471,8 @@ PBackgroundLocalStorageCacheParent* AllocPBackgroundLocalStorageCacheParent(
 
 mozilla::ipc::IPCResult RecvPBackgroundLocalStorageCacheConstructor(
     mozilla::ipc::PBackgroundParent* aBackgroundActor,
-    PBackgroundLocalStorageCacheParent* aActor,
-    const mozilla::ipc::PrincipalInfo& aPrincipalInfo,
-    const nsACString& aOriginKey, const uint32_t& aPrivateBrowsingId) {
+    PBackgroundLocalStorageCacheParent* aActor, const nsACString& aOriginKey,
+    const uint32_t& aPrivateBrowsingId) {
   ::mozilla::ipc::AssertIsOnBackgroundThread();
   MOZ_ASSERT(aActor);
 

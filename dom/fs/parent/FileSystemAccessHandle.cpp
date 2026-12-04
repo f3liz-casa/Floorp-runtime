@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -7,12 +5,14 @@
 #include "FileSystemAccessHandle.h"
 
 #include "FileSystemDatabaseManager.h"
+#include "FileSystemEncryptedFileStreams.h"
 #include "FileSystemParentTypes.h"
-#include "mozilla/Result.h"
+#include "mozilla/dom/FileSystemCipherKeyManager.h"
 #include "mozilla/dom/FileSystemDataManager.h"
 #include "mozilla/dom/FileSystemHelpers.h"
 #include "mozilla/dom/FileSystemLog.h"
 #include "mozilla/dom/quota/FileStreams.h"
+#include "mozilla/dom/quota/PersistenceType.h"
 #include "mozilla/dom/quota/QuotaCommon.h"
 #include "mozilla/dom/quota/RemoteQuotaObjectParent.h"
 #include "mozilla/dom/quota/ResultExtensions.h"
@@ -124,6 +124,9 @@ void FileSystemAccessHandle::UnregisterControlActor(
 bool FileSystemAccessHandle::IsOpen() const { return !mClosed; }
 
 RefPtr<BoolPromise> FileSystemAccessHandle::BeginClose() {
+  if (mClosed) {
+    return BoolPromise::CreateAndResolve(true, __func__);
+  }
   MOZ_ASSERT(IsOpen());
 
   LOG(("Closing AccessHandle"));
@@ -208,20 +211,30 @@ FileSystemAccessHandle::BeginInit() {
              })
       ->Then(mIOTaskQueue.get(), __func__,
              [self = RefPtr(this), CreateAndRejectInitPromise,
-              file = std::move(file)](
+              fileId = std::move(fileId), file = std::move(file)](
                  const BoolPromise::ResolveOrRejectValue& value) {
                if (value.IsReject()) {
                  return InitPromise::CreateAndReject(value.RejectValue(),
                                                      __func__);
                }
 
-               QM_TRY_UNWRAP(nsCOMPtr<nsIRandomAccessStream> stream,
-                             CreateFileRandomAccessStream(
-                                 quota::PERSISTENCE_TYPE_DEFAULT,
-                                 self->mDataManager->OriginMetadataRef(),
-                                 quota::Client::FILESYSTEM, file, -1, -1,
-                                 nsIFileRandomAccessStream::DEFER_OPEN),
-                             CreateAndRejectInitPromise);
+               const auto& originMetadata =
+                   self->mDataManager->OriginMetadataRef();
+
+               const RefPtr<fs::FileSystemCipherKeyManager> cipherKeyManager =
+                   self->mDataManager->MaybeCipherKeyManager();
+               MOZ_ASSERT(!originMetadata.mIsPrivate || cipherKeyManager);
+
+               QM_TRY_UNWRAP(
+                   nsCOMPtr<nsIRandomAccessStream> stream,
+                   originMetadata.mIsPrivate
+                       ? fs::CreateEncryptedFileRandomAccessStream(
+                             originMetadata, *cipherKeyManager, fileId, file)
+                       : CreateFileRandomAccessStream(
+                             originMetadata.mPersistenceType, originMetadata,
+                             quota::Client::FILESYSTEM, file, -1, -1,
+                             nsIFileRandomAccessStream::DEFER_OPEN),
+                   CreateAndRejectInitPromise);
 
                mozilla::ipc::RandomAccessStreamParams streamParams =
                    mozilla::ipc::SerializeRandomAccessStream(

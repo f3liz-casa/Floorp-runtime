@@ -9,7 +9,10 @@ support-files = [
   "test_fileSystemDirectoryHandle.js",
   "test_syncAccessHandle.js",
   "test_writableFileStream.js",
+  "test_writableFileStream_for_pbm.js",
 ]
 
 ["dummy.js"]
-skip-if = ["true"]
+skip-if = [
+  "true",
+]
