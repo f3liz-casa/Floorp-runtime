@@ -22,9 +22,6 @@ const TEST_PROVIDER_INFO = [
     adServerAttributes: ["mozAttr"],
     nonAdsLinkRegexps: [],
     extraAdServersRegexps: [/^https:\/\/example\.com\/ad/],
-    shoppingTab: {
-      selector: "#shopping",
-    },
     // The search telemetry entry responsible for targeting the specific results.
     domainExtraction: {
       ads: [],
@@ -41,6 +38,18 @@ const TEST_PROVIDER_INFO = [
         default: true,
       },
     ],
+    impressionAttributes: [
+      {
+        key: "shopping_tab_displayed",
+        element: {
+          selector: "#shopping",
+          component: {
+            type: "shopping_tab",
+            countImpressions: true,
+          },
+        },
+      },
+    ],
   },
 ];
 
@@ -50,22 +59,9 @@ add_setup(async function () {
 
   let promise = waitForDomainToCategoriesUpdate();
   await insertRecordIntoCollectionAndSync();
-  await SpecialPowers.pushPrefEnv({
-    set: [["browser.search.serpEventTelemetryCategorization.enabled", true]],
-  });
   await promise;
 
   registerCleanupFunction(async () => {
-    // Manually unload the pref so that we can check if we should wait for the
-    // the categories map to be un-initialized.
-    await SpecialPowers.popPrefEnv();
-    if (
-      !Services.prefs.getBoolPref(
-        "browser.search.serpEventTelemetryCategorization.enabled"
-      )
-    ) {
-      await waitForDomainToCategoriesUninit();
-    }
     SearchSERPTelemetry.overrideSearchTelemetryForTests();
     resetTelemetry();
   });
@@ -87,14 +83,7 @@ add_task(
     assertSERPTelemetry([
       {
         impression: {
-          provider: "example",
-          tagged: "true",
-          partner_code: "ff",
-          source: "unknown",
-          is_shopping_page: "false",
-          is_private: "false",
           shopping_tab_displayed: "true",
-          is_signed_in: "false",
         },
         adImpressions: [
           {

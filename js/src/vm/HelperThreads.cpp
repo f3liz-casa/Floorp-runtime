@@ -1,14 +1,11 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*-
- * vim: set ts=8 sts=2 et sw=2 tw=80:
- * This Source Code Form is subject to the terms of the Mozilla Public
+/* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "vm/HelperThreads.h"
 
 #include "mozilla/ReverseIterator.h"  // mozilla::Reversed(...)
-#include "mozilla/ScopeExit.h"
-#include "mozilla/Span.h"  // mozilla::Span<TaggedScriptThingIndex>
+#include "mozilla/Span.h"             // mozilla::Span<TaggedScriptThingIndex>
 
 #include <algorithm>
 
@@ -16,6 +13,7 @@
 #include "gc/GC.h"
 #include "gc/Zone.h"
 #include "jit/BaselineCompileTask.h"
+#include "jit/BaselineJIT.h"
 #include "jit/Ion.h"
 #include "jit/IonCompileTask.h"
 #include "jit/JitRuntime.h"
@@ -28,6 +26,7 @@
 #include "js/UniquePtr.h"
 #include "js/Utility.h"
 #include "threading/CpuCount.h"
+#include "util/Denormals.h"
 #include "vm/ErrorReporting.h"
 #include "vm/HelperThreadState.h"
 #include "vm/InternalThreadPool.h"
@@ -407,7 +406,6 @@ void GlobalHelperThreadState::addSizeOfIncludingThis(
       wasmCompleteTier2GeneratorWorklist_.sizeOfExcludingThis(mallocSizeOf) +
       wasmPartialTier2CompileWorklist_.sizeOfExcludingThis(mallocSizeOf) +
       promiseHelperTasks_.sizeOfExcludingThis(mallocSizeOf) +
-      compressionPendingList_.sizeOfExcludingThis(mallocSizeOf) +
       compressionWorklist_.sizeOfExcludingThis(mallocSizeOf) +
       compressionFinishedList_.sizeOfExcludingThis(mallocSizeOf) +
       gcParallelWorklist_.sizeOfExcludingThis(mallocSizeOf, lock) +
@@ -512,65 +510,6 @@ size_t GlobalHelperThreadState::maxWasmPartialTier2CompileThreads() const {
   return MaxPartialTier2CompileTasks;
 }
 
-void GlobalHelperThreadState::trace(JSTracer* trc) {
-  {
-    AutoLockHelperThreadState lock;
-
-#ifdef DEBUG
-    // Since we hold the helper thread lock here we must disable GCMarker's
-    // checking of the atom marking bitmap since that also relies on taking the
-    // lock.
-    GCMarker* marker = nullptr;
-    if (trc->isMarkingTracer()) {
-      marker = GCMarker::fromTracer(trc);
-      marker->setCheckAtomMarking(false);
-    }
-    auto reenableAtomMarkingCheck = mozilla::MakeScopeExit([marker] {
-      if (marker) {
-        marker->setCheckAtomMarking(true);
-      }
-    });
-#endif
-
-    for (auto task : baselineWorklist(lock)) {
-      task->trace(trc);
-    }
-    for (auto task : baselineFinishedList(lock)) {
-      task->trace(trc);
-    }
-
-    for (auto task : ionWorklist(lock)) {
-      task->alloc().lifoAlloc()->setReadWrite();
-      task->trace(trc);
-      task->alloc().lifoAlloc()->setReadOnly();
-    }
-    for (auto task : ionFinishedList(lock)) {
-      task->trace(trc);
-    }
-
-    for (auto* helper : helperTasks(lock)) {
-      if (helper->is<jit::IonCompileTask>()) {
-        jit::IonCompileTask* ionCompileTask = helper->as<jit::IonCompileTask>();
-        ionCompileTask->alloc().lifoAlloc()->setReadWrite();
-        ionCompileTask->trace(trc);
-      } else if (helper->is<jit::BaselineCompileTask>()) {
-        helper->as<jit::BaselineCompileTask>()->trace(trc);
-      }
-    }
-  }
-
-  // The lazy link list is only accessed on the main thread, so trace it after
-  // releasing the lock.
-  JSRuntime* rt = trc->runtime();
-  if (auto* jitRuntime = rt->jitRuntime()) {
-    jit::IonCompileTask* task = jitRuntime->ionLazyLinkList(rt).getFirst();
-    while (task) {
-      task->trace(trc);
-      task = task->getNext();
-    }
-  }
-}
-
 // Definition of helper thread tasks.
 //
 // Priority is determined by the order they're listed here.
@@ -665,6 +604,7 @@ void GlobalHelperThreadState::runTaskLocked(HelperThreadTask* task,
 
   {
     JS::AutoSuppressGCAnalysis nogc;
+    AutoAssertDenormalsEnabled denormals;
     task->runHelperThreadTask(locked);
   }
 
@@ -780,10 +720,6 @@ bool GlobalHelperThreadState::submitTask(
     return false;
   }
 
-  // The build is moving off-thread. Freeze the LifoAlloc to prevent any
-  // unwanted mutations.
-  task->alloc().lifoAlloc()->setReadOnly();
-
   dispatch(locked);
   return true;
 }
@@ -860,7 +796,8 @@ static bool ShouldForceIonFreeTask(const CompilationSelector& selector) {
 
 void GlobalHelperThreadState::cancelOffThreadIonCompile(
     const CompilationSelector& selector) {
-  jit::JitRuntime* jitRuntime = GetSelectorRuntime(selector)->jitRuntime();
+  JSRuntime* runtime = GetSelectorRuntime(selector);
+  jit::JitRuntime* jitRuntime = runtime->jitRuntime();
   MOZ_ASSERT(jitRuntime);
 
   AutoStartIonFreeTask freeTask(jitRuntime, ShouldForceIonFreeTask(selector));
@@ -876,11 +813,6 @@ void GlobalHelperThreadState::cancelOffThreadIonCompile(
     for (size_t i = 0; i < worklist.length(); i++) {
       jit::IonCompileTask* task = worklist[i];
       if (IonCompileTaskMatches(selector, task)) {
-        // Once finished, tasks are added to a Linked list which is
-        // allocated with the IonCompileTask class. The IonCompileTask is
-        // allocated in the LifoAlloc so we need the LifoAlloc to be mutable.
-        worklist[i]->alloc().lifoAlloc()->setReadWrite();
-
         FinishOffThreadIonCompile(task, lock);
         remove(worklist, &i);
       }
@@ -897,7 +829,6 @@ void GlobalHelperThreadState::cancelOffThreadIonCompile(
 
         jit::IonCompileTask* ionCompileTask = helper->as<jit::IonCompileTask>();
         if (IonCompileTaskMatches(selector, ionCompileTask)) {
-          ionCompileTask->alloc().lifoAlloc()->setReadWrite();
           ionCompileTask->mirGen().cancel();
           cancelled = true;
         }
@@ -913,20 +844,20 @@ void GlobalHelperThreadState::cancelOffThreadIonCompile(
     for (size_t i = 0; i < finished.length(); i++) {
       jit::IonCompileTask* task = finished[i];
       if (IonCompileTaskMatches(selector, task)) {
-        JSRuntime* rt = task->script()->runtimeFromAnyThread();
         jitRuntime->numFinishedOffThreadTasksRef(lock)--;
-        jit::FinishOffThreadTask(rt, freeTask, task);
+        task->removeFrom(jitRuntime->ionOffThreadList(runtime));
+        jit::FinishOffThreadTask(runtime, freeTask, task);
         remove(finished, &i);
       }
     }
   }
 
   /* Cancel lazy linking for pending tasks (attached to the ionScript). */
-  JSRuntime* runtime = GetSelectorRuntime(selector);
   jit::IonCompileTask* task = jitRuntime->ionLazyLinkList(runtime).getFirst();
   while (task) {
     jit::IonCompileTask* next = task->getNext();
     if (IonCompileTaskMatches(selector, task)) {
+      jitRuntime->ionLazyLinkListRemove(runtime, task);
       jit::FinishOffThreadTask(runtime, freeTask, task);
     }
     task = next;
@@ -944,6 +875,18 @@ static bool JitDataStructuresExist(const CompilationSelector& selector) {
   return selector.match(Matcher());
 }
 
+static bool MayHaveOffThreadIonCompileTask(JSScript* script) {
+  jit::JitScript* jitScript = script->maybeJitScript();
+  if (!jitScript) {
+    return false;
+  }
+  if (jitScript->isIonCompilingOffThread()) {
+    return true;
+  }
+  return jitScript->hasBaselineScript() &&
+         jitScript->baselineScript()->hasPendingIonCompileTask();
+}
+
 void js::CancelOffThreadIonCompile(const CompilationSelector& selector) {
   if (!JitDataStructuresExist(selector)) {
     return;
@@ -953,57 +896,36 @@ void js::CancelOffThreadIonCompile(const CompilationSelector& selector) {
     return;
   }
 
+  // Off-thread Ion tasks are reflected in per-script state while they are on
+  // the helper-thread lists or the runtime's lazy-link list.
+  if (selector.is<JSScript*>() &&
+      !MayHaveOffThreadIonCompileTask(selector.as<JSScript*>())) {
+    return;
+  }
+
   HelperThreadState().cancelOffThreadIonCompile(selector);
 }
 
 #ifdef DEBUG
-bool GlobalHelperThreadState::hasOffThreadIonCompile(
-    Zone* zone, AutoLockHelperThreadState& lock) {
-  for (jit::IonCompileTask* task : ionWorklist(lock)) {
-    if (task->script()->zoneFromAnyThread() == zone) {
-      return true;
-    }
-  }
-
-  for (auto* helper : helperTasks(lock)) {
-    if (helper->is<jit::IonCompileTask>()) {
-      JSScript* script = helper->as<jit::IonCompileTask>()->script();
-      if (script->zoneFromAnyThread() == zone) {
-        return true;
-      }
-    }
-  }
-
-  for (jit::IonCompileTask* task : ionFinishedList(lock)) {
-    if (task->script()->zoneFromAnyThread() == zone) {
-      return true;
-    }
-  }
-
+bool js::HasOffThreadIonCompile(Zone* zone) {
   JSRuntime* rt = zone->runtimeFromMainThread();
-  if (rt->hasJitRuntime()) {
-    for (jit::IonCompileTask* task : rt->jitRuntime()->ionLazyLinkList(rt)) {
-      if (task->script()->zone() == zone) {
-        return true;
-      }
+  if (!rt->hasJitRuntime()) {
+    return false;
+  }
+
+  jit::JitRuntime* jitRuntime = rt->jitRuntime();
+  for (jit::IonCompileTask* task : jitRuntime->ionOffThreadList(rt)) {
+    if (task->script()->zone() == zone) {
+      return true;
+    }
+  }
+  for (jit::IonCompileTask* task : jitRuntime->ionLazyLinkList(rt)) {
+    if (task->script()->zone() == zone) {
+      return true;
     }
   }
 
   return false;
-}
-
-bool js::HasOffThreadIonCompile(Zone* zone) {
-  if (jit::IsPortableBaselineInterpreterEnabled()) {
-    return false;
-  }
-
-  AutoLockHelperThreadState lock;
-
-  if (!HelperThreadState().isInitialized(lock)) {
-    return false;
-  }
-
-  return HelperThreadState().hasOffThreadIonCompile(zone, lock);
 }
 #endif
 
@@ -1116,7 +1038,12 @@ bool GlobalHelperThreadState::submitTask(
 
 bool js::StartOffThreadBaselineCompile(jit::BaselineCompileTask* task,
                                        const AutoLockHelperThreadState& lock) {
-  return HelperThreadState().submitTask(task, lock);
+  if (!HelperThreadState().submitTask(task, lock)) {
+    return false;
+  }
+  JSRuntime* rt = task->runtimeFromAnyThread();
+  rt->jitRuntime()->baselineOffThreadList(rt).insertBack(task);
+  return true;
 }
 
 /*
@@ -1610,23 +1537,83 @@ bool GlobalHelperThreadState::submitTask(
   return true;
 }
 
-void GlobalHelperThreadState::startHandlingCompressionTasks(
-    ScheduleCompressionTask schedule, JSRuntime* maybeRuntime,
-    const AutoLockHelperThreadState& lock) {
-  MOZ_ASSERT((schedule == ScheduleCompressionTask::GC) ==
-             (maybeRuntime != nullptr));
+void GlobalHelperThreadState::createAndSubmitCompressionTasks(
+    ScheduleCompressionTask schedule, JSRuntime* rt) {
+  // First create the SourceCompressionTasks and add them to a Vector.
+  Vector<UniquePtr<SourceCompressionTask>, 8, SystemAllocPolicy> tasksToSubmit;
 
-  auto& pending = compressionPendingList(lock);
+  // We use some simple heuristics to batch multiple script sources in a single
+  // SourceCompressionTask, to reduce overhead for small script sources.
+  //
+  // MaxBatchLength is the maximum length (in characters) for a single batch.
+  // If a single script source exceeds this length, it will get its own
+  // SourceCompressionTask.
+  //
+  // The main downside of increasing the MaxBatchLength threshold is that a
+  // large compression task could block a helper thread from taking on higher
+  // priority work.
+  static constexpr size_t MaxBatchLength = 300'000;
+  SourceCompressionTask* currentBatch = nullptr;
+  size_t currentBatchLength = 0;
 
-  for (size_t i = 0; i < pending.length(); i++) {
-    UniquePtr<SourceCompressionTask>& task = pending[i];
-    if (schedule == ScheduleCompressionTask::API ||
-        (task->runtimeMatches(maybeRuntime) && task->shouldStart())) {
-      // OOMing during appending results in the task not being scheduled
-      // and deleted.
-      (void)submitTask(std::move(task), lock);
-      remove(pending, &i);
+  rt->pendingCompressions().eraseIf([&](const auto& entry) {
+    ScriptSource::DataReader reader(entry.source());
+
+    MOZ_ASSERT(reader.hasSourceText());
+    MOZ_ASSERT(reader->hasUncompressedSource());
+
+    // If the script source has no other references then remove it from the
+    // vector and don't compress it.
+    if (entry.shouldCancel()) {
+      return true;
     }
+
+    // If we're starting tasks on a non-shrinking GC, we wait a few major GCs to
+    // start compressing in order to avoid immediate compression.
+    if (schedule == ScheduleCompressionTask::NonShrinkingGC &&
+        rt->gc.majorGCCount() <= entry.majorGCNumber() + 3) {
+      return false;
+    }
+
+    // Add this entry to the current batch if the total length doesn't exceed
+    // MaxBatchLength.
+    size_t length = reader->length();
+    if (currentBatch && currentBatchLength + length <= MaxBatchLength) {
+      if (!currentBatch->addEntry(entry.source())) {
+        return false;
+      }
+      currentBatchLength += length;
+      return true;
+    }
+
+    // Heap allocate the task. It will be freed upon compression completing in
+    // AttachFinishedCompressedSources. On OOM we leave the pending compression
+    // in the vector.
+    auto ownedTask = MakeUnique<SourceCompressionTask>(rt, entry.source());
+    SourceCompressionTask* task = ownedTask.get();
+    if (!ownedTask || !tasksToSubmit.append(std::move(ownedTask))) {
+      return false;
+    }
+    // Heuristic: prefer the task with the smallest source length for batching.
+    if (!currentBatch || length < currentBatchLength) {
+      currentBatch = task;
+      currentBatchLength = length;
+    }
+    return true;
+  });
+  if (rt->pendingCompressions().empty()) {
+    rt->pendingCompressions().clearAndFree();
+  }
+
+  if (tasksToSubmit.empty()) {
+    return;
+  }
+
+  AutoLockHelperThreadState lock;
+  for (auto& task : tasksToSubmit) {
+    // OOMing during appending results in the task not being scheduled and
+    // deleted.
+    (void)submitTask(std::move(task), lock);
   }
 }
 
@@ -1642,34 +1629,20 @@ void js::AttachFinishedCompressions(JSRuntime* runtime,
   }
 }
 
-void js::SweepPendingCompressions(AutoLockHelperThreadState& lock) {
-  auto& pending = HelperThreadState().compressionPendingList(lock);
-  for (size_t i = 0; i < pending.length(); i++) {
-    if (pending[i]->shouldCancel()) {
-      HelperThreadState().remove(pending, &i);
-    }
-  }
-}
-
 void js::RunPendingSourceCompressions(JSRuntime* runtime) {
   if (!CanUseExtraThreads()) {
     return;
   }
 
-  AutoLockHelperThreadState lock;
-  HelperThreadState().runPendingSourceCompressions(runtime, lock);
+  HelperThreadState().runPendingSourceCompressions(runtime);
 }
 
-void GlobalHelperThreadState::runPendingSourceCompressions(
-    JSRuntime* runtime, AutoLockHelperThreadState& lock) {
-  startHandlingCompressionTasks(
-      GlobalHelperThreadState::ScheduleCompressionTask::API, nullptr, lock);
-  {
-    // Dispatch tasks.
-    AutoUnlockHelperThreadState unlock(lock);
-  }
+void GlobalHelperThreadState::runPendingSourceCompressions(JSRuntime* runtime) {
+  createAndSubmitCompressionTasks(
+      GlobalHelperThreadState::ScheduleCompressionTask::API, runtime);
 
   // Wait until all tasks have started compression.
+  AutoLockHelperThreadState lock;
   while (!compressionWorklist(lock).empty()) {
     wait(lock);
   }
@@ -1680,23 +1653,13 @@ void GlobalHelperThreadState::runPendingSourceCompressions(
   AttachFinishedCompressions(runtime, lock);
 }
 
-bool js::EnqueueOffThreadCompression(JSContext* cx,
-                                     UniquePtr<SourceCompressionTask> task) {
-  AutoLockHelperThreadState lock;
-
-  auto& pending = HelperThreadState().compressionPendingList(lock);
-  if (!pending.append(std::move(task))) {
-    ReportOutOfMemory(cx);
-    return false;
-  }
-
-  return true;
-}
-
-void js::StartHandlingCompressionsOnGC(JSRuntime* runtime) {
-  AutoLockHelperThreadState lock;
-  HelperThreadState().startHandlingCompressionTasks(
-      GlobalHelperThreadState::ScheduleCompressionTask::GC, runtime, lock);
+void js::StartOffThreadCompressionsOnGC(JSRuntime* runtime,
+                                        bool isShrinkingGC) {
+  auto schedule =
+      isShrinkingGC
+          ? GlobalHelperThreadState::ScheduleCompressionTask::ShrinkingGC
+          : GlobalHelperThreadState::ScheduleCompressionTask::NonShrinkingGC;
+  HelperThreadState().createAndSubmitCompressionTasks(schedule, runtime);
 }
 
 template <typename T>
@@ -1711,7 +1674,7 @@ static void ClearCompressionTaskList(T& list, JSRuntime* runtime) {
 void GlobalHelperThreadState::cancelOffThreadCompressions(
     JSRuntime* runtime, AutoLockHelperThreadState& lock) {
   // Cancel all pending compression tasks.
-  ClearCompressionTaskList(compressionPendingList(lock), runtime);
+  runtime->pendingCompressions().clearAndFree();
   ClearCompressionTaskList(compressionWorklist(lock), runtime);
 
   // Cancel all in-process compression tasks and wait for them to join so we

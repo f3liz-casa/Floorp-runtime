@@ -1,4 +1,3 @@
-/* -*- Mode: C++; tab-width: 2; indent-tabs-mode: nil; c-basic-offset: 2 -*-*/
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this file,
  * You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -27,6 +26,7 @@ class AudioContext;
 class AbstractThread;
 class ThreadSharedFloatArrayBufferList;
 class AudioNodeEngine;
+class AudioNodeExternalInputTrack;
 
 typedef AlignedAutoTArray<float, GUESS_AUDIO_CHANNELS * WEBAUDIO_BLOCK_SIZE, 16>
     DownmixBufferType;
@@ -116,14 +116,6 @@ class AudioNodeTrack : public ProcessedMediaTrack {
   // The value for channelCount on an AudioNode, but on the audio thread side.
   uint32_t NumberOfChannels() const override;
 
-  /*
-   * Resume track after updating its concept of current time by aAdvance.
-   * Main thread.  Used only from AudioDestinationNode when resuming a track
-   * suspended to save running the MediaTrackGraph when there are no other
-   * nodes in the AudioContext.
-   */
-  void AdvanceAndResume(TrackTime aAdvance);
-
   AudioNodeTrack* AsAudioNodeTrack() override { return this; }
   void AddInput(MediaInputPort* aPort) override;
   void RemoveInput(MediaInputPort* aPort) override;
@@ -172,6 +164,10 @@ class AudioNodeTrack : public ProcessedMediaTrack {
    * schedules a call to CheckForInactive() after track processing.
    */
   void ScheduleCheckForInactive();
+
+  virtual AudioNodeExternalInputTrack* AsAudioNodeExternalInputTrack() {
+    return nullptr;
+  }
 
  protected:
   void OnGraphThreadDone() override;

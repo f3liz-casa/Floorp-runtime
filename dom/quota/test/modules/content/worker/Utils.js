@@ -10,9 +10,8 @@ async function ensureUtilsChild() {
     return;
   }
 
-  const { UtilsChild: importedUtilsChild } = await import(
-    "/tests/dom/quota/test/modules/worker/UtilsChild.mjs"
-  );
+  const { UtilsChild: importedUtilsChild } =
+    await import("/tests/dom/quota/test/modules/worker/UtilsChild.mjs");
 
   UtilsChild = importedUtilsChild;
 }
@@ -22,6 +21,13 @@ const Utils = {
     await ensureUtilsChild();
 
     const result = await UtilsChild.getCachedOriginUsage();
+    return result;
+  },
+
+  async isPrivateBrowsing() {
+    await ensureUtilsChild();
+
+    const result = await UtilsChild.isPrivateBrowsing();
     return result;
   },
 };

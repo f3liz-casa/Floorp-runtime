@@ -1,4 +1,3 @@
-/* -*- Mode: C++; tab-width: 2; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -15,7 +14,6 @@
 #include "nsPrintfCString.h"
 #include "mozilla/GRefPtr.h"
 #include "mozilla/GUniquePtr.h"
-#include "mozilla/UniquePtrExtensions.h"
 #include "mozilla/WidgetUtilsGtk.h"
 #include "mozilla/ScopeExit.h"
 #include "mozilla/StaticPrefs_widget.h"
@@ -23,6 +21,7 @@
 #include "prenv.h"
 
 #include <gio/gio.h>
+#include <glib.h>
 #include <gtk/gtk.h>
 #include <gio/gdesktopappinfo.h>
 #ifdef MOZ_ENABLE_DBUS
@@ -30,6 +29,7 @@
 #  include <dlfcn.h>
 #  include "mozilla/widget/AsyncDBus.h"
 #  include "mozilla/WidgetUtilsGtk.h"
+#  include "nsAppShell.h"
 #endif
 
 using namespace mozilla;
@@ -66,11 +66,34 @@ typedef struct {
 typedef struct {
   GAppLaunchContextClass parent_class;
 } MozAppLaunchContextClass;
+
+// GLib's G_DEFINE_TYPE triggers warnings about volatile types. These warnings
+// were fixed in GLib 2.67.1: https://gitlab.gnome.org/GNOME/glib/-/issues/600
+// We can remove the diagnostic pragmas below after our minimum supported GLib
+// version is >= 2.67.1.
+#if !GLIB_CHECK_VERSION(2, 67, 1)
+#  if defined(__clang__)
+#    pragma clang diagnostic push
+#    pragma clang diagnostic ignored "-Wdeprecated-volatile"
+#  elif defined(__GNUC__)
+#    pragma GCC diagnostic push
+#    pragma GCC diagnostic ignored "-Wvolatile"
+#  endif
+#endif
+
 G_DEFINE_TYPE(MozAppLaunchContext, moz_app_launch_context,
               G_TYPE_APP_LAUNCH_CONTEXT)
 
+#if !GLIB_CHECK_VERSION(2, 67, 1)
+#  if defined(__clang__)
+#    pragma clang diagnostic pop
+#  elif defined(__GNUC__)
+#    pragma GCC diagnostic pop
+#  endif
+#endif
+
 static char* moz_app_launch_context_get_startup_notify_id(
-    GAppLaunchContext* context, GAppInfo* info, GList* files) {
+    GAppLaunchContext* context, GAppInfo* /*info*/, GList* /*files*/) {
   MozAppLaunchContext* self = MOZ_APP_LAUNCH_CONTEXT(context);
 
   // https://docs.gtk.org/gio/method.AppLaunchContext.get_startup_notify_id.html
@@ -96,17 +119,6 @@ static void moz_app_launch_context_class_init(MozAppLaunchContextClass* klass) {
 static void moz_app_launch_context_init(MozAppLaunchContext* self) {
   GAppLaunchContext* context = G_APP_LAUNCH_CONTEXT(self);
 
-  // GLib does not support xdg-activation before version 2.76,
-  // so set the environment variable manually.
-  // This only works when launching the proces directly, and does
-  // not work when going through the xdg-desktop-portal.
-  // For activation to work when using the portal, you need to use
-  // GLib 2.76 or newer.
-  if (self->activation_token && glib_check_version(2, 76, 0)) {
-    g_app_launch_context_setenv(context, "XDG_ACTIVATION_TOKEN",
-                                self->activation_token);
-  }
-
   // Unset this before launching third-party MIME handlers. Otherwise, if
   // Thunderbird sets this in its startup script (as it does in Debian and
   // Fedora), and Firefox does not set this in its startup script (it doesn't in
@@ -116,9 +128,17 @@ static void moz_app_launch_context_init(MozAppLaunchContext* self) {
 }
 
 MozAppLaunchContext* moz_app_launch_context_new(const char* activation_token) {
-  MozAppLaunchContext* self =
-      MOZ_APP_LAUNCH_CONTEXT(g_object_new(MOZ_TYPE_APP_LAUNCH_CONTEXT, NULL));
+  MozAppLaunchContext* self = MOZ_APP_LAUNCH_CONTEXT(
+      g_object_new(MOZ_TYPE_APP_LAUNCH_CONTEXT, nullptr));
   self->activation_token = g_strdup(activation_token);
+
+  // GLib does not support xdg-activation before version 2.76,
+  // so set the environment variable manually.
+  if (self->activation_token && glib_check_version(2, 76, 0)) {
+    g_app_launch_context_setenv(G_APP_LAUNCH_CONTEXT(self),
+                                "XDG_ACTIVATION_TOKEN", self->activation_token);
+  }
+
   return self;
 }
 
@@ -141,30 +161,31 @@ nsFlatpakHandlerApp::GetName(nsAString& aName) {
 }
 
 NS_IMETHODIMP
-nsFlatpakHandlerApp::SetName(const nsAString& aName) {
+nsFlatpakHandlerApp::SetName(const nsAString& /*aName*/) {
   // We don't implement SetName because flatpak system handler name is fixed
   return NS_OK;
 }
 
 NS_IMETHODIMP
-nsFlatpakHandlerApp::GetDetailedDescription(nsAString& aDetailedDescription) {
+nsFlatpakHandlerApp::GetDetailedDescription(
+    nsAString& /*aDetailedDescription*/) {
   return NS_ERROR_NOT_IMPLEMENTED;
 }
 
 NS_IMETHODIMP
 nsFlatpakHandlerApp::SetDetailedDescription(
-    const nsAString& aDetailedDescription) {
+    const nsAString& /*aDetailedDescription*/) {
   return NS_ERROR_NOT_IMPLEMENTED;
 }
 
 NS_IMETHODIMP
-nsFlatpakHandlerApp::Equals(nsIHandlerApp* aHandlerApp, bool* _retval) {
+nsFlatpakHandlerApp::Equals(nsIHandlerApp* /*aHandlerApp*/, bool* /*_retval*/) {
   return NS_ERROR_NOT_IMPLEMENTED;
 }
 
 NS_IMETHODIMP
 nsFlatpakHandlerApp::LaunchWithURI(
-    nsIURI* aUri, mozilla::dom::BrowsingContext* aBrowsingContext) {
+    nsIURI* aUri, mozilla::dom::BrowsingContext* /*aBrowsingContext*/) {
   nsCString spec;
   aUri->GetSpec(spec);
   GUniquePtr<GError> error;
@@ -195,8 +216,8 @@ static nsresult GetCommandFromCommandline(
     nsACString const& aCommandWithArguments, nsACString& aCommand) {
   GUniquePtr<GError> error;
   gchar** argv = nullptr;
-  if (!g_shell_parse_argv(aCommandWithArguments.BeginReading(), nullptr, &argv,
-                          getter_Transfers(error)) ||
+  if (!g_shell_parse_argv(PromiseFlatCString(aCommandWithArguments).get(),
+                          nullptr, &argv, getter_Transfers(error)) ||
       !argv[0]) {
     g_warning("Cannot parse command with arguments: %s", error->message);
     g_strfreev(argv);
@@ -235,19 +256,20 @@ nsGIOHandlerApp::GetName(nsAString& aName) {
 }
 
 NS_IMETHODIMP
-nsGIOHandlerApp::SetName(const nsAString& aName) {
+nsGIOHandlerApp::SetName(const nsAString& /*aName*/) {
   // We don't implement SetName because we're using mGIOMimeApp instance for
   // obtaining application name
   return NS_OK;
 }
 
 NS_IMETHODIMP
-nsGIOHandlerApp::GetDetailedDescription(nsAString& aDetailedDescription) {
+nsGIOHandlerApp::GetDetailedDescription(nsAString& /*aDetailedDescription*/) {
   return NS_ERROR_NOT_IMPLEMENTED;
 }
 
 NS_IMETHODIMP
-nsGIOHandlerApp::SetDetailedDescription(const nsAString& aDetailedDescription) {
+nsGIOHandlerApp::SetDetailedDescription(
+    const nsAString& /*aDetailedDescription*/) {
   return NS_ERROR_NOT_IMPLEMENTED;
 }
 
@@ -285,7 +307,7 @@ nsGIOHandlerApp::LaunchFile(const nsACString& aFileName) {
 
 NS_IMETHODIMP
 nsGIOHandlerApp::LaunchWithURI(
-    nsIURI* aUri, mozilla::dom::BrowsingContext* aBrowsingContext) {
+    nsIURI* /*aUri*/, mozilla::dom::BrowsingContext* /*aBrowsingContext*/) {
   return NS_ERROR_NOT_IMPLEMENTED;
 }
 
@@ -325,7 +347,7 @@ nsGIOMimeApp::GetName(nsAString& aName) {
 }
 
 NS_IMETHODIMP
-nsGIOMimeApp::SetName(const nsAString& aName) {
+nsGIOMimeApp::SetName(const nsAString& /*aName*/) {
   // We don't implement SetName because we're using mGIOMimeApp instance for
   // obtaining application name
   return NS_OK;
@@ -346,12 +368,13 @@ nsGIOMimeApp::GetExpectsURIs(int32_t* aExpects) {
 }
 
 NS_IMETHODIMP
-nsGIOMimeApp::GetDetailedDescription(nsAString& aDetailedDescription) {
+nsGIOMimeApp::GetDetailedDescription(nsAString& /*aDetailedDescription*/) {
   return NS_ERROR_NOT_IMPLEMENTED;
 }
 
 NS_IMETHODIMP
-nsGIOMimeApp::SetDetailedDescription(const nsAString& aDetailedDescription) {
+nsGIOMimeApp::SetDetailedDescription(
+    const nsAString& /*aDetailedDescription*/) {
   return NS_ERROR_NOT_IMPLEMENTED;
 }
 
@@ -472,7 +495,7 @@ gboolean g_app_info_launch_default_for_uri_openbsd(const char* uri,
 
 static NS_IMETHODIMP LaunchWithURIImpl(RefPtr<GAppInfo> aInfo, nsIURI* aUri,
                                        const char* aXDGToken = nullptr) {
-  GList uris = {0};
+  GList uris = {nullptr};
   nsCString spec;
   aUri->GetSpec(spec);
   // nsPromiseFlatCString flatUri(aUri);
@@ -496,8 +519,8 @@ static NS_IMETHODIMP LaunchWithURIImpl(RefPtr<GAppInfo> aInfo, nsIURI* aUri,
 }
 
 NS_IMETHODIMP
-nsGIOMimeApp::LaunchWithURI(nsIURI* aUri,
-                            mozilla::dom::BrowsingContext* aBrowsingContext) {
+nsGIOMimeApp::LaunchWithURI(
+    nsIURI* aUri, mozilla::dom::BrowsingContext* /*aBrowsingContext*/) {
   auto promise = mozilla::widget::RequestWaylandFocusPromise();
   if (!promise) {
     return LaunchWithURIImpl(mApp, aUri);
@@ -509,7 +532,7 @@ nsGIOMimeApp::LaunchWithURI(nsIURI* aUri,
         LaunchWithURIImpl(app, uri, token.get());
       },
       /* reject */
-      [app = RefPtr{mApp}, uri = RefPtr{aUri}](bool state) {
+      [app = RefPtr{mApp}, uri = RefPtr{aUri}](bool /*state*/) {
         LaunchWithURIImpl(app, uri);
       });
   return NS_OK;
@@ -691,12 +714,19 @@ nsGIOService::GetAppForURIScheme(const nsACString& aURIScheme,
                                  nsIHandlerApp** aApp) {
   *aApp = nullptr;
 
+  LOG("nsGIOService::GetAppForURIScheme() %s",
+      PromiseFlatCString(aURIScheme).get());
+
+  // Portals works with DBus only.
+#ifdef MOZ_ENABLE_DBUS
   // Application in flatpak sandbox does not have access to the list
   // of installed applications on the system. We use SchemeSupported
   // method to check if the URI scheme is supported and then use
   // generic nsFlatpakHandlerApp which forwards launch call to the system.
   if (widget::ShouldUsePortal(widget::PortalKind::MimeHandler)) {
+    LOG("  using portal");
     if (mozilla::net::IsLoopbackHostname(aURIScheme)) {
+      LOG("  quit, IsLoopbackHostname");
       // When the user writes foo:1234, we try to handle it natively using
       // GetAppForURIScheme, and if that fails, we carry on. On flatpak there's
       // no way to know if an app has handlers or not. Some things like
@@ -706,6 +736,7 @@ nsGIOService::GetAppForURIScheme(const nsACString& aURIScheme,
     }
     GUniquePtr<GError> error;
 
+    nsAppShell::DBusConnectionCheck();
     RefPtr<GDBusProxy> proxy = dont_AddRef(g_dbus_proxy_new_for_bus_sync(
         G_BUS_TYPE_SESSION, G_DBUS_PROXY_FLAGS_NONE, nullptr, OPENURI_BUS_NAME,
         OPENURI_OBJECT_PATH, OPENURI_INTERFACE_NAME,
@@ -731,7 +762,7 @@ nsGIOService::GetAppForURIScheme(const nsACString& aURIScheme,
       if (error->code == G_DBUS_ERROR_UNKNOWN_METHOD) {
         // The method "SchemeSupported" not available, seems like we're running
         // older portal. Be optimistic about supported scheme handler
-        LOG("SchemeSupported method not found, fallback to flatpak handler");
+        LOG("  SchemeSupported method not found, fallback to flatpak handler");
         RefPtr<nsFlatpakHandlerApp> mozApp = new nsFlatpakHandlerApp();
         mozApp.forget(aApp);
         return NS_OK;
@@ -743,21 +774,25 @@ nsGIOService::GetAppForURIScheme(const nsACString& aURIScheme,
     gboolean supported;
     g_variant_get(result, "(b)", &supported);
     if (!supported) {
-      LOG("Scheme '%s' is NOT supported.\n",
+      LOG("  Scheme '%s' is NOT supported.",
           PromiseFlatCString(aURIScheme).get());
       return NS_ERROR_FAILURE;
     }
-    LOG("Scheme '%s' is supported.\n", PromiseFlatCString(aURIScheme).get());
+    LOG("  Scheme '%s' is supported.", PromiseFlatCString(aURIScheme).get());
     RefPtr<nsFlatpakHandlerApp> mozApp = new nsFlatpakHandlerApp();
     mozApp.forget(aApp);
     return NS_OK;
   }
+#endif
 
   RefPtr<GAppInfo> app_info = dont_AddRef(g_app_info_get_default_for_uri_scheme(
       PromiseFlatCString(aURIScheme).get()));
   if (!app_info) {
+    LOG("  Failed to get info from g_app_info_get_default_for_uri_scheme()");
     return NS_ERROR_FAILURE;
   }
+  LOG("  g_app_info_get_default_for_uri_scheme() provides %s : %s",
+      g_app_info_get_name(app_info), g_app_info_get_executable(app_info));
   RefPtr<nsGIOMimeApp> mozApp = new nsGIOMimeApp(app_info.forget());
   mozApp.forget(aApp);
   return NS_OK;
@@ -779,6 +814,8 @@ nsGIOService::GetAppsForURIScheme(const nsACString& aURIScheme,
   nsAutoCString contentType("x-scheme-handler/");
   contentType.Append(aURIScheme);
 
+  LOG("nsGIOService::GetAppsForURIScheme() %s", contentType.get());
+
   GList* appInfoList = g_app_info_get_all_for_type(contentType.get());
   // g_app_info_get_all_for_type returns NULL when no appinfo is found
   // or error occurs (contentType is NULL). We are fine with empty app list
@@ -789,9 +826,13 @@ nsGIOService::GetAppsForURIScheme(const nsACString& aURIScheme,
       nsCOMPtr<nsIGIOMimeApp> mimeApp =
           new nsGIOMimeApp(dont_AddRef(G_APP_INFO(appInfo->data)));
       handlersArray->AppendElement(mimeApp);
+      LOG("  adding %s : %s", g_app_info_get_name(G_APP_INFO(appInfo->data)),
+          g_app_info_get_executable(G_APP_INFO(appInfo->data)));
       appInfo = appInfo->next;
     }
     g_list_free(appInfoList);
+  } else {
+    LOG("  g_app_info_get_all_for_type() is empty");
   }
   handlersArray.forget(aResult);
   return NS_OK;
@@ -802,17 +843,24 @@ nsGIOService::GetAppForMimeType(const nsACString& aMimeType,
                                 nsIHandlerApp** aApp) {
   *aApp = nullptr;
 
+  LOG("nsGIOService::GetAppForMimeType() %s",
+      PromiseFlatCString(aMimeType).get());
+
   // Flatpak does not reveal installed application to the sandbox,
   // we need to create generic system handler.
   if (widget::ShouldUsePortal(widget::PortalKind::MimeHandler)) {
+    LOG("  using portal");
     RefPtr<nsFlatpakHandlerApp> mozApp = new nsFlatpakHandlerApp();
     mozApp.forget(aApp);
     return NS_OK;
   }
 
+  LOG("  g_content_type_from_mime_type(%s)",
+      PromiseFlatCString(aMimeType).get());
   GUniquePtr<char> content_type(
       g_content_type_from_mime_type(PromiseFlatCString(aMimeType).get()));
   if (!content_type) {
+    LOG("  g_content_type_from_mime_type() failed.");
     return NS_ERROR_FAILURE;
   }
 
@@ -820,14 +868,18 @@ nsGIOService::GetAppForMimeType(const nsACString& aMimeType,
   // useless. It's better to fallback to create appinfo from file extension
   // later.
   if (g_content_type_is_unknown(content_type.get())) {
+    LOG("  g_content_type_from_mime_type() return unknown app.");
     return NS_ERROR_NOT_AVAILABLE;
   }
 
   RefPtr<GAppInfo> app_info =
       dont_AddRef(g_app_info_get_default_for_type(content_type.get(), false));
   if (!app_info) {
+    LOG("  g_app_info_get_default_for_type() failed.");
     return NS_ERROR_FAILURE;
   }
+  LOG("  g_app_info_get_default_for_type() gives us %s : %s",
+      g_app_info_get_name(app_info), g_app_info_get_executable(app_info));
 #ifdef __OpenBSD__
   char* t;
   t = g_find_program_in_path(g_app_info_get_executable(app_info));
@@ -868,6 +920,8 @@ static nsresult ShowURIImpl(nsIURI* aURI, const char* aXDGToken = nullptr) {
   nsAutoCString spec;
   MOZ_TRY(aURI->GetSpec(spec));
   GUniquePtr<GError> error;
+  LOG("ShowURIImpl() spec %s : aXDGToken %s", spec.get(),
+      aXDGToken ? aXDGToken : "none");
 #ifdef __OpenBSD__
   if (!g_app_info_launch_default_for_uri_openbsd(
           spec.get(), GetLaunchContext(aXDGToken).get(),
@@ -886,14 +940,22 @@ static nsresult ShowURIImpl(nsIURI* aURI, const char* aXDGToken = nullptr) {
 nsresult nsGIOService::ShowURI(nsIURI* aURI) {
   auto promise = mozilla::widget::RequestWaylandFocusPromise();
   if (!promise) {
+    LOG("nsGIOService::ShowURI() failed to get focus promise, fallback to "
+        "ShowURIImpl()");
     return ShowURIImpl(aURI);
   }
   promise->Then(
       GetMainThreadSerialEventTarget(), __func__,
       /* resolve */
-      [uri = RefPtr{aURI}](nsCString token) { ShowURIImpl(uri, token.get()); },
+      [uri = RefPtr{aURI}](nsCString token) {
+        LOG("nsGIOService::ShowURI() received XDG focus token");
+        ShowURIImpl(uri, token.get());
+      },
       /* reject */
-      [uri = RefPtr{aURI}](bool state) { ShowURIImpl(uri); });
+      [uri = RefPtr{aURI}](bool /*state*/) {
+        LOG("nsGIOService::ShowURI() without XDG focus token");
+        ShowURIImpl(uri);
+      });
   return NS_OK;
 }
 
@@ -902,6 +964,8 @@ static nsresult LaunchPathImpl(const nsACString& aPath,
   RefPtr<GFile> file = dont_AddRef(
       g_file_new_for_commandline_arg(PromiseFlatCString(aPath).get()));
   GUniquePtr<char> spec(g_file_get_uri(file));
+  LOG("LaunchPathImpl() file %s : aXDGToken %s",
+      PromiseFlatCString(aPath).get(), aXDGToken ? aXDGToken : "none");
   GUniquePtr<GError> error;
 #ifdef __OpenBSD__
   g_app_info_launch_default_for_uri_openbsd(spec.get(),
@@ -921,16 +985,22 @@ static nsresult LaunchPathImpl(const nsACString& aPath,
 static nsresult LaunchPath(const nsACString& aPath) {
   auto promise = mozilla::widget::RequestWaylandFocusPromise();
   if (!promise) {
+    LOG("LaunchPath() failed to get focus promise, fallback to "
+        "LaunchPathImpl()");
     return LaunchPathImpl(aPath);
   }
   promise->Then(
       GetMainThreadSerialEventTarget(), __func__,
       /* resolve */
       [path = nsCString{aPath}](nsCString token) {
+        LOG("LaunchPath() received XDG focus token");
         LaunchPathImpl(path, token.get());
       },
       /* reject */
-      [path = nsCString{aPath}](bool state) { LaunchPathImpl(path); });
+      [path = nsCString{aPath}](bool /*state*/) {
+        LOG("LaunchPath() without XDG focus token");
+        LaunchPathImpl(path);
+      });
   return NS_OK;
 }
 
@@ -940,11 +1010,13 @@ nsresult nsGIOService::LaunchFile(const nsACString& aPath) {
 
 nsresult nsGIOService::GetIsRunningUnderFlatpak(bool* aResult) {
   *aResult = mozilla::widget::IsRunningUnderFlatpak();
+  LOG("nsGIOService::GetIsRunningUnderFlatpak() %d", *aResult);
   return NS_OK;
 }
 
 nsresult nsGIOService::GetIsRunningUnderSnap(bool* aResult) {
   *aResult = mozilla::widget::IsRunningUnderSnap();
+  LOG("nsGIOService::IsRunningUnderSnap() %d", *aResult);
   return NS_OK;
 }
 
@@ -982,12 +1054,23 @@ static nsresult RevealFileViaDBusWithProxy(GDBusProxy* aProxy, nsIFile* aFile,
   nsAutoCString path;
   MOZ_TRY(aFile->GetNativePath(path));
 
-  RefPtr<mozilla::widget::DBusCallPromise> dbusPromise;
-  const char* startupId = "";
+  char* activationToken = nullptr;
+  auto releaseActivationToken = MakeScopeExit([&] { g_free(activationToken); });
+
+  // Try to get activation token from GdkDisplay
+  if (GdkDisplay* display = gdk_display_get_default()) {
+    if (GdkAppLaunchContext* context =
+            gdk_display_get_app_launch_context(display)) {
+      activationToken = g_app_launch_context_get_startup_notify_id(
+          G_APP_LAUNCH_CONTEXT(context), nullptr, nullptr);
+      g_object_unref(context);
+    }
+  }
 
   const int32_t timeout =
       StaticPrefs::widget_gtk_file_manager_show_items_timeout_ms();
 
+  nsAppShell::DBusConnectionCheck();
   if (!(strcmp(aMethod, kMethodOpenDirectory) == 0)) {
     GUniquePtr<gchar> uri(g_filename_to_uri(path.get(), nullptr, nullptr));
     if (!uri) {
@@ -999,12 +1082,22 @@ static nsresult RevealFileViaDBusWithProxy(GDBusProxy* aProxy, nsIFile* aFile,
     g_variant_builder_init(&builder, G_VARIANT_TYPE_STRING_ARRAY);
     g_variant_builder_add(&builder, "s", uri.get());
 
-    RefPtr<GVariant> variant = dont_AddRef(
-        g_variant_ref_sink(g_variant_new("(ass)", &builder, startupId)));
+    RefPtr<GVariant> variant = dont_AddRef(g_variant_ref_sink(g_variant_new(
+        "(ass)", &builder, activationToken ? activationToken : "")));
     g_variant_builder_clear(&builder);
 
-    dbusPromise = widget::DBusProxyCall(aProxy, aMethod, variant,
-                                        G_DBUS_CALL_FLAGS_NONE, timeout);
+    widget::DBusProxyCall(aProxy, aMethod, variant, G_DBUS_CALL_FLAGS_NONE,
+                          timeout)
+        ->Then(
+            GetCurrentSerialEventTarget(), __func__,
+            [](RefPtr<GVariant>&& aResult) {
+              // Do nothing, file is shown, we're done.
+            },
+            [file = RefPtr{aFile}, aMethod](GUniquePtr<GError>&& aError) {
+              g_printerr("Failed to query file manager via %s: %s\n", aMethod,
+                         aError->message);
+              RevealDirectory(file, /* aForce = */ true);
+            });
   } else {
     int fd = open(path.get(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
@@ -1024,24 +1117,23 @@ static nsresult RevealFileViaDBusWithProxy(GDBusProxy* aProxy, nsIFile* aFile,
     RefPtr<GUnixFDList> fd_list =
         dont_AddRef(g_unix_fd_list_new_from_array(&fd, 1));
 
-    RefPtr<GVariant> variant = dont_AddRef(
-        g_variant_ref_sink(g_variant_new("(sha{sv})", startupId, 0, &options)));
+    RefPtr<GVariant> variant = dont_AddRef(g_variant_ref_sink(g_variant_new(
+        "(sha{sv})", activationToken ? activationToken : "", 0, &options)));
     g_variant_builder_clear(&options);
 
-    dbusPromise = widget::DBusProxyCallWithUnixFDList(
-        aProxy, aMethod, variant, G_DBUS_CALL_FLAGS_NONE, timeout, fd_list);
+    widget::DBusProxyCallWithUnixFDList(
+        aProxy, aMethod, variant, G_DBUS_CALL_FLAGS_NONE, timeout, fd_list)
+        ->Then(
+            GetCurrentSerialEventTarget(), __func__,
+            [](std::pair<RefPtr<GVariant>, RefPtr<GUnixFDList>>&& aResult) {
+              // Do nothing, file is shown, we're done.
+            },
+            [file = RefPtr{aFile}, aMethod](GUniquePtr<GError>&& aError) {
+              g_printerr("Failed to query file manager via %s: %s\n", aMethod,
+                         aError->message);
+              RevealDirectory(file, /* aForce = */ true);
+            });
   }
-
-  dbusPromise->Then(
-      GetCurrentSerialEventTarget(), __func__,
-      [](RefPtr<GVariant>&& aResult) {
-        // Do nothing, file is shown, we're done.
-      },
-      [file = RefPtr{aFile}, aMethod](GUniquePtr<GError>&& aError) {
-        g_printerr("Failed to query file manager via %s: %s\n", aMethod,
-                   aError->message);
-        RevealDirectory(file, /* aForce = */ true);
-      });
   return NS_OK;
 }
 
@@ -1105,12 +1197,16 @@ nsGIOService::FindAppFromCommand(nsACString const& aCmd,
                                  nsIGIOMimeApp** aAppInfo) {
   RefPtr<GAppInfo> app_info;
 
+  LOG("nsGIOService::FindAppFromCommand() %s", PromiseFlatCString(aCmd).get());
+
   GList* apps = g_app_info_get_all();
 
   // Try to find relevant and existing GAppInfo in all installed application
   // We do this by comparing each GAppInfo's executable with out own
   for (GList* node = apps; node; node = node->next) {
     RefPtr<GAppInfo> app_info_from_list = dont_AddRef((GAppInfo*)node->data);
+    LOG("  checking %s : %s", g_app_info_get_name(app_info_from_list),
+        g_app_info_get_executable(app_info_from_list));
     node->data = nullptr;
     if (!app_info) {
       // If the executable is not absolute, get it's full path
@@ -1120,6 +1216,8 @@ nsGIOService::FindAppFromCommand(nsACString const& aCmd,
       if (executable &&
           strcmp(executable.get(), PromiseFlatCString(aCmd).get()) == 0) {
         app_info = std::move(app_info_from_list);
+        LOG("  found %s : %s", g_app_info_get_name(app_info),
+            g_app_info_get_executable(app_info));
         // Can't break here because we need to keep iterating to unref the other
         // nodes.
       }
@@ -1128,6 +1226,7 @@ nsGIOService::FindAppFromCommand(nsACString const& aCmd,
 
   g_list_free(apps);
   if (!app_info) {
+    LOG("  failed to get application");
     *aAppInfo = nullptr;
     return NS_ERROR_NOT_AVAILABLE;
   }
@@ -1144,9 +1243,12 @@ nsGIOService::FindAppFromCommand(nsACString const& aCmd,
 NS_IMETHODIMP
 nsGIOService::CreateHandlerAppFromAppId(const char* aAppId,
                                         nsIGIOHandlerApp** aResult) {
+  LOG("nsGIOService::CreateHandlerAppFromAppId() %s", aAppId);
+
   RefPtr<GAppInfo> appInfo =
       dont_AddRef((GAppInfo*)g_desktop_app_info_new(aAppId));
   if (!appInfo) {
+    LOG("  Appinfo not found");
     g_warning("Appinfo not found for: %s", aAppId);
     return NS_ERROR_FAILURE;
   }
@@ -1171,6 +1273,9 @@ nsGIOService::CreateAppFromCommand(nsACString const& cmd,
                                    nsIGIOMimeApp** appInfo) {
   *appInfo = nullptr;
 
+  LOG("nsGIOService::CreateAppFromCommand() %s : %s",
+      PromiseFlatCString(appName).get(), PromiseFlatCString(cmd).get());
+
   // Using G_APP_INFO_CREATE_SUPPORTS_URIS calling
   // g_app_info_create_from_commandline appends %u to the cmd even when cmd
   // already contains this parameter. To avoid that we're going to remove
@@ -1181,7 +1286,7 @@ nsGIOService::CreateAppFromCommand(nsACString const& cmd,
 
   GUniquePtr<GError> error;
   RefPtr<GAppInfo> app_info = dont_AddRef(g_app_info_create_from_commandline(
-      commandWithoutArgs.BeginReading(), PromiseFlatCString(appName).get(),
+      commandWithoutArgs.get(), PromiseFlatCString(appName).get(),
       G_APP_INFO_CREATE_SUPPORTS_URIS, getter_Transfers(error)));
   if (!app_info) {
     g_warning("Cannot create application info from command: %s",
@@ -1191,11 +1296,84 @@ nsGIOService::CreateAppFromCommand(nsACString const& cmd,
 
   // Check if executable exist in path
   GUniquePtr<gchar> executableWithFullPath(
-      g_find_program_in_path(commandWithoutArgs.BeginReading()));
+      g_find_program_in_path(commandWithoutArgs.get()));
   if (!executableWithFullPath) {
+    LOG("  quit, program not found in path");
     return NS_ERROR_FILE_NOT_FOUND;
   }
   RefPtr<nsGIOMimeApp> mozApp = new nsGIOMimeApp(app_info.forget());
   mozApp.forget(appInfo);
   return NS_OK;
+}
+
+/**
+ * Create application info which runs an executable with one argument, the URI
+ * the application is launched with, or the path of the local file it names.
+ * @param aExecutable executable to run
+ * @param aAppName application name
+ * @param aPassURI true to pass the URI unchanged, false to pass the path
+ * @param aAppInfo location where created GAppInfo is stored
+ * @return NS_OK when object is created, NS_ERROR_FILE_NOT_FOUND when
+ * aExecutable is not an executable file or its path contains %, which GLib
+ * does not accept, NS_ERROR_NOT_IMPLEMENTED on OpenBSD, or NS_ERROR_FAILURE
+ * otherwise.
+ */
+NS_IMETHODIMP
+nsGIOService::CreateAppFromExecutable(nsIFile* aExecutable,
+                                      nsACString const& aAppName, bool aPassURI,
+                                      nsIGIOMimeApp** aAppInfo) {
+  NS_ENSURE_ARG(aExecutable);
+  *aAppInfo = nullptr;
+
+#ifdef __OpenBSD__
+  // g_app_info_launch_uris_openbsd() runs g_app_info_get_executable(), the Exec
+  // key up to its first space, with the path of a file URI only.
+  return NS_ERROR_NOT_IMPLEMENTED;
+#else
+  nsAutoCString path;
+  nsresult rv = aExecutable->GetNativePath(path);
+  NS_ENSURE_SUCCESS(rv, rv);
+
+  LOG("nsGIOService::CreateAppFromExecutable() %s : %s",
+      PromiseFlatCString(aAppName).get(), path.get());
+
+  GUniquePtr<gchar> quoted(g_shell_quote(path.get()));
+  nsAutoCString exec(quoted.get());
+  // In the Exec key, % starts a field code. GLib checks that the Exec key names
+  // an executable file before it expands field codes, so it refuses a path
+  // with % (https://gitlab.gnome.org/GNOME/glib/-/work_items/4111).
+  exec.ReplaceSubstring("%"_ns, "%%"_ns);
+  // %u passes the URI as it is, as X-GIO-NoFuse below keeps GLib from passing
+  // the path of a file URI instead, and %f passes the path of the local file.
+  exec.Append(aPassURI ? " %u" : " %f");
+
+  RefPtr<GKeyFile> keyFile = dont_AddRef(g_key_file_new());
+  g_key_file_set_string(keyFile, G_KEY_FILE_DESKTOP_GROUP,
+                        G_KEY_FILE_DESKTOP_KEY_TYPE,
+                        G_KEY_FILE_DESKTOP_TYPE_APPLICATION);
+  g_key_file_set_string(keyFile, G_KEY_FILE_DESKTOP_GROUP,
+                        G_KEY_FILE_DESKTOP_KEY_NAME,
+                        PromiseFlatCString(aAppName).get());
+  g_key_file_set_string(keyFile, G_KEY_FILE_DESKTOP_GROUP,
+                        G_KEY_FILE_DESKTOP_KEY_EXEC, exec.get());
+  g_key_file_set_boolean(keyFile, G_KEY_FILE_DESKTOP_GROUP,
+                         G_KEY_FILE_DESKTOP_KEY_NO_DISPLAY, TRUE);
+  // The activation token, which nsGIOMimeApp::LaunchWithURI() requests on
+  // Wayland, is passed only to an application with startup notification.
+  g_key_file_set_boolean(keyFile, G_KEY_FILE_DESKTOP_GROUP,
+                         G_KEY_FILE_DESKTOP_KEY_STARTUP_NOTIFY, TRUE);
+  g_key_file_set_boolean(keyFile, G_KEY_FILE_DESKTOP_GROUP, "X-GIO-NoFuse",
+                         TRUE);
+
+  // GLib refuses an Exec key which does not name an executable file.
+  RefPtr<GAppInfo> app_info =
+      dont_AddRef(G_APP_INFO(g_desktop_app_info_new_from_keyfile(keyFile)));
+  if (!app_info) {
+    LOG("  quit, not an executable file");
+    return NS_ERROR_FILE_NOT_FOUND;
+  }
+  RefPtr<nsGIOMimeApp> mozApp = new nsGIOMimeApp(app_info.forget());
+  mozApp.forget(aAppInfo);
+  return NS_OK;
+#endif
 }

@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this file,
  * You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -167,23 +165,26 @@ void Gamepad::SyncState(Gamepad* aOther) {
     Gamepad_Binding::ClearCachedAxesValue(this);
   }
 
-  if (StaticPrefs::dom_gamepad_extensions_enabled()) {
+  if (StaticPrefs::dom_gamepad_pose_enabled()) {
     MOZ_ASSERT(aOther->GetPose());
     mPose->SetPoseState(aOther->GetPose()->GetPoseState());
+  }
+  if (StaticPrefs::dom_gamepad_hand_enabled()) {
     mHand = aOther->Hand();
+  }
+  if (StaticPrefs::dom_gamepad_haptic_actuators_enabled()) {
     for (uint32_t i = 0; i < mHapticActuators.Length(); ++i) {
       mHapticActuators[i]->Set(aOther->mHapticActuators[i]);
     }
-
-    if (StaticPrefs::dom_gamepad_extensions_lightindicator()) {
-      for (uint32_t i = 0; i < mLightIndicators.Length(); ++i) {
-        mLightIndicators[i]->Set(aOther->mLightIndicators[i]);
-      }
+  }
+  if (StaticPrefs::dom_gamepad_extensions_lightindicator()) {
+    for (uint32_t i = 0; i < mLightIndicators.Length(); ++i) {
+      mLightIndicators[i]->Set(aOther->mLightIndicators[i]);
     }
-    if (StaticPrefs::dom_gamepad_extensions_multitouch()) {
-      for (uint32_t i = 0; i < mTouchEvents.Length(); ++i) {
-        mTouchEvents[i]->Set(aOther->mTouchEvents[i]);
-      }
+  }
+  if (StaticPrefs::dom_gamepad_extensions_multitouch()) {
+    for (uint32_t i = 0; i < mTouchEvents.Length(); ++i) {
+      mTouchEvents[i]->Set(aOther->mTouchEvents[i]);
     }
   }
 

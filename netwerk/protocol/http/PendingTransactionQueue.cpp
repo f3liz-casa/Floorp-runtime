@@ -1,4 +1,3 @@
-/* vim:set ts=4 sw=2 sts=2 et cin: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -13,9 +12,9 @@
 #define LOG_ENABLED() LOG5_ENABLED()
 
 #include "PendingTransactionQueue.h"
-#include "nsHttpHandler.h"
 #include "mozilla/ChaosMode.h"
 #include "mozilla/StaticPrefs_network.h"
+#include "nsHttpHandler.h"
 
 namespace mozilla {
 namespace net {
@@ -63,6 +62,7 @@ void PendingTransactionQueue::InsertTransactionNormal(
   // does an insert-sort. It would be better to just append all elements and
   // then sort.
   InsertTransactionSorted(*infoArray, info, aInsertAsFirstForTheSamePriority);
+  ++mPendingQueueLength;
 }
 
 void PendingTransactionQueue::InsertTransactionSorted(
@@ -162,6 +162,8 @@ void PendingTransactionQueue::AppendPendingQForFocusedWindow(
   result.InsertElementsAt(result.Length(), infoArray->Elements(),
                           countToAppend);
   infoArray->RemoveElementsAt(0, countToAppend);
+  MOZ_ASSERT(mPendingQueueLength >= countToAppend);
+  mPendingQueueLength -= countToAppend;
 
   LOG(
       ("PendingTransactionQueue::AppendPendingQForFocusedWindow, "
@@ -181,20 +183,22 @@ void PendingTransactionQueue::AppendPendingQForNonFocusedWindows(
     }
 
     uint32_t count = 0;
-    for (; count < entry.GetWeak()->Length(); ++count) {
+    for (; count < entry.GetRawPtr()->Length(); ++count) {
       if (maxCount && totalCount == maxCount) {
         break;
       }
 
       // Because elements in |result| could come from multiple penndingQ,
       // call |InsertTransactionSorted| to make sure the order is correct.
-      InsertTransactionSorted(result, entry.GetWeak()->ElementAt(count));
+      InsertTransactionSorted(result, entry.GetRawPtr()->ElementAt(count));
       ++totalCount;
     }
-    entry.GetWeak()->RemoveElementsAt(0, count);
+    entry.GetRawPtr()->RemoveElementsAt(0, count);
+    MOZ_ASSERT(mPendingQueueLength >= count);
+    mPendingQueueLength -= count;
 
     if (maxCount && totalCount == maxCount) {
-      if (entry.GetWeak()->Length()) {
+      if (entry.GetRawPtr()->Length()) {
         // There are still some pending transactions for background
         // tabs but we limit their dispatch.  This is considered as
         // an active tab optimization.
@@ -226,23 +230,25 @@ void PendingTransactionQueue::RemoveEmptyPendingQ() {
   }
 }
 
-size_t PendingTransactionQueue::PendingQueueLength() const {
+#ifdef DEBUG
+size_t PendingTransactionQueue::ComputePendingQueueLength() const {
   size_t length = 0;
   for (const auto& data : mPendingTransactionTable.Values()) {
     length += data->Length();
   }
-
   return length;
+}
+#endif
+
+void PendingTransactionQueue::OnPendingTransactionRemovedFromTable() {
+  MOZ_ASSERT(mPendingQueueLength > 0);
+  --mPendingQueueLength;
 }
 
 size_t PendingTransactionQueue::PendingQueueLengthForWindow(
     uint64_t windowId) const {
   auto* pendingQ = mPendingTransactionTable.Get(windowId);
   return (pendingQ) ? pendingQ->Length() : 0;
-}
-
-size_t PendingTransactionQueue::UrgentStartQueueLength() {
-  return mUrgentStartQ.Length();
 }
 
 void PendingTransactionQueue::PrintPendingQ() {
@@ -252,7 +258,7 @@ void PendingTransactionQueue::PrintPendingQ() {
   }
   for (const auto& entry : mPendingTransactionTable) {
     LOG(("] window id = %" PRIx64 " queue [", entry.GetKey()));
-    for (const auto& info : *entry.GetWeak()) {
+    for (const auto& info : *entry.GetRawPtr()) {
       LOG(("  %p", info->Transaction()));
     }
   }
@@ -267,23 +273,26 @@ void PendingTransactionQueue::Compact() {
 }
 
 void PendingTransactionQueue::CancelAllTransactions(nsresult reason) {
-  for (const auto& pendingTransInfo : mUrgentStartQ) {
-    LOG(("PendingTransactionQueue::CancelAllTransactions %p\n",
-         pendingTransInfo->Transaction()));
-    pendingTransInfo->Transaction()->Close(reason);
+  AutoTArray<RefPtr<nsHttpTransaction>, 64> toClose;
+  for (const auto& info : mUrgentStartQ) {
+    toClose.AppendElement(info->Transaction());
   }
   mUrgentStartQ.Clear();
 
+  // Drain all table entries into toClose, then clear them.
   for (const auto& data : mPendingTransactionTable.Values()) {
-    for (const auto& pendingTransInfo : *data) {
-      LOG(("PendingTransactionQueue::CancelAllTransactions %p\n",
-           pendingTransInfo->Transaction()));
-      pendingTransInfo->Transaction()->Close(reason);
+    for (const auto& info : *data) {
+      toClose.AppendElement(info->Transaction());
     }
     data->Clear();
   }
-
   mPendingTransactionTable.Clear();
+  mPendingQueueLength = 0;
+
+  for (const auto& trans : toClose) {
+    LOG(("PendingTransactionQueue::CancelAllTransactions %p\n", trans.get()));
+    trans->Close(reason);
+  }
 }
 
 }  // namespace net

@@ -5,7 +5,7 @@
 /* eslint no-shadow: error, mozilla/no-aArgs: error */
 
 /**
- * @typedef {import("./OpenSearchLoader.sys.mjs").OpenSearchProperties} OpenSearchProperties
+ * @typedef {import("./OpenSearchParser.sys.mjs").OpenSearchProperties} OpenSearchProperties
  */
 
 import {
@@ -20,7 +20,7 @@ const lazy = XPCOMUtils.declareLazy({
   SearchUtils: "moz-src:///toolkit/components/search/SearchUtils.sys.mjs",
   logConsole: () =>
     console.createInstance({
-      prefix: "OpenSearchEngine",
+      logModule: "OpenSearchEngine",
       maxLogLevel: lazy.SearchUtils.loggingEnabled ? "Debug" : "Warn",
     }),
 });
@@ -39,6 +39,8 @@ export class OpenSearchEngine extends SearchEngine {
   _updateInterval = null;
   // The url to check at for a new update
   _updateURL = null;
+  // The url of the OpenSearch description the engine was installed from.
+  #installURL = null;
 
   /**
    * Creates a OpenSearchEngine.
@@ -53,6 +55,8 @@ export class OpenSearchEngine extends SearchEngine {
    * @param {string} [options.faviconURL]
    *   The website favicon, to be used if the engine data hasn't specified an
    *   icon.
+   * @param {object} [options.originAttributes]
+   *   The origin attributes to use to download additional resources.
    */
   constructor(options = {}) {
     super({
@@ -65,7 +69,10 @@ export class OpenSearchEngine extends SearchEngine {
     });
 
     if (options.faviconURL) {
-      this._setIcon(options.faviconURL, undefined, false).catch(e =>
+      this._setIcon(options.faviconURL, {
+        override: false,
+        originAttributes: options.originAttributes,
+      }).catch(e =>
         lazy.logConsole.error(
           `Error while setting icon for search engine ${options.engineData.name}:`,
           e.message
@@ -74,7 +81,8 @@ export class OpenSearchEngine extends SearchEngine {
     }
 
     if (options.engineData) {
-      this.#setEngineData(options.engineData);
+      this.#installURL = options.engineData.installURL?.spec ?? null;
+      this.#setEngineData(options.engineData, options.originAttributes);
 
       // As this is a new engine, we must set the verification hash for the load
       // path set in the constructor.
@@ -90,6 +98,7 @@ export class OpenSearchEngine extends SearchEngine {
       this._initWithJSON(options.json);
       this._updateInterval = options.json._updateInterval ?? null;
       this._updateURL = options.json._updateURL ?? null;
+      this.#installURL = options.json._installURL ?? null;
     }
   }
 
@@ -103,7 +112,18 @@ export class OpenSearchEngine extends SearchEngine {
     let json = super.toJSON();
     json._updateInterval = this._updateInterval;
     json._updateURL = this._updateURL;
+    json._installURL = this.#installURL;
     return json;
+  }
+
+  /**
+   * The url of the OpenSearch description the engine was installed from. This
+   * is null for engines installed before it was recorded.
+   *
+   * @returns {?string}
+   */
+  get installURL() {
+    return this.#installURL;
   }
 
   /**
@@ -130,7 +150,7 @@ export class OpenSearchEngine extends SearchEngine {
     let updateURL = this.getURLOfType(lazy.SearchUtils.URL_TYPE.OPENSEARCH);
     let updateURI =
       updateURL && updateURL._hasRelation("self")
-        ? updateURL.getSubmission("", this.queryCharset).uri
+        ? updateURL.getSubmission("", this.queryCharset, "default").uri
         : lazy.SearchUtils.makeURI(this._updateURL);
     return updateURI;
   }
@@ -186,15 +206,11 @@ export class OpenSearchEngine extends SearchEngine {
    *
    * @param {OpenSearchProperties} data
    *   The OpenSearch data.
+   * @param {object} originAttributes
+   *   The origin attributes for any additional downloads
    */
-  #setEngineData(data) {
+  #setEngineData(data, originAttributes) {
     let name = data.name.trim();
-    if (Services.search.getEngineByName(name)) {
-      throw Components.Exception(
-        "Found a duplicate engine",
-        Ci.nsISearchService.ERROR_DUPLICATE_ENGINE
-      );
-    }
 
     this._name = name;
     this._queryCharset = data.queryCharset ?? "UTF-8";
@@ -206,9 +222,9 @@ export class OpenSearchEngine extends SearchEngine {
         });
         this._urls.push(searchFormUrl);
       } catch (ex) {
-        throw Components.Exception(
+        throw new Error(
           `Failed to add ${data.searchForm} as a searchForm URL`,
-          Cr.NS_ERROR_FAILURE
+          { cause: ex }
         );
       }
     }
@@ -224,10 +240,9 @@ export class OpenSearchEngine extends SearchEngine {
             template: url.template,
           });
         } catch (ex) {
-          throw Components.Exception(
-            `Failed to add ${url.template} as an Engine URL`,
-            Cr.NS_ERROR_FAILURE
-          );
+          throw new Error(`Failed to add ${url.template} as an Engine URL`, {
+            cause: ex,
+          });
         }
         this.#addParamsToUrl(searchFormURL, url.params);
         this._urls.push(searchFormURL);
@@ -237,10 +252,9 @@ export class OpenSearchEngine extends SearchEngine {
       try {
         engineURL = new EngineURL(url);
       } catch (ex) {
-        throw Components.Exception(
-          `Failed to add ${url.template} as an Engine URL`,
-          Cr.NS_ERROR_FAILURE
-        );
+        throw new Error(`Failed to add ${url.template} as an Engine URL`, {
+          cause: ex,
+        });
       }
 
       let nonSearchformRels = url.rels.filter(rel => rel != "searchform");
@@ -253,11 +267,12 @@ export class OpenSearchEngine extends SearchEngine {
     }
 
     for (let image of data.images) {
-      this._setIcon(image.url, image.size).catch(e =>
-        lazy.logConsole.error(
-          `Error while setting icon for search engine ${data.name}:`,
-          e.message
-        )
+      this._setIcon(image.url, { size: image.size, originAttributes }).catch(
+        e =>
+          lazy.logConsole.error(
+            `Error while setting icon for search engine ${data.name}:`,
+            e.message
+          )
       );
     }
   }

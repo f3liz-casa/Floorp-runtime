@@ -1,6 +1,4 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*-
- * vim: set ts=8 sts=2 et sw=2 tw=80:
- * This Source Code Form is subject to the terms of the Mozilla Public
+/* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
@@ -9,9 +7,9 @@
 
 #include "mozilla/Assertions.h"
 #include "mozilla/Maybe.h"
-#include "mozilla/OperatorNewExtensions.h"
 #include "mozilla/Range.h"
 #include "mozilla/Span.h"
+#include "mozilla/Vector.h"
 
 #include "jstypes.h"
 
@@ -94,18 +92,116 @@ class BigInt final : public js::gc::CellWithLengthAndFlags {
   bool hasInlineDigits() const { return digitLength() <= InlineDigitsLength; }
   bool hasHeapDigits() const { return !hasInlineDigits(); }
 
+  // Note: When accessing digits it is strongly preferred to hold on to a
+  // long lived span vs creating on demand, as the hasInlineDigits
+  // call can't be optimized well by C++ compilers. See Bug 2035305
+  // for analysis.
   using Digits = mozilla::Span<Digit>;
-  Digits digits() {
+  using ConstDigits = mozilla::Span<const Digit>;
+
+  // Read a single digit by index. Prefer `digits()` when reading multiple
+  // digits
+  MOZ_ALWAYS_INLINE Digit individualDigit(size_t index) const {
+    MOZ_ASSERT(index < digitLength());
+    return (hasInlineDigits() ? inlineDigits_ : heapDigits_)[index];
+  }
+
+  // Set a single digit by index. Prefer `digits()` when writing multiple
+  // digits
+  MOZ_ALWAYS_INLINE void setIndividualDigit(size_t index, Digit value) {
+    MOZ_ASSERT(index < digitLength());
+    (hasInlineDigits() ? inlineDigits_ : heapDigits_)[index] = value;
+  }
+
+  // RAII wrapper around a Digits span that, in debug builds, asserts on
+  // destruction that the underlying BigInt's digit storage has not moved
+  // (location), been resized (length), or transitioned between inline and
+  // heap storage (identity) since the guard was constructed.
+  template <typename T>
+  class DigitsGuardT {
+    using SpanT = mozilla::Span<T>;
+    SpanT span_;
+#ifdef DEBUG
+    const BigInt* owner_ = nullptr;
+    bool wasInline_ = false;
+#endif
+
+   public:
+    DigitsGuardT() = default;
+
+    MOZ_IMPLICIT DigitsGuardT(SpanT span, const BigInt* owner)
+        : span_(span)
+#ifdef DEBUG
+          ,
+          owner_(owner),
+          wasInline_(owner ? owner->hasInlineDigits() : false)
+#endif
+    {
+#ifndef DEBUG
+      (void)owner;
+#endif
+    }
+
+    // Stop the assertions where the code is not using
+    // the span afterwards.
+    void release() {
+#ifdef DEBUG
+      owner_ = nullptr;
+#endif
+    }
+
+    ~DigitsGuardT() {
+#ifdef DEBUG
+      if (!owner_) {
+        return;
+      }
+      // Re-derive the current span and assert nothing has moved out from
+      // under us.
+      const T* nowData = owner_->hasInlineDigits() ? owner_->inlineDigits_
+                                                   : owner_->heapDigits_;
+      MOZ_ASSERT(owner_->hasInlineDigits() == wasInline_);
+      MOZ_ASSERT(nowData == span_.data());
+      MOZ_ASSERT(owner_->digitLength() == span_.size());
+#endif
+    }
+
+    DigitsGuardT(const DigitsGuardT&) = delete;
+    DigitsGuardT& operator=(const DigitsGuardT&) = delete;
+    DigitsGuardT(DigitsGuardT&&) = default;
+    DigitsGuardT& operator=(DigitsGuardT&&) = default;
+
+    // Forward the small subset of Span operations used in BigIntType.cpp.
+    MOZ_ALWAYS_INLINE T& operator[](size_t i) const { return span_[i]; }
+    MOZ_ALWAYS_INLINE size_t size() const { return span_.size(); }
+    MOZ_ALWAYS_INLINE size_t Length() const { return span_.Length(); }
+    MOZ_ALWAYS_INLINE T* data() const { return span_.data(); }
+    MOZ_ALWAYS_INLINE auto begin() const { return span_.begin(); }
+    MOZ_ALWAYS_INLINE auto end() const { return span_.end(); }
+  };
+
+  using DigitsGuard = DigitsGuardT<Digit>;
+  using ConstDigitsGuard = DigitsGuardT<const Digit>;
+
+ private:
+  // Unguarded digits should be used only internally, and only when
+  // the possibility of reallocation or GC is understood and handled.
+  MOZ_ALWAYS_INLINE Digits unguardedDigits() {
     return Digits(hasInlineDigits() ? inlineDigits_ : heapDigits_,
                   digitLength());
   }
-  using ConstDigits = mozilla::Span<const Digit>;
-  ConstDigits digits() const {
+
+  MOZ_ALWAYS_INLINE ConstDigits unguardedDigits() const {
     return ConstDigits(hasInlineDigits() ? inlineDigits_ : heapDigits_,
                        digitLength());
   }
-  Digit digit(size_t idx) const { return digits()[idx]; }
-  void setDigit(size_t idx, Digit digit) { digits()[idx] = digit; }
+
+ public:
+  MOZ_ALWAYS_INLINE DigitsGuard digits() {
+    return DigitsGuard(unguardedDigits(), this);
+  }
+  MOZ_ALWAYS_INLINE ConstDigitsGuard digits() const {
+    return ConstDigitsGuard(unguardedDigits(), this);
+  }
 
   bool isZero() const { return digitLength() == 0; }
   bool isNegative() const { return headerFlagsField() & SignBit; }
@@ -122,8 +218,11 @@ class BigInt final : public js::gc::CellWithLengthAndFlags {
   }
 
   js::HashNumber hash() const;
-  size_t sizeOfExcludingThis(mozilla::MallocSizeOf mallocSizeOf) const;
-  size_t sizeOfExcludingThisInNursery(mozilla::MallocSizeOf mallocSizeOf) const;
+  size_t sizeOfExcludingThis() const;
+  size_t sizeOfExcludingThisInNursery() const;
+
+  BigInt(const BigInt& other) = delete;
+  void operator=(const BigInt& other) = delete;
 
   static BigInt* createUninitialized(JSContext* cx, size_t digitLength,
                                      bool isNegative,
@@ -136,8 +235,15 @@ class BigInt final : public js::gc::CellWithLengthAndFlags {
   static BigInt* createFromIntPtr(JSContext* cx, intptr_t n);
   static BigInt* createFromDigit(JSContext* cx, Digit d, bool isNegative,
                                  js::gc::Heap heap = js::gc::Heap::Default);
+  static BigInt* createFromPowerOfTwo(
+      JSContext* cx, size_t n, bool isNegative,
+      js::gc::Heap heap = js::gc::Heap::Default);
   static BigInt* createFromNonZeroRawUint64(JSContext* cx, uint64_t n,
                                             bool isNegative);
+  template <size_t N, class AllocPolicy>
+  static BigInt* createFromDigitVector(
+      JSContext* cx, const mozilla::Vector<Digit, N, AllocPolicy>& digits,
+      bool isNegative);
   // FIXME: Cache these values.
   static BigInt* zero(JSContext* cx, js::gc::Heap heap = js::gc::Heap::Default);
   static BigInt* one(JSContext* cx);
@@ -254,8 +360,6 @@ class BigInt final : public js::gc::CellWithLengthAndFlags {
   static bool equal(const BigInt* lhs, double rhs);
   static JS::Result<bool> equal(JSContext* cx, Handle<BigInt*> lhs,
                                 HandleString rhs);
-  static JS::Result<bool> looselyEqual(JSContext* cx, Handle<BigInt*> lhs,
-                                       HandleValue rhs);
 
   static bool lessThan(const BigInt* x, const BigInt* y);
   // These methods return Nothing when the non-BigInt operand is NaN
@@ -313,25 +417,80 @@ class BigInt final : public js::gc::CellWithLengthAndFlags {
                                                            size_t charCount,
                                                            size_t* result);
 
-  static bool absoluteDivWithDigitDivisor(
-      JSContext* cx, Handle<BigInt*> x, Digit divisor,
-      const mozilla::Maybe<MutableHandle<BigInt*>>& quotient, Digit* remainder,
-      bool quotientNegative);
+  static bool absoluteDivWithDigitDivisor(JSContext* cx, Handle<BigInt*> x,
+                                          Digit divisor,
+                                          MutableHandle<BigInt*> quotient,
+                                          Digit* remainder,
+                                          bool quotientNegative);
   static void internalMultiplyAdd(const BigInt* source, Digit factor,
                                   Digit summand, unsigned, BigInt* result);
-  static void multiplyAccumulate(const BigInt* multiplicand, Digit multiplier,
-                                 BigInt* accumulator,
-                                 unsigned accumulatorIndex);
   static bool absoluteDivWithBigIntDivisor(
       JSContext* cx, Handle<BigInt*> dividend, Handle<BigInt*> divisor,
-      const mozilla::Maybe<MutableHandle<BigInt*>>& quotient,
+      MutableHandle<BigInt*> quotient,
       const mozilla::Maybe<MutableHandle<BigInt*>>& remainder,
       bool quotientNegative);
 
-  enum class LeftShiftMode { SameSizeResult, AlwaysAddOneDigit };
+  // Store `src * multiplier` into the low `src.size()` digits of `dest`,
+  // returning the carry.
+  static Digit multiplyDigits(ConstDigits src, Digit multiplier, Digits dest);
+  // Add `src * multiplier` to the low `src.size()` digits of `acc`, returning
+  // the carry.  `acc` is an in-out parameter.
+  static Digit multiplyAccumulateDigits(ConstDigits src, Digit multiplier,
+                                        Digits acc);
+  // Store `a * b` into `result`, which must have `a.size() + b.size()` digits.
+  static void schoolbookMultiplyDigits(ConstDigits a, ConstDigits b,
+                                       Digits result);
+  // Subtract `y` from the low `y.size()` digits of `x`, returning the borrow.
+  static Digit inplaceSubDigits(Digits x, ConstDigits y);
+  // Add `y` to the low `y.size()` digits of `x`, returning the carry.
+  static Digit inplaceAddDigits(Digits x, ConstDigits y);
+  // Add one to `x`, returning the carry.
+  static Digit inplaceIncrementDigits(Digits x);
+  // Subtract one from `x`, returning the borrow.
+  static Digit inplaceDecrementDigits(Digits x);
+  // Store `x + y` into `r`, returning the carry.  |r| >= |x| >= |y|.
+  static Digit addDigits(ConstDigits x, ConstDigits y, Digits r);
+  // Store `x - y` into `r`, returning the borrow.  |r| >= |x| >= |y|.
+  static Digit subDigits(ConstDigits x, ConstDigits y, Digits r);
+  // Copy `src` into `dest`, which has the same number of digits.
+  static void copyDigits(ConstDigits src, Digits dest);
+  // Set all digits of `dest` to zero.
+  static void zeroDigits(Digits dest);
+  // Store `src << shift` into `dest`, which may be `src`. Return the bits
+  // shifted out of the top.
+  static Digit leftShiftDigits(ConstDigits src, unsigned shift, Digits dest);
+  // Store `src >> shift` into `dest`, which may be `src`. Shift the low bits of
+  // `high` into the top. Return the low bits of `src` that are shifted out.
+  static Digit rightShiftDigits(ConstDigits src, unsigned shift, Digit high,
+                                Digits dest);
+  // Knuth's Algorithm D (schoolbook division): compute `<q,u> = <u/v,u%v>`,
+  // using `qhatv` for scratch space. `q` may be empty, if the caller only needs
+  // the remainder. See the definition for full preconditions.
+  static void divideDigitsInPlace(Digits u, ConstDigits v, Digits q,
+                                  Digits qhatv);
+  // When computing modulo by `m`, there is a short-cut if `|m|` is of the form
+  // `2^k - c`, where `c` is a single digit.  If we should use the "Crandall
+  // reduction" short-cut, store `k` and `c` and return true.
+  static bool shouldModuloByCrandallReduction(ConstDigits m, uint32_t* k,
+                                              Digit* c);
+  // Reduce `r` modulo `2^k - c` in place.
+  static void modDigitsInPlaceByCrandallReduction(Digits r, uint32_t k,
+                                                  Digit c);
+  // Reduce `u` modulo `m` in place, leaving the remainder in the low `m.size()`
+  // digits. `u` must have more digits than `m`, and its top digit must be zero,
+  // for normalization. Return false on OOM, without reporting it.
+  [[nodiscard]] static bool modDigitsInPlace(Digits u, ConstDigits m);
+  // Return `u % m`.  The large version has better throughput because it divides
+  // by multiplication against an inverse, but computing the inverse only pays
+  // off once `u` is long enough.
+  static Digit modDigitsByDigit(ConstDigits u, Digit m);
+  static Digit modSmallDigitsByDigit(ConstDigits u, Digit m);
+  static Digit modLargeDigitsByDigit(ConstDigits u, Digit m);
+  // Store `u / m` in `q`, which may be `u`, and return `u % m`.
+  static Digit divDigitsByDigit(ConstDigits u, Digit m, Digits q);
+  static Digit divSmallDigitsByDigit(ConstDigits u, Digit m, Digits q);
+  static Digit divLargeDigitsByDigit(ConstDigits u, Digit m, Digits q);
 
-  static BigInt* absoluteLeftShiftAlwaysCopy(JSContext* cx, Handle<BigInt*> x,
-                                             unsigned shift, LeftShiftMode);
   static bool productGreaterThan(Digit factor1, Digit factor2, Digit high,
                                  Digit low);
   static BigInt* lshByAbsolute(JSContext* cx, HandleBigInt x, HandleBigInt y);
@@ -341,38 +500,7 @@ class BigInt final : public js::gc::CellWithLengthAndFlags {
                                               uint64_t bits,
                                               bool resultNegative);
 
-  Digit absoluteInplaceAdd(const BigInt* summand, unsigned startIndex);
-  Digit absoluteInplaceSub(const BigInt* subtrahend, unsigned startIndex);
-  void inplaceRightShiftLowZeroBits(unsigned shift);
   void inplaceMultiplyAdd(Digit multiplier, Digit part);
-
-  // The result of an SymmetricTrim bitwise op has as many digits as the
-  // smaller operand.  A SymmetricFill bitwise op result has as many digits as
-  // the larger operand, with high digits (if any) copied from the larger
-  // operand.  AsymmetricFill is like SymmetricFill, except the result has as
-  // many digits as the first operand; this kind is used for the and-not
-  // operation.
-  enum class BitwiseOpKind { SymmetricTrim, SymmetricFill, AsymmetricFill };
-
-  template <BitwiseOpKind kind, typename BitwiseOp>
-  static BigInt* absoluteBitwiseOp(JSContext* cx, Handle<BigInt*> x,
-                                   Handle<BigInt*> y, BitwiseOp&& op);
-
-  // Return `|x| & |y|`.
-  static BigInt* absoluteAnd(JSContext* cx, Handle<BigInt*> x,
-                             Handle<BigInt*> y);
-
-  // Return `|x| | |y|`.
-  static BigInt* absoluteOr(JSContext* cx, Handle<BigInt*> x,
-                            Handle<BigInt*> y);
-
-  // Return `|x| & ~|y|`.
-  static BigInt* absoluteAndNot(JSContext* cx, Handle<BigInt*> x,
-                                Handle<BigInt*> y);
-
-  // Return `|x| ^ |y|`.
-  static BigInt* absoluteXor(JSContext* cx, Handle<BigInt*> x,
-                             Handle<BigInt*> y);
 
   // Return `(|x| + 1) * (resultNegative ? -1 : +1)`.
   static BigInt* absoluteAddOne(JSContext* cx, Handle<BigInt*> x,
@@ -383,28 +511,47 @@ class BigInt final : public js::gc::CellWithLengthAndFlags {
   static BigInt* absoluteSubOne(JSContext* cx, Handle<BigInt*> x,
                                 bool resultNegative = false);
 
-  // Return `a + b`, incrementing `*carry` if the addition overflows.
+  // Return `a + b`, setting `*carry` to the carry out of the addition.
   static inline Digit digitAdd(Digit a, Digit b, Digit* carry) {
     Digit result = a + b;
-    *carry += static_cast<Digit>(result < a);
+    *carry = static_cast<Digit>(result < a);
     return result;
   }
 
-  // Return `left - right`, incrementing `*borrow` if the addition overflows.
+  // Return `a + b + c`, setting `*carry` to the carry out of the addition,
+  // which is at most 2.
+  static Digit digitAdd3(Digit a, Digit b, Digit c, Digit* carry);
+
+  // Return `left - right`, setting `*borrow` to the borrow out of the
+  // subtraction.
   static inline Digit digitSub(Digit left, Digit right, Digit* borrow) {
     Digit result = left - right;
-    *borrow += static_cast<Digit>(result > left);
+    *borrow = static_cast<Digit>(result > left);
     return result;
   }
+
+  // Return `a - b - c`, setting `*borrow` to the borrow out of the
+  // subtraction, which is at most 2.
+  static Digit digitSub3(Digit a, Digit b, Digit c, Digit* borrow);
 
   // Compute `a * b`, returning the low half of the result and putting the
   // high half in `*high`.
   static Digit digitMul(Digit a, Digit b, Digit* high);
+  // Return the low digit of `a * b + c + d`, storing the high digit in
+  // `*high`.
+  static Digit digitMulAdd(Digit a, Digit b, Digit c, Digit d, Digit* high);
 
   // Divide `(high << DigitBits) + low` by `divisor`, returning the quotient
   // and storing the remainder in `*remainder`, with the precondition that
   // `high < divisor` so that the result fits in a Digit.
   static Digit digitDiv(Digit high, Digit low, Digit divisor, Digit* remainder);
+
+  // A divide-two-by-one operation that is the same as digitDiv, but faster if
+  // hardware division is unavailable.
+  static inline Digit normalizedDigitInverse(Digit divisor);
+  static inline Digit digitDivByMultiplication(Digit high, Digit low,
+                                               Digit divisor, Digit inverse,
+                                               Digit* remainder);
 
   // Return `(|x| + |y|) * (resultNegative ? -1 : +1)`.
   static BigInt* absoluteAdd(JSContext* cx, Handle<BigInt*> x,
@@ -420,6 +567,7 @@ class BigInt final : public js::gc::CellWithLengthAndFlags {
   static int8_t absoluteCompare(const BigInt* lhs, const BigInt* rhs);
 
  private:
+  static int8_t absoluteCompare(ConstDigits x, ConstDigits y);
   static int8_t compare(const BigInt* lhs, double rhs);
 
   template <js::AllowGC allowGC>
@@ -439,18 +587,15 @@ class BigInt final : public js::gc::CellWithLengthAndFlags {
   uint64_t uint64FromAbsNonZero() const {
     MOZ_ASSERT(!isZero());
 
-    uint64_t val = digit(0);
+    uint64_t val = individualDigit(0);
     if (DigitBits == 32 && digitLength() > 1) {
-      val |= static_cast<uint64_t>(digit(1)) << 32;
+      val |= static_cast<uint64_t>(individualDigit(1)) << 32;
     }
     return val;
   }
 
   friend struct ::JSStructuredCloneReader;
   friend struct ::JSStructuredCloneWriter;
-
-  BigInt(const BigInt& other) = delete;
-  void operator=(const BigInt& other) = delete;
 
  public:
   static constexpr size_t offsetOfFlags() { return offsetOfHeaderFlags(); }

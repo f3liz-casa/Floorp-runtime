@@ -1,6 +1,4 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*-
- * vim: set ts=8 sts=2 et sw=2 tw=80:
- * This Source Code Form is subject to the terms of the Mozilla Public
+/* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
@@ -8,9 +6,11 @@
 
 #include "mozilla/ScopeExit.h"
 #include "mozilla/Try.h"
+#include "mozilla/Variant.h"
 
 #include <algorithm>
 
+#include "builtin/ModuleObject.h"
 #include "jit/CacheIR.h"
 #include "jit/CacheIRCompiler.h"
 #include "jit/CacheIRReader.h"
@@ -22,14 +22,19 @@
 #include "jit/JitSpewer.h"
 #include "jit/JitZone.h"
 #include "jit/MIRGenerator.h"
+#include "jit/ShapeList.h"
+#include "jit/StubFolding.h"
 #include "jit/TrialInlining.h"
 #include "jit/TypeData.h"
 #include "jit/WarpBuilder.h"
 #include "js/ColumnNumber.h"  // JS::LimitedColumnNumberOneOrigin
+#include "js/Prefs.h"
 #include "util/DifferentialTesting.h"
 #include "vm/BuiltinObjectKind.h"
 #include "vm/BytecodeIterator.h"
 #include "vm/BytecodeLocation.h"
+#include "vm/Scope.h"
+#include "vm/Shape.h"
 
 #include "jit/InlineScriptTree-inl.h"
 #include "vm/BytecodeIterator-inl.h"
@@ -54,6 +59,16 @@ class MOZ_STACK_CLASS WarpScriptOracle {
   const CompileInfo* info_;
   ICScript* icScript_;
 
+  // The current function. Set only if we're inlining and the caller guards the
+  // callee is a specific function.
+  JSFunction* maybeFunction_;
+
+  Vector<uint32_t, 16, SystemAllocPolicy> monomorphicInlineHints_;
+  bool monomorphicInlineHintsComputed_ = false;
+
+  // Whether this script is nested in a module.
+  const bool isInModule_;
+
   // Index of the next ICEntry for getICEntry. This assumes the script's
   // bytecode is processed from first to last instruction.
   uint32_t icEntryIndex_ = 0;
@@ -64,8 +79,30 @@ class MOZ_STACK_CLASS WarpScriptOracle {
   }
 
   WarpEnvironment createEnvironment();
+  AbortReasonOr<bool> maybeAddConstantBinding(WarpOpSnapshotList& snapshots,
+                                              BytecodeLocation loc,
+                                              EnvironmentObject* env,
+                                              uint32_t slot);
+  // The scope of the binding accessed by an AliasedVar op and its environment
+  // object, if that's known at compile time.
+  struct AliasedVarTarget {
+    Scope* scope;
+    EnvironmentObject* env;
+  };
+  AliasedVarTarget findAliasedVarTarget(BytecodeLocation loc);
+  bool canSpecializeEnvironments() const;
+  AbortReasonOr<Ok> addKnownEnvironment(WarpOpSnapshotList& snapshots,
+                                        BytecodeLocation loc,
+                                        EnvironmentObject* env);
+  AbortReasonOr<Ok> maybeSnapshotGetAliasedVar(WarpOpSnapshotList& snapshots,
+                                               BytecodeLocation loc);
+  AbortReasonOr<Ok> maybeSnapshotSetAliasedVar(WarpOpSnapshotList& snapshots,
+                                               BytecodeLocation loc);
+  AbortReasonOr<Ok> snapshotGetImport(WarpOpSnapshotList& snapshots,
+                                      BytecodeLocation loc);
   AbortReasonOr<Ok> maybeInlineIC(WarpOpSnapshotList& snapshots,
                                   BytecodeLocation loc);
+  AbortReasonOr<Ok> ensureMonomorphicInlineHints();
   AbortReasonOr<bool> maybeInlineCall(WarpOpSnapshotList& snapshots,
                                       BytecodeLocation loc, ICCacheIRStub* stub,
                                       ICFallbackStub* fallbackStub,
@@ -86,14 +123,19 @@ class MOZ_STACK_CLASS WarpScriptOracle {
 
  public:
   WarpScriptOracle(JSContext* cx, WarpOracle* oracle, HandleScript script,
-                   const CompileInfo* info, ICScript* icScript)
+                   const CompileInfo* info, ICScript* icScript,
+                   JSFunction* maybeFunction = nullptr)
       : cx_(cx),
         oracle_(oracle),
         mirGen_(oracle->mirGen()),
         alloc_(mirGen_.alloc()),
         script_(script),
         info_(info),
-        icScript_(icScript) {}
+        icScript_(icScript),
+        maybeFunction_(maybeFunction),
+        isInModule_(script->bodyScope()->hasOnChain<ModuleScope>()) {
+    MOZ_ASSERT_IF(maybeFunction, maybeFunction->nonLazyScript() == script);
+  }
 
   AbortReasonOr<WarpScriptSnapshot*> createScriptSnapshot();
 
@@ -132,7 +174,8 @@ void WarpOracle::addScriptSnapshot(WarpScriptSnapshot* scriptSnapshot,
   scriptSnapshots_.insertBack(scriptSnapshot);
   accumulatedBytecodeSize_ += bytecodeLength;
 #ifdef DEBUG
-  runningScriptHash_ = mozilla::AddToHash(runningScriptHash_, icScript->hash());
+  runningScriptHash_ =
+      mozilla::AddToHash(runningScriptHash_, icScript->hash(cx_));
 #endif
 }
 
@@ -160,8 +203,8 @@ AbortReasonOr<WarpSnapshot*> WarpOracle::createSnapshot() {
   WarpScriptOracle scriptOracle(cx_, this, outerScript_, &mirGen_.outerInfo(),
                                 icScript);
 
-  WarpScriptSnapshot* scriptSnapshot;
-  MOZ_TRY_VAR(scriptSnapshot, scriptOracle.createScriptSnapshot());
+  WarpScriptSnapshot* scriptSnapshot =
+      MOZ_TRY(scriptOracle.createScriptSnapshot());
 
   // Insert the outermost scriptSnapshot at the front of the list.
   scriptSnapshots_.insertFront(scriptSnapshot);
@@ -187,8 +230,8 @@ AbortReasonOr<WarpSnapshot*> WarpOracle::createSnapshot() {
 
 #ifdef JS_JITSPEW
   if (JitSpewEnabled(JitSpew_WarpSnapshots)) {
-    Fprinter& out = JitSpewPrinter();
-    snapshot->dump(out);
+    AutoJitSpewMessage msg(JitSpew_WarpSnapshots);
+    snapshot->dump(msg.printer());
   }
 #endif
 
@@ -205,7 +248,7 @@ AbortReasonOr<WarpSnapshot*> WarpOracle::createSnapshot() {
   // Failing this assertion is not a correctness/security problem.
   // We therefore ignore cases involving resource exhaustion (OOM,
   // stack overflow, etc), or stubs purged by GC.
-  HashNumber hash = mozilla::AddToHash(icScript->hash(), runningScriptHash_);
+  HashNumber hash = mozilla::AddToHash(icScript->hash(cx_), runningScriptHash_);
   if (outerScript_->jitScript()->hasFailedICHash()) {
     HashNumber oldHash = outerScript_->jitScript()->getFailedICHash();
     MOZ_ASSERT_IF(hash == oldHash && !js::SupportDifferentialTesting(),
@@ -230,12 +273,12 @@ template <typename T, typename... Args>
   return true;
 }
 
-[[nodiscard]] static bool AddWarpGetImport(TempAllocator& alloc,
-                                           WarpOpSnapshotList& snapshots,
-                                           uint32_t offset, JSScript* script,
-                                           PropertyName* name) {
-  ModuleEnvironmentObject* env = GetModuleEnvironmentForScript(script);
+AbortReasonOr<Ok> WarpScriptOracle::snapshotGetImport(
+    WarpOpSnapshotList& snapshots, BytecodeLocation loc) {
+  ModuleEnvironmentObject* env = GetModuleEnvironmentForScript(script_);
   MOZ_ASSERT(env);
+
+  PropertyName* name = loc.getPropertyName(script_);
 
   mozilla::Maybe<PropertyInfo> prop;
   ModuleEnvironmentObject* targetEnv;
@@ -243,15 +286,209 @@ template <typename T, typename... Args>
 
   uint32_t numFixedSlots = targetEnv->numFixedSlots();
   uint32_t slot = prop->slot();
+  Value value = targetEnv->getSlot(slot);
+
+  if (!prop->writable() && JS::Prefs::ion_environment_specialization()) {
+    bool addedConstant =
+        MOZ_TRY(maybeAddConstantBinding(snapshots, loc, targetEnv, slot));
+    if (addedConstant) {
+      return Ok();
+    }
+  }
 
   // In the rare case where this import hasn't been initialized already (we have
   // an import cycle where modules reference each other's imports), we need a
   // check.
-  bool needsLexicalCheck =
-      targetEnv->getSlot(slot).isMagic(JS_UNINITIALIZED_LEXICAL);
+  bool needsLexicalCheck = value.isMagic(JS_UNINITIALIZED_LEXICAL);
 
-  return AddOpSnapshot<WarpGetImport>(alloc, snapshots, offset, targetEnv,
-                                      numFixedSlots, slot, needsLexicalCheck);
+  if (!AddOpSnapshot<WarpGetImport>(alloc_, snapshots,
+                                    loc.bytecodeToOffset(script_), targetEnv,
+                                    numFixedSlots, slot, needsLexicalCheck)) {
+    return abort(AbortReason::Alloc);
+  }
+  return Ok();
+}
+
+bool WarpOracle::isImmutableEnvironmentSlot(Scope* scope, uint32_t slot) {
+  // Check the cached information for this scope.
+  for (const FirstImmutableSlot& entry : firstImmutableSlots_) {
+    if (entry.scope == scope) {
+      return slot >= entry.slot;
+    }
+  }
+
+  SharedShape* shape = scope->environmentShape();
+  MOZ_ASSERT(shape);
+  MOZ_ASSERT(slot < shape->slotSpan());
+
+  // Non-writable properties for e.g. |const| bindings are stored last, so walk
+  // backwards until we find the first writable property.
+  uint32_t firstImmutableSlot = shape->slotSpan();
+  for (SharedShapePropertyIter<NoGC> iter(shape); !iter.done(); iter++) {
+    if (iter->writable()) {
+      break;
+    }
+    firstImmutableSlot--;
+    MOZ_ASSERT(iter->slot() == firstImmutableSlot);
+  }
+#ifdef DEBUG
+  for (SharedShapePropertyIter<NoGC> iter(shape); !iter.done(); iter++) {
+    MOZ_ASSERT_IF(iter->slot() < firstImmutableSlot, iter->writable());
+  }
+#endif
+
+  // This is just a cache, so ignore OOM.
+  (void)firstImmutableSlots_.emplaceBack(scope, firstImmutableSlot);
+  return slot >= firstImmutableSlot;
+}
+
+AbortReasonOr<bool> WarpScriptOracle::maybeAddConstantBinding(
+    WarpOpSnapshotList& snapshots, BytecodeLocation loc, EnvironmentObject* env,
+    uint32_t slot) {
+  Value value = env->getSlot(slot);
+
+  // Uninitialized lexical bindings need a TDZ check.
+  if (value.isMagic()) {
+    return false;
+  }
+
+  // MConstant requires strings to be atoms. Store the atom in the environment
+  // so that we don't have to atomize the string again for later compilations.
+  if (value.isString() && !value.toString()->isAtom()) {
+    JSAtom* atom = AtomizeString(cx_, value.toString());
+    if (!atom) {
+      return abort(AbortReason::Alloc);
+    }
+    value.setString(atom);
+    env->setSlot(slot, value);
+  }
+
+  uint32_t offset = loc.bytecodeToOffset(script_);
+  if (value.isGCThing() && IsInsideNursery(value.toGCThing())) {
+    if (!value.isObject()) {
+      // Nursery BigInts aren't supported yet (bug 2092482).
+      MOZ_ASSERT(value.isBigInt());
+      return false;
+    }
+    uint32_t nurseryIndex;
+    if (!oracle_->registerNurseryObject(&value.toObject(), &nurseryIndex)) {
+      return abort(AbortReason::Alloc);
+    }
+    if (!AddOpSnapshot<WarpConstantBinding>(alloc_, snapshots, offset,
+                                            nurseryIndex)) {
+      return abort(AbortReason::Alloc);
+    }
+    return true;
+  }
+
+  if (!AddOpSnapshot<WarpConstantBinding>(alloc_, snapshots, offset, value)) {
+    return abort(AbortReason::Alloc);
+  }
+  return true;
+}
+
+WarpScriptOracle::AliasedVarTarget WarpScriptOracle::findAliasedVarTarget(
+    BytecodeLocation loc) {
+  // Walk the scopes. If we know the target function, we also walk its
+  // environment chain once we reach the function's enclosing scope.
+  Scope* enclosingScope = script_->enclosingScope();
+  JSObject* env = nullptr;
+  uint32_t hops = loc.getEnvironmentCoordinate().hops();
+  for (ScopeIter si(script_->innermostScope(loc.toRawBytecode())); si; si++) {
+    if (si.scope() == enclosingScope && maybeFunction_) {
+      env = maybeFunction_->environment();
+    }
+    if (!si.hasSyntacticEnvironment()) {
+      continue;
+    }
+    if (hops > 0) {
+      hops--;
+      if (env) {
+        env = &env->as<EnvironmentObject>().enclosingEnvironment();
+      }
+      continue;
+    }
+
+    Scope* scope = si.scope();
+    if (scope->is<ModuleScope>()) {
+      // A module scope has a single environment object.
+      ModuleEnvironmentObject* moduleEnv =
+          scope->as<ModuleScope>().module()->environment();
+      MOZ_ASSERT_IF(moduleEnv, moduleEnv->shape() == scope->environmentShape());
+      return {scope, moduleEnv};
+    }
+
+    return {scope, env ? &env->as<EnvironmentObject>() : nullptr};
+  }
+  MOZ_CRASH("Invalid environment coordinate");
+}
+
+bool WarpScriptOracle::canSpecializeEnvironments() const {
+  if (!JS::Prefs::ion_environment_specialization()) {
+    return false;
+  }
+
+  // Environments are known at compile time only if we're inlining a specific
+  // JSFunction or if we're in a module script.
+  return maybeFunction_ || isInModule_;
+}
+
+AbortReasonOr<Ok> WarpScriptOracle::addKnownEnvironment(
+    WarpOpSnapshotList& snapshots, BytecodeLocation loc,
+    EnvironmentObject* env) {
+  uint32_t offset = loc.bytecodeToOffset(script_);
+  if (IsInsideNursery(env)) {
+    uint32_t nurseryIndex;
+    if (!oracle_->registerNurseryObject(env, &nurseryIndex)) {
+      return abort(AbortReason::Alloc);
+    }
+    if (!AddOpSnapshot<WarpKnownEnvironment>(alloc_, snapshots, offset,
+                                             nurseryIndex)) {
+      return abort(AbortReason::Alloc);
+    }
+    return Ok();
+  }
+
+  if (!AddOpSnapshot<WarpKnownEnvironment>(alloc_, snapshots, offset, env)) {
+    return abort(AbortReason::Alloc);
+  }
+  return Ok();
+}
+
+AbortReasonOr<Ok> WarpScriptOracle::maybeSnapshotGetAliasedVar(
+    WarpOpSnapshotList& snapshots, BytecodeLocation loc) {
+  if (!canSpecializeEnvironments()) {
+    return Ok();
+  }
+
+  AliasedVarTarget target = findAliasedVarTarget(loc);
+  if (!target.env) {
+    return Ok();
+  }
+
+  uint32_t slot = loc.getEnvironmentCoordinate().slot();
+  if (oracle_->isImmutableEnvironmentSlot(target.scope, slot)) {
+    bool addedConstant =
+        MOZ_TRY(maybeAddConstantBinding(snapshots, loc, target.env, slot));
+    if (addedConstant) {
+      return Ok();
+    }
+  }
+
+  return addKnownEnvironment(snapshots, loc, target.env);
+}
+
+AbortReasonOr<Ok> WarpScriptOracle::maybeSnapshotSetAliasedVar(
+    WarpOpSnapshotList& snapshots, BytecodeLocation loc) {
+  if (!canSpecializeEnvironments()) {
+    return Ok();
+  }
+
+  AliasedVarTarget target = findAliasedVarTarget(loc);
+  if (!target.env) {
+    return Ok();
+  }
+  return addKnownEnvironment(snapshots, loc, target.env);
 }
 
 ICEntry& WarpScriptOracle::getICEntryAndFallback(BytecodeLocation loc,
@@ -353,13 +590,26 @@ AbortReasonOr<WarpScriptSnapshot*> WarpScriptOracle::createScriptSnapshot() {
       }
 
       case JSOp::FunctionThis:
-        if (!script_->strict() && script_->hasNonSyntacticScope()) {
-          // Abort because MBoxNonStrictThis doesn't support non-syntactic
-          // scopes (a deprecated SpiderMonkey mechanism). If this becomes an
-          // issue we could support it by refactoring GetFunctionThis to not
-          // take a frame pointer and then call that.
-          return abort(AbortReason::Disable,
-                       "JSOp::FunctionThis with non-syntactic scope");
+        if (!script_->strict()) {
+          if (script_->hasNonSyntacticScope()) {
+            // Abort because MBoxNonStrictThis doesn't support non-syntactic
+            // scopes (a deprecated SpiderMonkey mechanism). If this becomes an
+            // issue we could support it by refactoring GetFunctionThis to not
+            // take a frame pointer and then call that.
+            return abort(AbortReason::Disable,
+                         "JSOp::FunctionThis with non-syntactic scope");
+          }
+
+          // Ensure that all constructors called by PrimitiveToObject are
+          // already resolved.
+          Handle<GlobalObject*> global = cx_->global();
+          if (!GlobalObject::ensureConstructor(cx_, global, JSProto_Number) ||
+              !GlobalObject::ensureConstructor(cx_, global, JSProto_Boolean) ||
+              !GlobalObject::ensureConstructor(cx_, global, JSProto_String) ||
+              !GlobalObject::ensureConstructor(cx_, global, JSProto_Symbol) ||
+              !GlobalObject::ensureConstructor(cx_, global, JSProto_BigInt)) {
+            return abort(AbortReason::Error);
+          }
         }
         break;
 
@@ -404,22 +654,18 @@ AbortReasonOr<WarpScriptSnapshot*> WarpScriptOracle::createScriptSnapshot() {
         break;
       }
 
-      case JSOp::GetImport: {
-        PropertyName* name = loc.getPropertyName(script_);
-        if (!AddWarpGetImport(alloc_, opSnapshots, offset, script_, name)) {
-          return abort(AbortReason::Alloc);
-        }
+      case JSOp::GetAliasedVar:
+        MOZ_TRY(maybeSnapshotGetAliasedVar(opSnapshots, loc));
         break;
-      }
 
-      case JSOp::Lambda: {
-        JSFunction* fun = loc.getFunction(script_);
-        if (IsAsmJSModule(fun)) {
-          return abort(AbortReason::Disable, "asm.js module function lambda");
-        }
-        MOZ_TRY(maybeInlineIC(opSnapshots, loc));
+      case JSOp::SetAliasedVar:
+      case JSOp::InitAliasedLexical:
+        MOZ_TRY(maybeSnapshotSetAliasedVar(opSnapshots, loc));
         break;
-      }
+
+      case JSOp::GetImport:
+        MOZ_TRY(snapshotGetImport(opSnapshots, loc));
+        break;
 
       case JSOp::GetElemSuper: {
 #if defined(JS_CODEGEN_X86)
@@ -433,14 +679,22 @@ AbortReasonOr<WarpScriptSnapshot*> WarpScriptOracle::createScriptSnapshot() {
       }
 
       case JSOp::Rest: {
-        if (Shape* shape =
-                script_->global().maybeArrayShapeWithDefaultProto()) {
-          if (!AddOpSnapshot<WarpRest>(alloc_, opSnapshots, offset, shape)) {
-            return abort(AbortReason::Alloc);
-          }
+        Shape* shape = GlobalObject::getArrayShapeWithDefaultProto(cx_);
+        if (!shape) {
+          return abort(AbortReason::Error);
+        }
+        if (!AddOpSnapshot<WarpRest>(alloc_, opSnapshots, offset, shape)) {
+          return abort(AbortReason::Alloc);
         }
         break;
       }
+
+      case JSOp::NewArray:
+        if (!GlobalObject::getArrayShapeWithDefaultProto(cx_)) {
+          return abort(AbortReason::Error);
+        }
+        MOZ_TRY(maybeInlineIC(opSnapshots, loc));
+        break;
 
       case JSOp::BindUnqualifiedGName: {
         GlobalObject* global = &script_->global();
@@ -524,14 +778,6 @@ AbortReasonOr<WarpScriptSnapshot*> WarpScriptOracle::createScriptSnapshot() {
       case JSOp::GetElem:
       case JSOp::SetProp:
       case JSOp::StrictSetProp:
-      case JSOp::Call:
-      case JSOp::CallContent:
-      case JSOp::CallIgnoresRv:
-      case JSOp::CallIter:
-      case JSOp::CallContentIter:
-      case JSOp::New:
-      case JSOp::NewContent:
-      case JSOp::SuperCall:
       case JSOp::SpreadCall:
       case JSOp::SpreadNew:
       case JSOp::SpreadSuperCall:
@@ -591,7 +837,6 @@ AbortReasonOr<WarpScriptSnapshot*> WarpScriptOracle::createScriptSnapshot() {
       case JSOp::TypeofEq:
       case JSOp::NewObject:
       case JSOp::NewInit:
-      case JSOp::NewArray:
       case JSOp::JumpIfFalse:
       case JSOp::JumpIfTrue:
       case JSOp::And:
@@ -599,9 +844,22 @@ AbortReasonOr<WarpScriptSnapshot*> WarpScriptOracle::createScriptSnapshot() {
       case JSOp::Not:
       case JSOp::CloseIter:
       case JSOp::OptimizeGetIterator:
+      case JSOp::Lambda:
         MOZ_TRY(maybeInlineIC(opSnapshots, loc));
         break;
-
+      case JSOp::Call:
+      case JSOp::CallContent:
+      case JSOp::CallIgnoresRv:
+      case JSOp::CallIter:
+      case JSOp::CallContentIter:
+      case JSOp::New:
+      case JSOp::NewContent:
+      case JSOp::SuperCall:
+        if (MOZ_UNLIKELY(loc.getCallArgc() > JIT_ARGS_LENGTH_MAX)) {
+          return abort(AbortReason::Disable, "Call with too many arguments");
+        }
+        MOZ_TRY(maybeInlineIC(opSnapshots, loc));
+        break;
       case JSOp::Nop:
       case JSOp::NopDestructuring:
       case JSOp::NopIsAssignOp:
@@ -651,14 +909,10 @@ AbortReasonOr<WarpScriptSnapshot*> WarpScriptOracle::createScriptSnapshot() {
       case JSOp::DynamicImport:
       case JSOp::ToString:
       case JSOp::GlobalOrEvalDeclInstantiation:
-      case JSOp::BindVar:
       case JSOp::MutateProto:
       case JSOp::Callee:
       case JSOp::ToAsyncIter:
       case JSOp::ObjWithProto:
-      case JSOp::GetAliasedVar:
-      case JSOp::SetAliasedVar:
-      case JSOp::InitAliasedLexical:
       case JSOp::EnvCallee:
       case JSOp::MoreIter:
       case JSOp::EndIter:
@@ -679,7 +933,6 @@ AbortReasonOr<WarpScriptSnapshot*> WarpScriptOracle::createScriptSnapshot() {
       case JSOp::FinalYieldRval:
       case JSOp::AsyncResolve:
       case JSOp::AsyncReject:
-      case JSOp::CheckResumeKind:
       case JSOp::CanSkipAwait:
       case JSOp::MaybeExtractAwaitValue:
       case JSOp::AsyncAwait:
@@ -718,6 +971,7 @@ AbortReasonOr<WarpScriptSnapshot*> WarpScriptOracle::createScriptSnapshot() {
       case JSOp::RetRval:
       case JSOp::InitialYield:
       case JSOp::Yield:
+      case JSOp::Resume:
       case JSOp::ResumeKind:
       case JSOp::ThrowMsg:
       case JSOp::Try:
@@ -725,11 +979,9 @@ AbortReasonOr<WarpScriptSnapshot*> WarpScriptOracle::createScriptSnapshot() {
       case JSOp::NewPrivateName:
       case JSOp::StrictConstantEq:
       case JSOp::StrictConstantNe:
-#ifdef ENABLE_EXPLICIT_RESOURCE_MANAGEMENT
       case JSOp::AddDisposable:
       case JSOp::TakeDisposeCapability:
       case JSOp::CreateSuppressedError:
-#endif
         // Supported by WarpBuilder. Nothing to do.
         break;
 
@@ -769,30 +1021,45 @@ static void LineNumberAndColumn(HandleScript script, BytecodeLocation loc,
 #endif
 }
 
-static void MaybeSetInliningStateFromJitHints(JSContext* cx,
-                                              ICFallbackStub* fallbackStub,
-                                              JSScript* script,
-                                              BytecodeLocation loc) {
+static bool ShouldSetInliningStateFromJitHints(ICFallbackStub* fallbackStub,
+                                               BytecodeLocation loc) {
   // Only update the state if it has already been marked as a candidate.
   if (fallbackStub->trialInliningState() != TrialInliningState::Candidate) {
-    return;
+    return false;
   }
 
   // Make sure the op is inlineable.
   if (!TrialInliner::IsValidInliningOp(loc.getOp())) {
-    return;
+    return false;
   }
 
-  if (!cx->runtime()->jitRuntime()->hasJitHintsMap()) {
-    return;
+  return true;
+}
+
+// Lazily snapshot this script's monomorphic inline hint offsets so subsequent
+// ICs can check them without looking up the script in the JitHintsMap.
+AbortReasonOr<Ok> WarpScriptOracle::ensureMonomorphicInlineHints() {
+  if (monomorphicInlineHintsComputed_) {
+    return Ok();
   }
 
-  JitHintsMap* jitHints = cx->runtime()->jitRuntime()->getJitHintsMap();
-  uint32_t offset = loc.bytecodeToOffset(script);
-
-  if (jitHints->hasMonomorphicInlineHintAtOffset(script, offset)) {
-    fallbackStub->setTrialInliningState(TrialInliningState::MonomorphicInlined);
+  monomorphicInlineHintsComputed_ = true;
+  if (!cx_->runtime()->jitRuntime()->hasJitHintsMap()) {
+    return Ok();
   }
+
+  JitHintsMap* jitHints = cx_->runtime()->jitRuntime()->getJitHintsMap();
+  auto offsets = jitHints->getMonomorphicInlineOffsets(script_);
+  if (offsets.empty()) {
+    return Ok();
+  }
+
+  // Copy the hints into this WarpScriptOracle.
+  if (!monomorphicInlineHints_.append(offsets.data(), offsets.size())) {
+    return abort(AbortReason::Alloc);
+  }
+
+  return Ok();
 }
 
 template <auto FuseMember, CompilationDependency::Type DepType>
@@ -823,55 +1090,122 @@ struct RealmFuseDependency final : public CompilationDependency {
   }
 };
 
-bool WarpOracle::addFuseDependency(RealmFuses::FuseIndex fuseIndex,
-                                   bool* stillValid) {
-  auto addIfStillValid = [&](const auto& dep) {
-    if (!dep.checkDependency(cx_)) {
-      *stillValid = false;
-      return true;
-    }
-    *stillValid = true;
+bool WarpOracle::addFuseDependency(RealmFuses::FuseIndex fuseIndex) {
+  MOZ_ASSERT(RealmFuses::isInvalidatingFuse(fuseIndex));
+
+  auto addDep = [&](const auto& dep) {
+    MOZ_ASSERT(dep.checkDependency(cx_));
     return mirGen().tracker.addDependency(alloc_, dep);
   };
 
-  // Register a compilation dependency for all invalidating fuses that are still
-  // valid.
   switch (fuseIndex) {
-    case RealmFuses::FuseIndex::OptimizeGetIteratorFuse: {
+    case RealmFuses::FuseIndex::OptimizeGetIteratorBytecodeFuse: {
       using Dependency =
-          RealmFuseDependency<&RealmFuses::optimizeGetIteratorFuse,
-                              CompilationDependency::Type::GetIterator>;
-      return addIfStillValid(Dependency());
+          RealmFuseDependency<&RealmFuses::optimizeGetIteratorBytecodeFuse,
+                              CompilationDependency::Type::GetIteratorBytecode>;
+      return addDep(Dependency());
     }
     case RealmFuses::FuseIndex::OptimizeArraySpeciesFuse: {
       using Dependency =
           RealmFuseDependency<&RealmFuses::optimizeArraySpeciesFuse,
                               CompilationDependency::Type::ArraySpecies>;
-      return addIfStillValid(Dependency());
+      return addDep(Dependency());
     }
     case RealmFuses::FuseIndex::OptimizeTypedArraySpeciesFuse: {
       using Dependency =
           RealmFuseDependency<&RealmFuses::optimizeTypedArraySpeciesFuse,
                               CompilationDependency::Type::TypedArraySpecies>;
-      return addIfStillValid(Dependency());
+      return addDep(Dependency());
     }
     case RealmFuses::FuseIndex::OptimizeRegExpPrototypeFuse: {
       using Dependency =
           RealmFuseDependency<&RealmFuses::optimizeRegExpPrototypeFuse,
                               CompilationDependency::Type::RegExpPrototype>;
-      return addIfStillValid(Dependency());
+      return addDep(Dependency());
     }
-    case RealmFuses::FuseIndex::OptimizeStringPrototypeSymbolsFuse: {
+    case RealmFuses::FuseIndex::ObjectProtoHasNoIndexedPropsFuse: {
       using Dependency = RealmFuseDependency<
-          &RealmFuses::optimizeStringPrototypeSymbolsFuse,
-          CompilationDependency::Type::StringPrototypeSymbols>;
-      return addIfStillValid(Dependency());
+          &RealmFuses::objectProtoHasNoIndexedPropsFuse,
+          CompilationDependency::Type::ObjectProtoHasNoIndexedProps>;
+      return addDep(Dependency());
+    }
+    case RealmFuses::FuseIndex::ArrayProtoHasNoIndexedPropsFuse: {
+      using Dependency = RealmFuseDependency<
+          &RealmFuses::arrayProtoHasNoIndexedPropsFuse,
+          CompilationDependency::Type::ArrayProtoHasNoIndexedProps>;
+      return addDep(Dependency());
+    }
+    case RealmFuses::FuseIndex::StringProtoHasNoIndexedPropsFuse: {
+      using Dependency = RealmFuseDependency<
+          &RealmFuses::stringProtoHasNoIndexedPropsFuse,
+          CompilationDependency::Type::StringProtoHasNoIndexedProps>;
+      return addDep(Dependency());
     }
     default:
-      MOZ_ASSERT(!RealmFuses::isInvalidatingFuse(fuseIndex));
-      *stillValid = true;
-      return true;
+      MOZ_CRASH("Unexpected invalidating fuse");
   }
+}
+
+template <auto FuseMember, CompilationDependency::Type DepType>
+struct RuntimeFuseDependency final : public CompilationDependency {
+  explicit RuntimeFuseDependency() : CompilationDependency(DepType) {}
+
+  bool registerDependency(JSContext* cx,
+                          const IonScriptKey& ionScript) override {
+    MOZ_ASSERT(checkDependency(cx));
+    return (cx->runtime()->runtimeFuses.ref().*FuseMember)
+        .addFuseDependency(cx, ionScript);
+  }
+
+  CompilationDependency* clone(TempAllocator& alloc) const override {
+    return new (alloc.fallible()) RuntimeFuseDependency<FuseMember, DepType>();
+  }
+
+  bool checkDependency(JSContext* cx) const override {
+    return (cx->runtime()->runtimeFuses.ref().*FuseMember).intact();
+  }
+
+  HashNumber hash() const override { return mozilla::HashGeneric(type); }
+
+  bool operator==(const CompilationDependency& dep) const override {
+    // Since this dependency is runtime wide, they are all equal.
+    return dep.type == type;
+  }
+};
+
+bool WarpOracle::addFuseDependency(RuntimeFuses::FuseIndex fuseIndex) {
+  MOZ_ASSERT(RuntimeFuses::isInvalidatingFuse(fuseIndex),
+             "All current runtime fuses are invalidating");
+
+  auto addDep = [&](const auto& dep) {
+    MOZ_ASSERT(dep.checkDependency(cx_));
+    return mirGen().tracker.addDependency(alloc_, dep);
+  };
+
+  // Register a compilation dependency for all fuses that are still valid.
+  switch (fuseIndex) {
+    case RuntimeFuses::FuseIndex::HasSeenObjectEmulateUndefinedFuse: {
+      using Dependency = RuntimeFuseDependency<
+          &RuntimeFuses::hasSeenObjectEmulateUndefinedFuse,
+          CompilationDependency::Type::EmulatesUndefined>;
+      return addDep(Dependency());
+    }
+    case RuntimeFuses::FuseIndex::HasSeenArrayExceedsInt32LengthFuse: {
+      using Dependency = RuntimeFuseDependency<
+          &RuntimeFuses::hasSeenArrayExceedsInt32LengthFuse,
+          CompilationDependency::Type::ArrayExceedsInt32Length>;
+      return addDep(Dependency());
+    }
+    case RuntimeFuses::FuseIndex::DefaultLocaleHasDefaultCaseMappingFuse: {
+      using Dependency = RuntimeFuseDependency<
+          &RuntimeFuses::defaultLocaleHasDefaultCaseMappingFuse,
+          CompilationDependency::Type::DefaultCaseMapping>;
+      return addDep(Dependency());
+    }
+    case RuntimeFuses::FuseIndex::LastFuseIndex:
+      break;
+  }
+  MOZ_CRASH("invalid runtime fuse index");
 }
 
 class ObjectPropertyFuseDependency final : public CompilationDependency {
@@ -916,6 +1250,12 @@ class ObjectPropertyFuseDependency final : public CompilationDependency {
   }
 };
 
+bool WarpOracle::addFuseDependency(const ObjectFuseInfo& info) {
+  ObjectPropertyFuseDependency dep(info.fuse, info.generation, info.propSlot);
+  MOZ_ASSERT(dep.checkDependency(cx_));
+  return mirGen().tracker.addDependency(alloc_, dep);
+}
+
 AbortReasonOr<Ok> WarpScriptOracle::maybeInlineIC(WarpOpSnapshotList& snapshots,
                                                   BytecodeLocation loc) {
   // Do one of the following:
@@ -945,20 +1285,27 @@ AbortReasonOr<Ok> WarpScriptOracle::maybeInlineIC(WarpOpSnapshotList& snapshots,
 
   ICFallbackStub* fallbackStub;
   const ICEntry& entry = getICEntryAndFallback(loc, &fallbackStub);
-  ICStub* firstStub = entry.firstStub();
 
   uint32_t offset = loc.bytecodeToOffset(script_);
 
   // Set the trial inlining state directly if there is a hint cached from a
   // previous compilation.
-  MaybeSetInliningStateFromJitHints(cx_, fallbackStub, script_, loc);
+  if (ShouldSetInliningStateFromJitHints(fallbackStub, loc)) {
+    MOZ_TRY(ensureMonomorphicInlineHints());
+    if (std::find(monomorphicInlineHints_.begin(),
+                  monomorphicInlineHints_.end(),
+                  offset) != monomorphicInlineHints_.end()) {
+      fallbackStub->setTrialInliningState(
+          TrialInliningState::MonomorphicInlined);
+    }
+  }
 
   // Clear the used-by-transpiler flag on the IC. It can still be set from a
   // previous compilation because we don't clear the flag on every IC when
   // invalidating.
   fallbackStub->clearUsedByTranspiler();
 
-  if (firstStub == fallbackStub) {
+  if (entry.firstStub() == fallbackStub) {
     [[maybe_unused]] unsigned line;
     [[maybe_unused]] JS::LimitedColumnNumberOneOrigin column;
     LineNumberAndColumn(script_, loc, &line, &column);
@@ -982,7 +1329,10 @@ AbortReasonOr<Ok> WarpScriptOracle::maybeInlineIC(WarpOpSnapshotList& snapshots,
     return Ok();
   }
 
-  ICCacheIRStub* stub = firstStub->toCacheIRStub();
+  // Try to fold stubs, in case new stubs were added after trial inlining.
+  if (!TryFoldingStubs(cx_, fallbackStub, script_, icScript_)) {
+    return abort(AbortReason::Error);
+  }
 
   // Don't transpile if this IC ever encountered a case where it had
   // no stub to attach.
@@ -996,6 +1346,8 @@ AbortReasonOr<Ok> WarpScriptOracle::maybeInlineIC(WarpOpSnapshotList& snapshots,
             column.oneOriginValue());
     return Ok();
   }
+
+  ICCacheIRStub* stub = entry.firstStub()->toCacheIRStub();
 
   // Don't transpile if there are other stubs with entered-count > 0. Counters
   // are reset when a new stub is attached so this means the stub that was added
@@ -1015,9 +1367,7 @@ AbortReasonOr<Ok> WarpScriptOracle::maybeInlineIC(WarpOpSnapshotList& snapshots,
     // and their relative frequency.
     if (ICSupportsPolymorphicTypeData(loc.getOp()) &&
         fallbackStub->enteredCount() == 0) {
-      bool inlinedPolymorphicTypes = false;
-      MOZ_TRY_VAR(
-          inlinedPolymorphicTypes,
+      bool inlinedPolymorphicTypes = MOZ_TRY(
           maybeInlinePolymorphicTypes(snapshots, loc, stub, fallbackStub));
       if (inlinedPolymorphicTypes) {
         return Ok();
@@ -1037,6 +1387,15 @@ AbortReasonOr<Ok> WarpScriptOracle::maybeInlineIC(WarpOpSnapshotList& snapshots,
 
   const CacheIRStubInfo* stubInfo = stub->stubInfo();
   const uint8_t* stubData = stub->stubDataStart();
+
+  // List of shapes for a GuardMultipleShapes op with a small number of shapes.
+  mozilla::Maybe<ShapeListSnapshot> shapeList;
+  mozilla::Maybe<ShapeListWithOffsetsSnapshot> shapeListWithOffsets;
+
+  using PendingFuseDependency =
+      mozilla::Variant<RealmFuses::FuseIndex, RuntimeFuses::FuseIndex,
+                       ObjectFuseInfo>;
+  Vector<PendingFuseDependency, 4, SystemAllocPolicy> pendingFuseDeps;
 
   // Only create a snapshot if all opcodes are supported by the transpiler.
   CacheIRReader reader(stubInfo);
@@ -1095,13 +1454,41 @@ AbortReasonOr<Ok> WarpScriptOracle::maybeInlineIC(WarpOpSnapshotList& snapshots,
           return abort(AbortReason::Error);
         }
         break;
+      case CacheOp::CallDOMGetterResult:
+      case CacheOp::CallDOMFunction:
+      case CacheOp::CallDOMFunctionWithAllocSite: {
+        // WebIDL sequences map to JS arrays. A sequence that doesn't
+        // contain any objects can be allocated without side-effects
+        // if the Array constructor has already been resolved.
+        reader.skip(opInfo.argLength);
+        Handle<GlobalObject*> global = cx_->global();
+        if (!GlobalObject::ensureConstructor(cx_, global, JSProto_Array)) {
+          return abort(AbortReason::Error);
+        }
+        break;
+      }
       case CacheOp::GuardFuse: {
         auto [fuseIndex] = reader.argsForGuardFuse();
-        bool stillValid;
-        if (!oracle_->addFuseDependency(fuseIndex, &stillValid)) {
-          return abort(AbortReason::Alloc);
+        if (!RealmFuses::isInvalidatingFuse(fuseIndex)) {
+          break;
         }
-        if (!stillValid) {
+        if (cx_->realm()->realmFuses.getFuseByIndex(fuseIndex)->intact()) {
+          if (!pendingFuseDeps.emplaceBack(fuseIndex)) {
+            return abort(AbortReason::Alloc);
+          }
+        } else {
+          hasInvalidFuseGuard = true;
+        }
+        break;
+      }
+      case CacheOp::GuardRuntimeFuse: {
+        auto [fuseIndex] = reader.argsForGuardRuntimeFuse();
+        JSRuntime* rt = cx_->runtime();
+        if (rt->runtimeFuses.ref().getFuseByIndex(fuseIndex)->intact()) {
+          if (!pendingFuseDeps.emplaceBack(fuseIndex)) {
+            return abort(AbortReason::Alloc);
+          }
+        } else {
           hasInvalidFuseGuard = true;
         }
         break;
@@ -1118,13 +1505,44 @@ AbortReasonOr<Ok> WarpScriptOracle::maybeInlineIC(WarpOpSnapshotList& snapshots,
             stubInfo->getStubRawInt32(stubData, args.propMaskOffset);
         uint32_t propSlot =
             ObjectFuse::propertySlotFromIndexAndMask(propIndex, propMask);
-        ObjectPropertyFuseDependency dep(fuse, generation, propSlot);
-        if (dep.checkDependency(cx_)) {
-          if (!oracle_->mirGen().tracker.addDependency(alloc_, dep)) {
+        if (fuse->checkPropertyIsConstant(generation, propSlot)) {
+          ObjectFuseInfo info{fuse, generation, propSlot};
+          if (!pendingFuseDeps.emplaceBack(info)) {
             return abort(AbortReason::Alloc);
           }
         } else {
           hasInvalidFuseGuard = true;
+        }
+        break;
+      }
+      case CacheOp::GuardMultipleShapes: {
+        auto args = reader.argsForGuardMultipleShapes();
+        JSObject* shapes = stubInfo->getStubField<StubField::Type::JSObject>(
+            stub, args.shapesOffset);
+        auto* shapesObject = &shapes->as<ShapeListObject>();
+        MOZ_ASSERT(shapeList.isNothing());
+        size_t numShapes = shapesObject->length();
+        if (ShapeListSnapshot::shouldSnapshot(numShapes)) {
+          shapeList.emplace();
+          for (size_t i = 0; i < numShapes; i++) {
+            shapeList->init(i, shapesObject->get(i));
+          }
+        }
+        break;
+      }
+      case CacheOp::GuardMultipleShapesToOffset: {
+        auto args = reader.argsForGuardMultipleShapesToOffset();
+        JSObject* shapes = stubInfo->getStubField<StubField::Type::JSObject>(
+            stub, args.shapesOffset);
+        auto* shapesObject = &shapes->as<ShapeListWithOffsetsObject>();
+        MOZ_ASSERT(shapeListWithOffsets.isNothing());
+        size_t numShapes = shapesObject->numShapes();
+        if (ShapeListSnapshot::shouldSnapshot(numShapes)) {
+          shapeListWithOffsets.emplace();
+          for (size_t i = 0; i < numShapes; i++) {
+            shapeListWithOffsets->init(i, shapesObject->getShape(i),
+                                       shapesObject->getOffset(i));
+          }
         }
         break;
       }
@@ -1168,22 +1586,48 @@ AbortReasonOr<Ok> WarpScriptOracle::maybeInlineIC(WarpOpSnapshotList& snapshots,
     }
   }
 
+  // Add pending fuse dependencies to the CompilationDependencyTracker. It's
+  // important to do this after we've committed to adding a WarpCacheIR snapshot
+  // because this snapshot ensures the ObjectFuse owner objects are kept alive.
+  for (auto& pending : pendingFuseDeps) {
+    auto addDep = [&](const auto& dep) {
+      return oracle_->addFuseDependency(dep);
+    };
+    if (!pending.match(addDep)) {
+      return abort(AbortReason::Alloc);
+    }
+  }
+
   JitCode* jitCode = stub->jitCode();
 
   if (fallbackStub->trialInliningState() == TrialInliningState::Inlined ||
       fallbackStub->trialInliningState() ==
           TrialInliningState::MonomorphicInlined) {
-    bool inlinedCall;
-    MOZ_TRY_VAR(inlinedCall, maybeInlineCall(snapshots, loc, stub, fallbackStub,
-                                             stubDataCopy));
+    bool inlinedCall = MOZ_TRY(
+        maybeInlineCall(snapshots, loc, stub, fallbackStub, stubDataCopy));
     if (inlinedCall) {
       return Ok();
     }
   }
 
-  if (!AddOpSnapshot<WarpCacheIR>(alloc_, snapshots, offset, jitCode, stubInfo,
-                                  stubDataCopy)) {
-    return abort(AbortReason::Alloc);
+  if (shapeList.isSome()) {
+    MOZ_ASSERT(shapeListWithOffsets.isNothing());
+    if (!AddOpSnapshot<WarpCacheIRWithShapeList>(alloc_, snapshots, offset,
+                                                 jitCode, stubInfo,
+                                                 stubDataCopy, *shapeList)) {
+      return abort(AbortReason::Alloc);
+    }
+  } else if (shapeListWithOffsets.isSome()) {
+    if (!AddOpSnapshot<WarpCacheIRWithShapeListAndOffsets>(
+            alloc_, snapshots, offset, jitCode, stubInfo, stubDataCopy,
+            *shapeListWithOffsets)) {
+      return abort(AbortReason::Alloc);
+    }
+  } else {
+    if (!AddOpSnapshot<WarpCacheIR>(alloc_, snapshots, offset, jitCode,
+                                    stubInfo, stubDataCopy)) {
+      return abort(AbortReason::Alloc);
+    }
   }
 
   fallbackStub->setUsedByTranspiler();
@@ -1200,7 +1644,14 @@ AbortReasonOr<bool> WarpScriptOracle::maybeInlineCall(
   }
 
   RootedScript targetScript(cx_, inlineData->target);
-  if (!TrialInliner::canInline(targetScript, script_, loc)) {
+  if (!TrialInliner::canInline(cx_, targetScript, script_, loc)) {
+    return false;
+  }
+
+  // We can speculatively inline scripts while they're in blinterp,
+  // but by the time we actually Ion-compile the outer script, the
+  // callee should have at least reached baseline.
+  if (!targetScript->hasBaselineScript()) {
     return false;
   }
 
@@ -1223,9 +1674,8 @@ AbortReasonOr<bool> WarpScriptOracle::maybeInlineCall(
 
   // This is just a cheap check to limit the damage we can do to ourselves if
   // we try to monomorphically inline an indirectly recursive call.
-  const uint32_t maxInliningDepth = 8;
   if (!isTrialInlined &&
-      info_->inlineScriptTree()->depth() > maxInliningDepth) {
+      info_->inlineScriptTree()->depth() > InlineScriptTree::MaxDepth) {
     return false;
   }
 
@@ -1265,13 +1715,14 @@ AbortReasonOr<bool> WarpScriptOracle::maybeInlineCall(
 
   // Read barrier for weak stub data copied into the snapshot.
   Zone* zone = jitCode->zone();
-  if (zone->needsIncrementalBarrier()) {
+  if (zone->needsMarkingBarrier()) {
     TraceWeakCacheIRStub(zone->barrierTracer(), stub, stub->stubInfo());
   }
 
   // Take a snapshot of the inlined script (which may do more
   // inlining recursively).
-  WarpScriptOracle scriptOracle(cx_, oracle_, targetScript, info, icScript);
+  WarpScriptOracle scriptOracle(cx_, oracle_, targetScript, info, icScript,
+                                inlineData->targetFunction);
 
   AbortReasonOr<WarpScriptSnapshot*> maybeScriptSnapshot =
       scriptOracle.createScriptSnapshot();
@@ -1300,6 +1751,7 @@ AbortReasonOr<bool> WarpScriptOracle::maybeInlineCall(
           icScript_->removeInlinedChild(loc.bytecodeToOffset(script_));
         }
         fallbackStub->setTrialInliningState(TrialInliningState::Failure);
+        oracle_->ignoreFailedICHash();
         return false;
       }
       case AbortReason::Error:
@@ -1384,7 +1836,7 @@ AbortReasonOr<bool> WarpScriptOracle::maybeInlinePolymorphicTypes(
     if (!types.hasData()) {
       return false;
     }
-    if (!candidates.append(TypeFrequency(types, successCount))) {
+    if (!candidates.emplaceBack(types, successCount)) {
       return abort(AbortReason::Alloc);
     }
   }
@@ -1434,6 +1886,7 @@ bool WarpScriptOracle::replaceNurseryAndAllocSitePointers(
     switch (fieldType) {
       case StubField::Type::RawInt32:
       case StubField::Type::RawPointer:
+      case StubField::Type::ICScript:
       case StubField::Type::RawInt64:
       case StubField::Type::Double:
         break;
@@ -1567,7 +2020,7 @@ bool WarpScriptOracle::maybeReplaceNurseryPointer(
     size_t offset) {
   // ValueOrNurseryValueIndex uses MagicValueUint32 to encode nursery indexes.
   // Assert this doesn't conflict with |v|.
-  MOZ_ASSERT(ValueOrNurseryValueIndex::fromValue(v).isValue());
+  MOZ_RELEASE_ASSERT(ValueOrNurseryValueIndex::fromValue(v).isValue());
 
   if (!v.isGCThing() || !IsInsideNursery(v.toGCThing())) {
     return true;

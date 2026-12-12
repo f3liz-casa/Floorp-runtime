@@ -1,4 +1,3 @@
-/* -*- Mode: C++; tab-width: 2; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -10,9 +9,9 @@
 // https://www.rfc-editor.org/rfc/rfc7541.txt
 
 #include "mozilla/Attributes.h"
+#include "mozilla/Mutex.h"
 #include "nsDeque.h"
 #include "nsString.h"
-#include "mozilla/Mutex.h"
 
 namespace mozilla {
 namespace net {
@@ -26,7 +25,10 @@ class nvPair {
   nvPair(const nsACString& name, const nsACString& value)
       : mName(name), mValue(value) {}
 
-  uint32_t Size() const { return mName.Length() + mValue.Length() + 32; }
+  static uint32_t Size(const nsACString& aName, const nsACString& aValue) {
+    return aName.Length() + aValue.Length() + 32;
+  }
+  uint32_t Size() const { return Size(mName, mValue); }
   size_t SizeOfExcludingThis(MallocSizeOf aMallocSizeOf) const;
   size_t SizeOfIncludingThis(MallocSizeOf aMallocSizeOf) const;
 
@@ -54,11 +56,11 @@ class nvFIFO {
   nsDeque<nvPair> mTable;
 
   // This mutex is held when adding or removing elements in the table
-  // and when accessing the table from the main thread (in SizeOfDynamicTable)
-  // Since the operator[] and other const methods are always called
-  // on the socket thread, they don't need to lock the mutex.
-  // Mutable so it can be locked in SizeOfDynamicTable which is const
-  mutable Mutex mMutex MOZ_UNANNOTATED{"nvFIFO"};
+  // and when accessing the table from the main thread (in SizeOfDynamicTable).
+  // The operator[] and other methods called on the socket thread do not lock
+  // because the socket thread is the sole modifier of mTable and mByteCount.
+  // Mutable so it can be locked in SizeOfDynamicTable which is const.
+  mutable Mutex mMutex MOZ_ANNOTATED{"nvFIFO"};
 };
 
 class HpackDynamicTableReporter;
@@ -114,6 +116,15 @@ class Http2Decompressor final : public Http2BaseCompressor {
   void GetMethod(nsACString& hdr) { hdr = mHeaderMethod; }
 
  private:
+  // Bits for mSeenPseudoHeaders.
+  enum PseudoHeader : uint8_t {
+    kPseudoHeaderStatus = 1 << 0,
+    kPseudoHeaderAuthority = 1 << 1,
+    kPseudoHeaderScheme = 1 << 2,
+    kPseudoHeaderPath = 1 << 3,
+    kPseudoHeaderMethod = 1 << 4,
+  };
+
   [[nodiscard]] nsresult DoIndexed();
   [[nodiscard]] nsresult DoLiteralWithoutIndex();
   [[nodiscard]] nsresult DoLiteralWithIncremental();
@@ -149,6 +160,12 @@ class Http2Decompressor final : public Http2BaseCompressor {
   uint32_t mDataLen{0};
   bool mSeenNonColonHeader{false};
   bool mIsPush{false};
+  // PseudoHeader bits for the pseudo-header fields seen in this block.
+  uint8_t mSeenPseudoHeaders{0};
+  // Decoded size of this block, see network.http.http2.max_header_list_size.
+  uint32_t mHeaderListSize{0};
+  uint32_t mMaxHeaderListSize{0};
+  bool mHeaderListSizeExceeded{false};
 };
 
 class Http2Compressor final : public Http2BaseCompressor {

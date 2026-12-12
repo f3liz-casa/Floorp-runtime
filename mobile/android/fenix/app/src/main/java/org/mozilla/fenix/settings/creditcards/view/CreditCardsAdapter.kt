@@ -13,15 +13,18 @@ import org.mozilla.fenix.settings.creditcards.interactor.CreditCardsManagementIn
 
 /**
  * Adapter for a list of credit cards to be displayed.
+ *
+ * @param interactor The [CreditCardsManagementInteractor] notified when a credit card is selected.
+ * @param shouldShowCvvSaved Whether to show which cards have a saved security code.
  */
 class CreditCardsAdapter(
     private val interactor: CreditCardsManagementInteractor,
+    private val shouldShowCvvSaved: Boolean = false,
 ) : ListAdapter<CreditCard, CreditCardItemViewHolder>(DiffCallback) {
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): CreditCardItemViewHolder {
-        val view = LayoutInflater.from(parent.context)
-            .inflate(CreditCardItemViewHolder.LAYOUT_ID, parent, false)
-        return CreditCardItemViewHolder(view, interactor)
+        val view = LayoutInflater.from(parent.context).inflate(CreditCardItemViewHolder.LAYOUT_ID, parent, false)
+        return CreditCardItemViewHolder(view, interactor, shouldShowCvvSaved)
     }
 
     override fun onBindViewHolder(holder: CreditCardItemViewHolder, position: Int) {
@@ -29,10 +32,8 @@ class CreditCardsAdapter(
     }
 
     internal object DiffCallback : DiffUtil.ItemCallback<CreditCard>() {
-        override fun areItemsTheSame(oldItem: CreditCard, newItem: CreditCard) =
-            oldItem.guid == newItem.guid
+        override fun areItemsTheSame(oldItem: CreditCard, newItem: CreditCard) = oldItem.guid == newItem.guid
 
-        override fun areContentsTheSame(oldItem: CreditCard, newItem: CreditCard) =
-            oldItem == newItem
+        override fun areContentsTheSame(oldItem: CreditCard, newItem: CreditCard) = oldItem == newItem
     }
 }

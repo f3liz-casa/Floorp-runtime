@@ -70,6 +70,11 @@
     static android.os.Parcelable$Creator CREATOR;
 }
 
+# Google Play Services FIDO results cross Binder as Parcelables that are looked
+# up by class name when unmarshalled. Obfuscating their names makes the
+# unmarshalling fail, and the WebAuthn calls in WebAuthnTokenManager then hang.
+-keepnames class com.google.android.gms.fido.** implements android.os.Parcelable
+
 # Preserve static fields of inner classes of R classes that might be accessed
 # through introspection.
 
@@ -171,10 +176,15 @@
     @org.mozilla.gecko.annotation.ReflectionTarget <fields>;
 }
 
-# Avoid "Warning: org.yaml.snakeyaml.scanner.ScannerImpl: can't find
-# referenced method 'java.nio.ByteBuffer flip()' in library class
-# java.nio.ByteBuffer".
-# Between Java 1.8 and 1.9, the signature of `flip()` changed, which
-# trips up proguard.
+# Bug 1838031 - Needed for SnakeYAML
+-dontwarn java.beans.BeanInfo
+-dontwarn java.beans.FeatureDescriptor
+-dontwarn java.beans.IntrospectionException
+-dontwarn java.beans.Introspector
+-dontwarn java.beans.PropertyDescriptor
 
--dontwarn org.yaml.snakeyaml.scanner.ScannerImpl
+# SnakeYAML looks up its own package names in static initializers, e.g.
+# TypeDescription.class.getPackage().getName(). Obfuscation moves renamed classes
+# into the root package, where getPackage() returns null, so DebugConfig.fromFile
+# crashes when a test harness provides a config file.
+-keepnames class org.yaml.snakeyaml.**

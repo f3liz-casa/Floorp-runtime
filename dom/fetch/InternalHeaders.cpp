@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -294,9 +292,9 @@ void InternalHeaders::Set(const nsACString& aName, const nsACString& aValue,
   if (firstIndex < INT32_MAX) {
     Entry* entry = mList.InsertElementAt(firstIndex);
     entry->mName = aName;
-    entry->mValue = trimValue;
+    entry->mValue = std::move(trimValue);
   } else {
-    mList.AppendElement(Entry(aName, trimValue));
+    mList.AppendElement(Entry(aName, std::move(trimValue)));
   }
 
   // Step 8
@@ -564,11 +562,34 @@ void InternalHeaders::GetEntries(
 
 void InternalHeaders::GetUnsafeHeaders(nsTArray<nsCString>& aNames) const {
   MOZ_ASSERT(aNames.IsEmpty());
-  for (uint32_t i = 0; i < mList.Length(); ++i) {
-    const Entry& header = mList[i];
+
+  // https://fetch.spec.whatwg.org/#cors-unsafe-request-header-names
+  AutoTArray<nsCString, 5> unsafeNames;
+  AutoTArray<nsCString, 5> potentiallyUnsafeNames;
+  size_t safelistValueSize = 0;
+
+  for (const Entry& header : mList) {
     if (!nsContentUtils::IsCORSSafelistedRequestHeader(header.mName,
                                                        header.mValue)) {
-      aNames.AppendElement(header.mName);
+      unsafeNames.AppendElement(header.mName);
+    } else {
+      potentiallyUnsafeNames.AppendElement(header.mName);
+      safelistValueSize += header.mValue.Length();
+    }
+  }
+
+  if (safelistValueSize > 1024) {
+    unsafeNames.AppendElements(std::move(potentiallyUnsafeNames));
+  }
+
+  // Convert header names to a sorted-lowercase set.
+  for (nsCString& name : unsafeNames) {
+    ToLowerCase(name);
+  }
+  unsafeNames.Sort();
+  for (nsCString& name : unsafeNames) {
+    if (aNames.IsEmpty() || aNames.LastElement() != name) {
+      aNames.AppendElement(std::move(name));
     }
   }
 }

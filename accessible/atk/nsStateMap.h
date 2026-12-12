@@ -1,18 +1,19 @@
-/* -*- Mode: C++; tab-width: 2; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
+#ifndef ACCESSIBLE_ATK_NSSTATEMAP_H_
+#define ACCESSIBLE_ATK_NSSTATEMAP_H_
+
 #include <atk/atk.h>
-#include "AccessibleWrap.h"
 
 #include <type_traits>
+
+#include "AccessibleWrap.h"
 
 // clang-format off
 /******************************************************************************
 The following accessible states aren't translated, just ignored:
-  STATE_READONLY:        Supported indirectly via EXT_STATE_EDITABLE
   STATE_HOTTRACKED:      No ATK equivalent.  No known use case.
                          The nsIAccessible state is not currently supported.
   STATE_FLOATING:        No ATK equivalent.  No known use case.
@@ -64,7 +65,7 @@ static const AtkStateMap
   { ATK_STATE_PRESSED,                        kMapDirectly },   // states::PRESSED                 = 1 << 3
   { ATK_STATE_CHECKED,                        kMapDirectly },   // states::CHECKED                 = 1 << 4
   { ATK_STATE_INDETERMINATE,                  kMapDirectly },   // states::MIXED                   = 1 << 5
-  { kNone,                                    kMapDirectly },   // states::READONLY                = 1 << 6
+  { ATK_STATE_READ_ONLY,                      kMapDirectly },   // states::READONLY                = 1 << 6
   { kNone,                                    kMapDirectly },   // states::HOTTRACKED              = 1 << 7
   { ATK_STATE_DEFAULT,                        kMapDirectly },   // states::DEFAULT                 = 1 << 8
   { ATK_STATE_EXPANDED,                       kMapDirectly },   // states::EXPANDED                = 1 << 9
@@ -110,8 +111,10 @@ static const AtkStateMap
                                              // clang-format on
 };
 
-static const auto gAtkStateMapLen = std::extent<decltype(gAtkStateMap)>::value;
+static const auto gAtkStateMapLen = std::extent_v<decltype(gAtkStateMap)>;
 
 static_assert(((uint64_t)0x1) << (gAtkStateMapLen - 1) ==
                   mozilla::a11y::states::LAST_ENTRY,
               "ATK states map is out of sync with internal states");
+
+#endif  // ACCESSIBLE_ATK_NSSTATEMAP_H_

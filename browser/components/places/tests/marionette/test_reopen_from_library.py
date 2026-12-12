@@ -10,26 +10,26 @@ from marionette_harness import MarionetteTestCase, WindowManagerMixin
 
 class TestReopenFromLibrary(WindowManagerMixin, MarionetteTestCase):
     def setUp(self):
-        super(TestReopenFromLibrary, self).setUp()
+        super().setUp()
 
         self.original_showForNewBookmarks_pref = self.marionette.get_pref(
             "browser.bookmarks.editDialog.showForNewBookmarks"
         )
-        self.original_loadBookmarksInTabs_pref = self.marionette.get_pref(
-            "browser.tabs.loadBookmarksInTabs"
+        self.original_loadUILinkInTab_pref = self.marionette.get_pref(
+            "browser.tabs.loadUILinkInTab"
         )
 
         self.marionette.set_pref(
             "browser.bookmarks.editDialog.showForNewBookmarks", False
         )
-        self.marionette.set_pref("browser.tabs.loadBookmarksInTabs", True)
+        self.marionette.set_pref("browser.tabs.loadUILinkInTab", True)
 
     def tearDown(self):
         self.close_all_windows()
 
         self.marionette.restart(in_app=False, clean=True)
 
-        super(TestReopenFromLibrary, self).tearDown()
+        super().tearDown()
 
     def test_open_bookmark_from_library_with_no_browser_window_open(self):
         bookmark_url = self.marionette.absolute_url("empty.html")

@@ -12,7 +12,7 @@
          locationspecific="true"
          orient="vertical">
     <html:div role="document"
-              aria-labelledby="select-translations-panel-header select-translations-panel-beta-icon-wrapper"
+              aria-labelledby="select-translations-panel-header"
               aria-describedby="select-translations-panel-settings-button">
       <hbox id="select-translations-panel-header-row"
             class="panel-header select-translations-panel-content">
@@ -20,14 +20,6 @@
           <html:span id="select-translations-panel-header" data-l10n-id="select-translations-panel-header">
           </html:span>
         </html:h1>
-        <hbox id="select-translations-panel-beta-icon-wrapper"
-              class="translations-panel-beta"
-              role="image"
-              aria-label="Beta">
-          <image id="select-translations-panel-beta-icon"
-                 class="translations-panel-beta-icon">
-          </image>
-        </hbox>
         <toolbarbutton id="select-translations-panel-settings-button"
                        class="panel-info-button translations-panel-settings-gear-icon"
                        data-l10n-id="translations-panel-settings-button"
@@ -49,7 +41,7 @@
           <html:moz-message-bar id="select-translations-panel-unsupported-language-message-bar"
                                 type="info"
                                 class="select-translations-panel-message-bar"
-                                data-l10n-id="select-translations-panel-unsupported-language-message-unknown">
+                                data-l10n-id="select-translations-panel-unsupported-language-message-unknown-2">
           </html:moz-message-bar>
         </vbox>
         <vbox class="select-translations-panel-content">
@@ -129,45 +121,46 @@
       </html:div>
       <html:div id="select-translations-panel-footer"
                 class="panel-footer">
-        <button id="select-translations-panel-copy-button"
-                class="footer-button select-translations-panel-copy-button"
-                data-l10n-id="select-translations-panel-copy-button">
-        </button>
+        <html:moz-button
+          id="select-translations-panel-copy-button"
+          class="select-translations-panel-copy-button"
+          iconsrc="chrome://global/skin/icons/edit-copy.svg"
+          data-l10n-id="select-translations-panel-copy-button"
+        ></html:moz-button>
         <html:moz-button-group id="select-translations-panel-footer-button-group"
                                class="translations-panel-button-group">
-          <button id="select-translations-panel-cancel-button"
-                  class="footer-button"
-                  hidden="true"
-                  data-l10n-id="select-translations-panel-cancel-button">
-          </button>
-          <button id="select-translations-panel-done-button-secondary"
-                  hidden="true"
-                  class="footer-button"
-                  data-l10n-id="select-translations-panel-done-button">
-          </button>
-          <button id="select-translations-panel-translate-full-page-button"
-                  class="footer-button"
-                  data-l10n-id="select-translations-panel-translate-full-page-button">
-          </button>
-          <button id="select-translations-panel-done-button-primary"
-                  class="footer-button"
-                  data-l10n-id="select-translations-panel-done-button"
-                  default="true">
-          </button>
-          <button id="select-translations-panel-translate-button"
-                  class="footer-button"
-                  data-l10n-id="select-translations-panel-translate-button"
-                  hidden="true"
-                  default="true"
-                  disabled="true">
-          </button>
-          <button id="select-translations-panel-try-again-button"
-                  class="footer-button"
-                  data-l10n-id="select-translations-panel-try-again-button"
-                  aria-describedby="select-translations-panel-translation-failure-message-bar"
-                  hidden="true"
-                  default="true">
-          </button>
+          <html:moz-button
+            id="select-translations-panel-cancel-button"
+            data-l10n-id="select-translations-panel-cancel-button"
+            hidden="true"
+          ></html:moz-button>
+          <html:moz-button
+            id="select-translations-panel-done-button-secondary"
+            data-l10n-id="select-translations-panel-done-button"
+            hidden="true"
+          ></html:moz-button>
+          <html:moz-button
+            id="select-translations-panel-translate-full-page-button"
+            data-l10n-id="select-translations-panel-translate-full-page-button"
+          ></html:moz-button>
+          <html:moz-button
+            id="select-translations-panel-done-button-primary"
+            type="primary"
+            data-l10n-id="select-translations-panel-done-button"
+          ></html:moz-button>
+          <html:moz-button
+            id="select-translations-panel-translate-button"
+            type="primary"
+            data-l10n-id="select-translations-panel-translate-button"
+            hidden="true"
+            disabled="true"
+          ></html:moz-button>
+          <html:moz-button
+            id="select-translations-panel-try-again-button"
+            type="primary"
+            data-l10n-id="select-translations-panel-try-again-button"
+            hidden="true"
+          ></html:moz-button>
         </html:moz-button-group>
       </html:div>
     </html:div>

@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -36,6 +34,7 @@ bool KeyAlgorithmProxy::WriteStructuredClone(
     case EC:
       return StructuredCloneHolder::WriteString(aWriter, mEc.mNamedCurve);
     case OKP:
+    case MLKEM:
       return true;
   }
 
@@ -111,6 +110,12 @@ bool KeyAlgorithmProxy::ReadStructuredClone(JSStructuredCloneReader* aReader) {
     case OKP: {
       mType = OKP;
       mEd.mName = mName;
+      return true;
+    }
+
+    case MLKEM: {
+      mType = MLKEM;
+      mMlKem.mName = mName;
       return true;
     }
   }
@@ -238,6 +243,10 @@ nsString KeyAlgorithmProxy::JwkAlg() const {
 
   if (mName.EqualsLiteral(WEBCRYPTO_ALG_ED25519)) {
     return NS_LITERAL_STRING_FROM_CSTRING(JWK_ALG_ED25519);
+  }
+
+  if (IsMLKEMAlgorithm(mName)) {
+    return mName;
   }
 
   return nsString();

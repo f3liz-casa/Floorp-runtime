@@ -1,28 +1,28 @@
-/* vim: se cin sw=2 ts=2 et filetype=javascript :
- * This Source Code Form is subject to the terms of the Mozilla Public
+/* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
+import { AppConstants } from "resource://gre/modules/AppConstants.sys.mjs";
 import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 
-const kTaskbarTabsWindowFeatures =
-  "titlebar,close,toolbar,location,personalbar=no,status,menubar=no,resizable,minimizable,scrollbars";
+const kTaskbarTabsWindowFeatures = "titlebar,toolbar,resizable";
 
 let lazy = {};
 
 ChromeUtils.defineESModuleGetters(lazy, {
   BrowserWindowTracker: "resource:///modules/BrowserWindowTracker.sys.mjs",
-  TaskbarTabsUtils: "resource:///modules/taskbartabs/TaskbarTabsUtils.sys.mjs",
+  TaskbarTabsUtils:
+    "moz-src:///browser/components/taskbartabs/TaskbarTabsUtils.sys.mjs",
 });
 
 XPCOMUtils.defineLazyServiceGetters(lazy, {
-  WindowsUIUtils: ["@mozilla.org/windows-ui-utils;1", "nsIWindowsUIUtils"],
-  WinTaskbar: ["@mozilla.org/windows-taskbar;1", "nsIWinTaskbar"],
+  WindowsUIUtils: ["@mozilla.org/windows-ui-utils;1", Ci.nsIWindowsUIUtils],
+  WinTaskbar: ["@mozilla.org/windows-taskbar;1", Ci.nsIWinTaskbar],
 });
 
 ChromeUtils.defineLazyGetter(lazy, "logConsole", () => {
   return console.createInstance({
-    prefix: "TaskbarTabs",
+    logModule: "TaskbarTabs",
     maxLogLevel: "Warn",
   });
 });
@@ -36,16 +36,22 @@ export class TaskbarTabsWindowManager {
   #openWindows = new Map();
   // Map from the tab browser permanent key to originating window ID.
   #tabOriginMap = new WeakMap();
+  // Whether existing windows are being raised before opening a new window for
+  // the same Taskbar Tab. Their focus doesn't count towards usage time.
+  #isRaisingWindows = false;
 
   /**
    * Moves an existing browser tab into a Taskbar Tab.
    *
    * @param {TaskbarTab} aTaskbarTab - The Taskbar Tab to replace the window with.
    * @param {MozTabbrowserTab} aTab - The tab to adopt as a Taskbar Tab.
+   * @param {imgIContainer} aIcon - Additional information for the window.
    * @returns {Promise<DOMWindow>} The newly created Taskbar Tab window.
    */
-  async replaceTabWithWindow(aTaskbarTab, aTab) {
-    let originWindow = aTab.ownerGlobal;
+  async replaceTabWithWindow(aTaskbarTab, aTab, aIcon) {
+    let originWindow = aTab.documentGlobal;
+
+    Glean.webApp.moveToTaskbar.record({});
 
     // Save the parent window of this tab, so we can revert back if needed.
     let tabId = getTabId(aTab);
@@ -55,22 +61,29 @@ export class TaskbarTabsWindowManager {
       Ci.nsIWritablePropertyBag2
     );
     extraOptions.setPropertyAsAString("taskbartab", aTaskbarTab.id);
+    if (AppConstants.platform === "linux") {
+      extraOptions.setPropertyAsAString(
+        "taskbartabclass",
+        getLinuxWindowClass(aTaskbarTab)
+      );
+    }
 
     let args = Cc["@mozilla.org/array;1"].createInstance(Ci.nsIMutableArray);
     args.appendElement(aTab);
     args.appendElement(extraOptions);
 
     this.#tabOriginMap.set(tabId, windowId);
-    return await this.#openWindow(aTaskbarTab, args);
+    return await this.#openWindow(aTaskbarTab, args, aIcon);
   }
 
   /**
    * Opens a new Taskbar Tab Window.
    *
    * @param {TaskbarTab} aTaskbarTab - The Taskbar Tab to open.
+   * @param {imgIContainer} aIcon - Additional options for the window.
    * @returns {Promise<DOMWindow>} The newly-created Taskbar Tab window.
    */
-  async openWindow(aTaskbarTab) {
+  async openWindow(aTaskbarTab, aIcon) {
     let url = Cc["@mozilla.org/supports-string;1"].createInstance(
       Ci.nsISupportsString
     );
@@ -80,6 +93,12 @@ export class TaskbarTabsWindowManager {
       Ci.nsIWritablePropertyBag2
     );
     extraOptions.setPropertyAsAString("taskbartab", aTaskbarTab.id);
+    if (AppConstants.platform === "linux") {
+      extraOptions.setPropertyAsAString(
+        "taskbartabclass",
+        getLinuxWindowClass(aTaskbarTab)
+      );
+    }
 
     let userContextId = Cc["@mozilla.org/supports-PRUint32;1"].createInstance(
       Ci.nsISupportsPRUint32
@@ -97,7 +116,35 @@ export class TaskbarTabsWindowManager {
     args.appendElement(null);
     args.appendElement(Services.scriptSecurityManager.getSystemPrincipal());
 
-    return await this.#openWindow(aTaskbarTab, args);
+    // Linux window managers only allow a single window to be activated per
+    // user interaction, so the existing windows can't be raised there.
+    if (AppConstants.platform === "win") {
+      this.#focusWindowsForTaskbarTab(aTaskbarTab);
+    }
+    return await this.#openWindow(aTaskbarTab, args, aIcon);
+  }
+
+  /**
+   * Raises the windows already open for a Taskbar Tab, keeping their order, so
+   * that a new window opened afterwards ends up on top of them.
+   *
+   * @param {TaskbarTab} aTaskbarTab - The Taskbar Tab whose windows to raise.
+   */
+  #focusWindowsForTaskbarTab(aTaskbarTab) {
+    let existingWindows = this.getWindowsForId(aTaskbarTab.id).filter(
+      win => !win.isCloaked
+    );
+
+    // Windows activates and focuses each window synchronously within focus().
+    // Raise the least recently used window first to keep their order.
+    this.#isRaisingWindows = true;
+    try {
+      for (let win of existingWindows.reverse()) {
+        win.focus();
+      }
+    } finally {
+      this.#isRaisingWindows = false;
+    }
   }
 
   /**
@@ -105,26 +152,36 @@ export class TaskbarTabsWindowManager {
    *
    * @param {TaskbarTab} aTaskbarTab - The Taskbar Tab associated to the window.
    * @param {nsIMutableArray} aArgs - `args` to pass to the opening window.
+   * @param {imgIContainer} aIcon - Additional options for the new window.
    * @returns {Promise<DOMWindow>} Resolves once window has opened and tab count
    * has been incremented.
    */
-  async #openWindow(aTaskbarTab, aArgs) {
-    let url = Services.io.newURI(aTaskbarTab.startUrl);
-    let imgPromise = lazy.TaskbarTabsUtils.getFavicon(url);
-
+  async #openWindow(aTaskbarTab, aArgs, aIcon) {
     let win = await lazy.BrowserWindowTracker.promiseOpenWindow({
       args: aArgs,
       features: kTaskbarTabsWindowFeatures,
       all: false,
     });
 
-    imgPromise.then(imgContainer =>
-      lazy.WindowsUIUtils.setWindowIcon(win, imgContainer, imgContainer)
-    );
-
     this.#trackWindow(aTaskbarTab.id, win);
 
-    lazy.WinTaskbar.setGroupIdForWindow(win, aTaskbarTab.id);
+    if (AppConstants.platform === "win") {
+      lazy.WindowsUIUtils.setWindowIcon(win, aIcon, aIcon);
+
+      // If on MSIX, we need to match the system's expectations.
+      let pfn = Services.sysinfo.getProperty("winPackageFamilyName");
+      if (pfn) {
+        lazy.WinTaskbar.setGroupIdForWindow(
+          win,
+          // This is based on the tile ID set when we create the secondary tile
+          // in TaskbarTabsPinMsix.sys.mjs.
+          `${pfn}!App:taskbartab-${aTaskbarTab.id}`
+        );
+      } else {
+        // If on non-MSIX, use the AUMID of the shortcut (which is just the ID).
+        lazy.WinTaskbar.setGroupIdForWindow(win, aTaskbarTab.id);
+      }
+    }
 
     this.#attachWindowFocusTelemetry(win);
     Glean.webApp.activate.record({});
@@ -182,11 +239,11 @@ export class TaskbarTabsWindowManager {
   #attachWindowFocusTelemetry(aWindow) {
     let timerId = null;
 
-    function focused() {
-      if (timerId == null) {
+    const focused = () => {
+      if (timerId == null && !this.#isRaisingWindows) {
         timerId = Glean.webApp.usageTime.start();
       }
-    }
+    };
 
     function blur() {
       if (timerId != null) {
@@ -296,6 +353,24 @@ export class TaskbarTabsWindowManager {
   }
 
   /**
+   * Returns the windows associated to a Taskbar Tab, most recently used first,
+   * with minimized windows last.
+   *
+   * @param {string} aId - The Taskbar Tab ID.
+   * @returns {DOMWindow[]} The windows associated to the Taskbar Tab ID.
+   */
+  getWindowsForId(aId) {
+    let openWindows = this.#openWindows.get(aId);
+    if (!openWindows) {
+      return [];
+    }
+
+    return lazy.BrowserWindowTracker.getOrderedWindows().filter(
+      win => !win.closed && openWindows.has(getWindowId(win))
+    );
+  }
+
+  /**
    * Utility function to mock `nsIWindowsUIUtils`.
    *
    * @param {nsIWindowsUIUtils} mock - A mock of nsIWindowsUIUtils.
@@ -336,4 +411,15 @@ function getTabId(aTab) {
  */
 function getWindowId(aWindow) {
   return aWindow.docShell.outerWindowID;
+}
+
+function getLinuxWindowClass(aTaskbarTab) {
+  if (aTaskbarTab.shortcutRelativePath) {
+    // Use the existing desktop entry, removing the .desktop extension and any earlier subdirectories.
+    let subdir = aTaskbarTab.shortcutRelativePath.split("/");
+    return subdir[subdir.length - 1].replace(/\.desktop$/, "");
+  }
+
+  // It hasn't been saved yet, use the name that will be used.
+  return lazy.TaskbarTabsUtils._determineNewDesktopEntryName(aTaskbarTab.id);
 }

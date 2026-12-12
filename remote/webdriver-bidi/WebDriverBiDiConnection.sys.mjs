@@ -123,7 +123,7 @@ export class WebDriverBiDiConnection extends WebSocketConnection {
   sendEvent(method, params) {
     this.send({ type: "event", method, params });
 
-    if (Services.profiler?.IsActive()) {
+    if (Services.profiler.IsActive()) {
       ChromeUtils.addProfilerMarker(
         "BiDi: Event",
         { category: "Remote-Protocol" },
@@ -178,7 +178,9 @@ export class WebDriverBiDiConnection extends WebSocketConnection {
     super.onPacket(packet);
 
     const { id, method, params } = packet;
-    const startTime = Cu.now();
+
+    let errorMessage = "";
+    const startTime = ChromeUtils.now();
 
     try {
       // First check for mandatory field in the command packet
@@ -202,6 +204,11 @@ export class WebDriverBiDiConnection extends WebSocketConnection {
       // Handle static commands first
       if (module === "session" && command === "new") {
         const processedCapabilities = lazy.processCapabilities(params);
+        if (processedCapabilities === null) {
+          throw new lazy.error.SessionNotCreatedError(
+            "No matching capabilities found"
+          );
+        }
 
         result = await lazy.RemoteAgent.webDriverBiDi.createSession(
           processedCapabilities,
@@ -256,14 +263,15 @@ export class WebDriverBiDiConnection extends WebSocketConnection {
         Services.obs.removeObserver(this, "quit-application-requested");
       }
     } catch (e) {
+      errorMessage = ` - Error: ${e.message}`;
       this.sendError(id, e);
     }
 
-    if (Services.profiler?.IsActive()) {
+    if (Services.profiler.IsActive()) {
       ChromeUtils.addProfilerMarker(
         "BiDi: Command",
         { startTime, category: "Remote-Protocol" },
-        `${method} (${id})`
+        `${method} (${id})${errorMessage}`
       );
     }
   }

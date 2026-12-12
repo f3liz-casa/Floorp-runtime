@@ -7,6 +7,10 @@
 /* import-globals-from ../../mochitest/attributes.js */
 loadScripts({ name: "attributes.js", dir: MOCHITESTS_DIR });
 
+// This file has a lot of tests and may fail in the slower environments (such as
+// test-verify).
+requestLongerTimeout(2);
+
 /**
  * Default textbox accessible attributes.
  */
@@ -147,7 +151,7 @@ addAccessibleTask(
 <textarea id="textarea"></textarea>
   `,
   async function (browser, docAcc) {
-    testAttrs(docAcc, { tag: "body" }, true);
+    testAttrs(docAcc, { tag: "html" }, true);
     const p = findAccessibleChildByID(docAcc, "p");
     testAttrs(p, { tag: "p" }, true);
     const textLeaf = p.firstChild;
@@ -336,6 +340,10 @@ addAccessibleTask(
 </div>
 <div id="foo" aria-foo="bar">foo</div>
 <div id="mutate" aria-current="true">mutate</div>
+<div id="roledesc" role="button" aria-roledescription="slide" aria-brailleroledescription="sld">roledesc</div>
+<div id="roledescEmpty" role="button" aria-roledescription="" aria-brailleroledescription="">roledescEmpty</div>
+<div id="roledescGeneric" role="region" aria-roledescription="slide" aria-brailleroledescription="sld">roledescGeneric</div>
+<div id="roledescEpub" role="doc-abstract" aria-roledescription="epub abstract" aria-brailleroledescription="epub abstract">roledescGeneric</div>
   `,
   async function (browser, docAcc) {
     const currentTrue = findAccessibleChildByID(docAcc, "currentTrue");
@@ -408,6 +416,66 @@ addAccessibleTask(
     });
     await changed;
     testAttrs(mutate, { current: "page" }, true);
+
+    const roledesc = findAccessibleChildByID(docAcc, "roledesc");
+    testAttrs(
+      roledesc,
+      { roledescription: "slide", brailleroledescription: "sld" },
+      true
+    );
+
+    const roledescEmpty = findAccessibleChildByID(docAcc, "roledescEmpty");
+    testAbsentAttrs(roledescEmpty, {
+      roledescription: "",
+      brailleroledescription: "",
+    });
+
+    // Role descriptions are not exposed on generic accessibles.
+    const roledescGeneric = findAccessibleChildByID(docAcc, "roledescGeneric");
+    testAbsentAttrs(roledescGeneric, {
+      roledescription: "",
+      brailleroledescription: "",
+    });
+
+    // If the accessible gets a name it stops being generic and exposes the attribute.
+    changed = waitForEvent(EVENT_NAME_CHANGE, roledescGeneric);
+    await invokeContentTask(browser, [], () => {
+      content.document
+        .getElementById("roledescGeneric")
+        .setAttribute("aria-label", "Welcome");
+    });
+    await changed;
+
+    info("roledesc: Setting aria-roledescription to empty string");
+    changed = waitForEvent(EVENT_OBJECT_ATTRIBUTE_CHANGED, roledesc);
+    await invokeContentTask(browser, [], () => {
+      content.document
+        .getElementById("roledesc")
+        .setAttribute("aria-roledescription", " ");
+    });
+    await changed;
+    testAbsentAttrs(roledesc, { roledescription: "" });
+    testAttrs(roledesc, { brailleroledescription: "sld" }, true);
+
+    info("roledesc: Setting aria-roledescription to non-empty string");
+    changed = waitForEvent(EVENT_OBJECT_ATTRIBUTE_CHANGED, roledesc);
+    await invokeContentTask(browser, [], () => {
+      content.document
+        .getElementById("roledesc")
+        .setAttribute("aria-roledescription", "card");
+    });
+    await changed;
+    testAttrs(roledesc, { roledescription: "card" }, true);
+
+    const roledescEpub = findAccessibleChildByID(docAcc, "roledescEpub");
+    testAttrs(
+      roledescEpub,
+      {
+        roledescription: "epub abstract",
+        brailleroledescription: "epub abstract",
+      },
+      true
+    );
   },
   { chrome: true, topLevel: true, iframe: true, remoteIframe: true }
 );
@@ -427,6 +495,12 @@ addAccessibleTask(
 <article id="markup">markup</article>
 <article id="markupWithRole" role="banner">markupWithRole</article>
 <article id="markupWithEmptyRole" role="">markupWithEmptyRole</article>
+<em id="emphasisMarkup">emphasisMarkup</em>
+<em id="emphasisMarkupWithRole" role="note">emphasisMarkupWithRole</em>
+<em id="emphasisMarkupWithEmptyRole" role="">emphasisMarkupWithEmptyRole</em>
+<strong id="strongMarkup">strongMarkup</strong>
+<strong id="strongMarkupWithRole" role="note">strongMarkupWithRole</strong>
+<strong id="strongMarkupWithEmptyRole" role="">strongMarkupWithEmptyRole</strong>
   `,
   async function (browser, docAcc) {
     const knownRole = findAccessibleChildByID(docAcc, "knownRole");
@@ -458,6 +532,30 @@ addAccessibleTask(
       "markupWithEmptyRole"
     );
     testAttrs(markupWithEmptyRole, { "xml-roles": "article" }, true);
+    const emphasis = findAccessibleChildByID(docAcc, "emphasisMarkup");
+    testAttrs(emphasis, { "xml-roles": "emphasis" }, true);
+    const emphasisWithRole = findAccessibleChildByID(
+      docAcc,
+      "emphasisMarkupWithRole"
+    );
+    testAttrs(emphasisWithRole, { "xml-roles": "note" }, true);
+    const emphasisWithEmptyRole = findAccessibleChildByID(
+      docAcc,
+      "emphasisMarkupWithEmptyRole"
+    );
+    testAttrs(emphasisWithEmptyRole, { "xml-roles": "emphasis" }, true);
+    const strong = findAccessibleChildByID(docAcc, "strongMarkup");
+    testAttrs(strong, { "xml-roles": "strong" }, true);
+    const strongWithRole = findAccessibleChildByID(
+      docAcc,
+      "strongMarkupWithRole"
+    );
+    testAttrs(strongWithRole, { "xml-roles": "note" }, true);
+    const strongWithEmptyRole = findAccessibleChildByID(
+      docAcc,
+      "strongMarkupWithEmptyRole"
+    );
+    testAttrs(strongWithEmptyRole, { "xml-roles": "strong" }, true);
   },
   { chrome: true, topLevel: true, iframe: true, remoteIframe: true }
 );
@@ -540,26 +638,6 @@ addAccessibleTask(
     testAttrs(withId, { id: "withId" }, true);
     const noId = findAccessibleChildByID(docAcc, "noIdParent").firstChild;
     testAbsentAttrs(noId, { id: "" });
-  },
-  { chrome: true, topLevel: true, iframe: true, remoteIframe: true }
-);
-
-/**
- * Test the valuetext attribute.
- */
-addAccessibleTask(
-  `
-<div id="valuenow" role="slider" aria-valuenow="1"></div>
-<div id="valuetext" role="slider" aria-valuetext="text"></div>
-<div id="noValue" role="button"></div>
-  `,
-  async function (browser, docAcc) {
-    const valuenow = findAccessibleChildByID(docAcc, "valuenow");
-    testAttrs(valuenow, { valuetext: "1" }, true);
-    const valuetext = findAccessibleChildByID(docAcc, "valuetext");
-    testAttrs(valuetext, { valuetext: "text" }, true);
-    const noValue = findAccessibleChildByID(docAcc, "noValue");
-    testAbsentAttrs(noValue, { valuetext: "valuetext" });
   },
   { chrome: true, topLevel: true, iframe: true, remoteIframe: true }
 );
@@ -758,6 +836,87 @@ addAccessibleTask(
     });
     popover = (await shown).accessible;
     testAttrs(popover, { ispopup: "manual" }, true);
+  },
+  { chrome: true, topLevel: true }
+);
+
+/**
+ * Test has-actions attribute.
+ */
+addAccessibleTask(
+  `<dialog aria-actions="btn" id="dlg" open>
+      Hello
+      <button id="btn">Close</button>
+      <button id="btn-hidden" hidden>Pin</button>
+    </dialog>`,
+  async function testHasActionsAttribute(browser, docAcc) {
+    function getDlgHasActions() {
+      try {
+        return dlg.attributes.getStringProperty("has-actions");
+      } catch (e) {
+        return null;
+      }
+    }
+
+    const dlg = findAccessibleChildByID(docAcc, "dlg");
+    is(getDlgHasActions(), "true", "dlg has-actions attribute is true");
+
+    // Removing the 'aria-actions' attribute from the element
+    // should remove the 'has-actions' attribute from the accessible.
+    let changed = waitForEvent(EVENT_OBJECT_ATTRIBUTE_CHANGED, "dlg");
+    await invokeSetAttribute(browser, "dlg", "aria-actions");
+    await changed;
+    await untilCacheIs(
+      getDlgHasActions,
+      null,
+      "dlg has-actions attribute removed"
+    );
+
+    // Setting the 'aria-actions' attribute to an empty string
+    // should make the 'has-actions' accessible attribute true.
+    changed = waitForEvent(EVENT_OBJECT_ATTRIBUTE_CHANGED, "dlg");
+    await invokeSetAttribute(browser, "dlg", "aria-actions", "");
+    await changed;
+    await untilCacheIs(
+      getDlgHasActions,
+      "true",
+      "dlg has-actions attribute re-added"
+    );
+
+    // Remove again to set up for next test
+    await invokeSetAttribute(browser, "dlg", "aria-actions");
+    await untilCacheIs(
+      getDlgHasActions,
+      null,
+      "dlg has-actions attribute removed again"
+    );
+
+    // Setting the 'aria-actions' attribute to a hidden target
+    // should still make 'has-actions' true
+    changed = waitForEvent(EVENT_OBJECT_ATTRIBUTE_CHANGED, "dlg");
+    await invokeSetAttribute(browser, "dlg", "aria-actions", "btn-hidden");
+    await changed;
+    await untilCacheIs(
+      getDlgHasActions,
+      "true",
+      "dlg has-actions attribute re-added with hidden target"
+    );
+  },
+  { chrome: true, topLevel: true }
+);
+
+// Test that a native modal dialog doesn't expose a "modal" object attribute.
+// We expose the modal state instead, which is tested elsewhere.
+addAccessibleTask(
+  `<dialog id="modal_dialog"></dialog>`,
+  async function testModalDialogNoAttr(browser, _docAcc) {
+    info("Showing modal dialog");
+    let shown = waitForEvent(EVENT_SHOW, "modal_dialog");
+    await invokeContentTask(browser, [], () => {
+      content.document.getElementById("modal_dialog").showModal();
+    });
+    const modal = (await shown).accessible;
+    testAbsentAttrs(modal, { modal: "true" });
   },
   { chrome: true, topLevel: true }
 );

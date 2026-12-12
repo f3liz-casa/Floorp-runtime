@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-const PREF_LOAD_BOOKMARKS_IN_TABS = "browser.tabs.loadBookmarksInTabs";
+const PREF_LOAD_UI_LINK_IN_TAB = "browser.tabs.loadUILinkInTab";
 const EXAMPLE_PAGE = "https://example.com/";
 const TEST_PAGES = [
   "about:mozilla",
@@ -11,35 +11,6 @@ const TEST_PAGES = [
 ];
 
 var gBookmarkElements = [];
-
-function waitForBookmarkElements(expectedCount) {
-  let container = document.getElementById("PlacesToolbarItems");
-  if (container.childElementCount == expectedCount) {
-    return Promise.resolve();
-  }
-  return new Promise(resolve => {
-    info("Waiting for bookmarks");
-    let mut = new MutationObserver(() => {
-      info("Elements appeared");
-      if (container.childElementCount == expectedCount) {
-        resolve();
-        mut.disconnect();
-      }
-    });
-
-    mut.observe(container, { childList: true });
-  });
-}
-
-function getToolbarNodeForItemGuid(aItemGuid) {
-  var children = document.getElementById("PlacesToolbarItems").children;
-  for (let child of children) {
-    if (aItemGuid == child._placesNode.bookmarkGuid) {
-      return child;
-    }
-  }
-  return null;
-}
 
 function waitForLoad(browser, url) {
   return BrowserTestUtils.browserLoaded(browser, false, url);
@@ -83,7 +54,7 @@ add_setup(async function () {
     await promiseSetToolbarVisibility(toolbar, true);
   }
 
-  await waitForBookmarkElements(TEST_PAGES.length);
+  await waitForBookmarksToolbarElements(TEST_PAGES.length);
   for (let bookmark of bookmarks) {
     let element = getToolbarNodeForItemGuid(bookmark.guid);
     Assert.notEqual(element, null, "Found node on toolbar");
@@ -149,7 +120,7 @@ add_task(async function middleclick() {
 
 add_task(async function clickWithPrefSet() {
   await SpecialPowers.pushPrefEnv({
-    set: [[PREF_LOAD_BOOKMARKS_IN_TABS, true]],
+    set: [[PREF_LOAD_UI_LINK_IN_TAB, true]],
   });
 
   let promise = waitForNewTab(TEST_PAGES[0], false);
@@ -158,7 +129,7 @@ add_task(async function clickWithPrefSet() {
   });
   await promise;
 
-  // With loadBookmarksInTabs, reuse current tab if blank
+  // With loadUILinkInTab, reuse current tab if blank
   for (let button of [0, 1]) {
     await BrowserTestUtils.withNewTab({ gBrowser }, async () => {
       promise = waitForLoad(gBrowser.selectedBrowser, TEST_PAGES[1]);
@@ -174,7 +145,7 @@ add_task(async function clickWithPrefSet() {
 
 add_task(async function openInSameTabWithPrefSet() {
   await SpecialPowers.pushPrefEnv({
-    set: [[PREF_LOAD_BOOKMARKS_IN_TABS, true]],
+    set: [[PREF_LOAD_UI_LINK_IN_TAB, true]],
   });
 
   let placesContext = document.getElementById("placesContext");
@@ -202,7 +173,7 @@ add_task(async function openInSameTabWithPrefSet() {
 // enabled state of the menuitems is updated properly.
 add_task(async function quickContextMenu() {
   await SpecialPowers.pushPrefEnv({
-    set: [[PREF_LOAD_BOOKMARKS_IN_TABS, true]],
+    set: [[PREF_LOAD_UI_LINK_IN_TAB, true]],
   });
 
   let tabPromise = BrowserTestUtils.waitForNewTab(gBrowser, TEST_PAGES[0]);

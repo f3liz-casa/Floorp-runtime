@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 2; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set sw=2 ts=2 et tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -21,12 +19,11 @@
 #include "mozilla/SchedulerGroup.h"
 #include "mozilla/ScopeExit.h"
 #include "mozilla/Services.h"
+#include "mozilla/StaticPrefs_dom.h"
 #include "mozilla/StaticPrefs_html5.h"
 #include "mozilla/StaticPrefs_network.h"
 #include "mozilla/TextUtils.h"
-#include "mozilla/glean/NetwerkMetrics.h"
 
-#include "mozilla/Unused.h"
 #include "mozilla/dom/BindingDeclarations.h"
 #include "mozilla/dom/BrowsingContext.h"
 #include "mozilla/dom/DebuggerUtilsBinding.h"
@@ -48,7 +45,6 @@
 #include "nsIChannel.h"
 #include "nsIContentSink.h"
 #include "nsID.h"
-#include "nsIDTD.h"
 #include "nsIDocShell.h"
 #include "nsIHttpChannel.h"
 #include "nsIInputStream.h"
@@ -114,11 +110,24 @@ NS_IMPL_CYCLE_COLLECTION_CLASS(nsHtml5StreamParser)
 
 NS_IMPL_CYCLE_COLLECTION_UNLINK_BEGIN(nsHtml5StreamParser)
   tmp->DropTimer();
+  tmp->Terminate();
   NS_IMPL_CYCLE_COLLECTION_UNLINK(mRequest)
   NS_IMPL_CYCLE_COLLECTION_UNLINK(mOwner)
-  tmp->mExecutorFlusher = nullptr;
-  tmp->mLoadFlusher = nullptr;
-  tmp->mExecutor = nullptr;
+
+  // At this point, tasks on the parser thread can still
+  // execute. We have a mechanism for making sure that the
+  // stream parser stays alive for long enough. However, the
+  // way tree ops make their way into the executor happens
+  // through non-owning references, so we must not allow
+  // `mExecutor` to be deleted too early.
+  // `mExecutor` itself is a plain pointer, because
+  // `mLoadFlusher`, and `mExecutorFlusher` hold strong
+  // refs. Even though cycle collection traversal goes
+  // through them to discover a cycle, we deliberately
+  // don't set them to `nullptr` here to make sure that
+  // the executor stays around for as long as the stream
+  // parser stays around. We trust the cycle to be broken
+  // at some other edge of the cycle.
 NS_IMPL_CYCLE_COLLECTION_UNLINK_END
 
 NS_IMPL_CYCLE_COLLECTION_TRAVERSE_BEGIN(nsHtml5StreamParser)
@@ -172,7 +181,11 @@ class nsHtml5LoadFlusher : public Runnable {
   explicit nsHtml5LoadFlusher(nsHtml5TreeOpExecutor* aExecutor)
       : Runnable("nsHtml5LoadFlusher"), mExecutor(aExecutor) {}
   NS_IMETHOD Run() override {
-    mExecutor->FlushSpeculativeLoads();
+    // If we're in sync XHR, do nothing. We'll flush the speculative loads
+    // after the flush ends.
+    if (!mExecutor->IsFlushing()) {
+      mExecutor->FlushSpeculativeLoads();
+    }
     return NS_OK;
   }
 };
@@ -233,13 +246,19 @@ nsHtml5StreamParser::nsHtml5StreamParser(nsHtml5TreeOpExecutor* aExecutor,
       mFlushTimerMutex("nsHtml5StreamParser mFlushTimerMutex"),
       mFlushTimerArmed(false),
       mFlushTimerEverFired(false),
-      mMode(aMode) {
+      mMode(aMode),
+      mBrowserIdForDevtools(0),
+      mBrowsingContextIDForDevtools(0) {
   NS_ASSERTION(NS_IsMainThread(), "Wrong thread!");
 #ifdef DEBUG
   mAtomTable.SetPermittedLookupEventTarget(mEventTarget);
 #endif
   mTokenizer->setInterner(&mAtomTable);
   mTokenizer->setEncodingDeclarationHandler(this);
+  if (aMode == NORMAL) {
+    mTokenizer->setProcessingInstructionsEnabled(
+        mozilla::StaticPrefs::dom_template_for_enabled());
+  }
 
   if (aMode == VIEW_SOURCE_HTML || aMode == VIEW_SOURCE_XML) {
     nsHtml5Highlighter* highlighter =
@@ -397,6 +416,8 @@ void nsHtml5StreamParser::SetViewSourceTitle(nsIURI* aURL) {
       uuid.ToProvidedString(buffer);
       mUUIDForDevtools = NS_ConvertASCIItoUTF16(buffer);
     }
+    mBrowserIdForDevtools = browsingContext->BrowserId();
+    mBrowsingContextIDForDevtools = browsingContext->Id();
   }
 
   if (aURL) {
@@ -807,13 +828,16 @@ nsresult nsHtml5StreamParser::SniffStreamBytes(Span<const uint8_t> aFromSegment,
 
 class AddContentRunnable : public Runnable {
  public:
-  AddContentRunnable(const nsAString& aParserID, nsIURI* aURI,
+  AddContentRunnable(const nsAString& aParserID, uint64_t aBrowserId,
+                     uint64_t aBrowsingContextID, nsIURI* aURI,
                      Span<const char16_t> aData, bool aComplete)
       : Runnable("AddContent") {
     nsAutoCString spec;
     aURI->GetSpec(spec);
     mData.mUri.Construct(NS_ConvertUTF8toUTF16(spec));
     mData.mParserID.Construct(aParserID);
+    mData.mBrowserId.Construct(aBrowserId);
+    mData.mBrowsingContextID.Construct(aBrowsingContextID);
     mData.mContents.Construct(aData.Elements(), aData.Length());
     mData.mComplete.Construct(aComplete);
   }
@@ -845,9 +869,10 @@ inline void nsHtml5StreamParser::OnNewContent(Span<const char16_t> aData) {
       // Optimize out the runnable.
       return;
     }
-    NS_DispatchToMainThread(new AddContentRunnable(mUUIDForDevtools,
-                                                   mURIToSendToDevtools, aData,
-                                                   /* aComplete */ false));
+    NS_DispatchToMainThread(new AddContentRunnable(
+        mUUIDForDevtools, mBrowserIdForDevtools, mBrowsingContextIDForDevtools,
+        mURIToSendToDevtools, aData,
+        /* aComplete */ false));
   }
 }
 
@@ -857,9 +882,12 @@ inline void nsHtml5StreamParser::OnContentComplete() {
 #endif
   if (mURIToSendToDevtools) {
     NS_DispatchToMainThread(new AddContentRunnable(
-        mUUIDForDevtools, mURIToSendToDevtools, Span<const char16_t>(),
+        mUUIDForDevtools, mBrowserIdForDevtools, mBrowsingContextIDForDevtools,
+        mURIToSendToDevtools, Span<const char16_t>(),
         /* aComplete */ true));
     mURIToSendToDevtools = nullptr;
+    mBrowserIdForDevtools = 0;
+    mBrowsingContextIDForDevtools = 0;
   }
 }
 
@@ -906,33 +934,32 @@ nsresult nsHtml5StreamParser::WriteStreamBytes(
       (void)totalRead;
       if (!mLookingForMetaCharset && mDecodingLocalFileWithoutTokenizing &&
           mNumBytesBuffered == LOCAL_FILE_UTF_8_BUFFER_SIZE) {
-        MOZ_ASSERT(!mStartedFeedingDetector);
-        for (auto&& buffer : mBufferedBytes) {
-          FeedDetector(buffer);
-        }
-        // If the file is exactly LOCAL_FILE_UTF_8_BUFFER_SIZE bytes long
-        // we end up not considering the EOF. That's not fatal, since we
-        // don't consider the EOF if the file is
-        // LOCAL_FILE_UTF_8_BUFFER_SIZE + 1 bytes long.
-        auto [encoding, source] = GuessEncoding(true);
-        mCharsetSource = source;
-        if (encoding != mEncoding) {
-          mEncoding = encoding;
-          nsresult rv = ReDecodeLocalFile();
-          if (NS_FAILED(rv)) {
-            return rv;
-          }
-        } else {
-          MOZ_ASSERT(mEncoding == UTF_8_ENCODING);
-          nsresult rv = CommitLocalFileToEncoding();
-          if (NS_FAILED(rv)) {
-            return rv;
-          }
-        }
+        return CommitOrReDecodeLocalFile();
       }
       return NS_OK;
     }
   }
+}
+
+[[nodiscard]] nsresult nsHtml5StreamParser::CommitOrReDecodeLocalFile() {
+  MOZ_ASSERT(mDecodingLocalFileWithoutTokenizing && !mLookingForMetaCharset);
+  MOZ_ASSERT(mNumBytesBuffered == LOCAL_FILE_UTF_8_BUFFER_SIZE);
+  MOZ_ASSERT(!mStartedFeedingDetector);
+  for (auto&& buffer : mBufferedBytes) {
+    FeedDetector(buffer);
+  }
+  // If the file is exactly LOCAL_FILE_UTF_8_BUFFER_SIZE bytes long
+  // we end up not considering the EOF. That's not fatal, since we
+  // don't consider the EOF if the file is
+  // LOCAL_FILE_UTF_8_BUFFER_SIZE + 1 bytes long.
+  auto [encoding, source] = GuessEncoding(true);
+  mCharsetSource = source;
+  if (encoding != mEncoding) {
+    mEncoding = encoding;
+    return ReDecodeLocalFile();
+  }
+  MOZ_ASSERT(mEncoding == UTF_8_ENCODING);
+  return CommitLocalFileToEncoding();
 }
 
 [[nodiscard]] nsresult nsHtml5StreamParser::ReDecodeLocalFile() {
@@ -963,9 +990,14 @@ nsresult nsHtml5StreamParser::WriteStreamBytes(
 
   mTreeBuilder->SetDocumentCharset(mEncoding, mCharsetSource, true);
 
-  // Decode again
+  // Decode again. The caller is responsible for tokenizing the
+  // re-decoded data, which allows this to run after the stream
+  // has ended.
   for (auto&& buffer : mBufferedBytes) {
-    DoDataAvailable(buffer);
+    nsresult rv = WriteStreamBytes(buffer);
+    if (NS_FAILED(rv)) {
+      return rv;
+    }
   }
 
   if (mMode == VIEW_SOURCE_HTML) {
@@ -1047,7 +1079,8 @@ nsresult nsHtml5StreamParser::OnStartRequest(nsIRequest* aRequest) {
   auto detectorCreator = MakeScopeExit([&] {
     if ((mForceAutoDetection || mCharsetSource < kCharsetFromParentFrame) ||
         !(mMode == LOAD_AS_DATA || mMode == VIEW_SOURCE_XML)) {
-      mDetector = mozilla::EncodingDetector::Create();
+      mDetector = mozilla::EncodingDetector::Create(mMode == PLAIN_TEXT ||
+                                                    mMode == VIEW_SOURCE_PLAIN);
     }
   });
 
@@ -1184,7 +1217,7 @@ nsresult nsHtml5StreamParser::OnStartRequest(nsIRequest* aRequest) {
   nsCOMPtr<nsIHttpChannel> httpChannel(do_QueryInterface(mRequest, &rv));
   if (NS_SUCCEEDED(rv)) {
     nsAutoCString method;
-    Unused << httpChannel->GetRequestMethod(method);
+    (void)httpChannel->GetRequestMethod(method);
     // XXX does Necko have a way to renavigate POST, etc. without hitting
     // the network?
     if (!method.EqualsLiteral("GET")) {
@@ -1387,14 +1420,10 @@ nsresult nsHtml5StreamParser::OnStopRequest(
   if (mOnStopCalled) {
     // OnStopRequest already executed (probably OMT).
     MOZ_ASSERT(NS_IsMainThread(), "Expected to run on main thread");
-    if (mOnDataFinishedTime) {
-      mOnStopRequestTime = TimeStamp::Now();
-    }
   } else {
     mOnStopCalled = true;
 
     if (MOZ_UNLIKELY(NS_IsMainThread())) {
-      MOZ_ASSERT(mOnDataFinishedTime.IsNull(), "stale mOnDataFinishedTime");
       nsCOMPtr<nsIRunnable> stopper = new nsHtml5RequestStopper(this);
       if (NS_FAILED(
               mEventTarget->Dispatch(stopper, nsIThread::DISPATCH_NORMAL))) {
@@ -1403,7 +1432,6 @@ nsresult nsHtml5StreamParser::OnStopRequest(
     } else {
       if (StaticPrefs::network_send_OnDataFinished_html5parser()) {
         MOZ_ASSERT(IsParserThread(), "Wrong thread!");
-        mOnDataFinishedTime = TimeStamp::Now();
         mozilla::MutexAutoLock autoLock(mTokenizerMutex);
         DoStopRequest();
         PostLoadFlusher();
@@ -1416,21 +1444,6 @@ nsresult nsHtml5StreamParser::OnStopRequest(
         return NS_OK;
       }
     }
-  }
-  if (!mOnStopRequestTime.IsNull() && !mOnDataFinishedTime.IsNull()) {
-    TimeDuration delta = (mOnStopRequestTime - mOnDataFinishedTime);
-    MOZ_ASSERT((delta.ToMilliseconds() >= 0),
-               "OnDataFinished after OnStopRequest");
-    glean::networking::http_content_html5parser_ondatafinished_to_onstop_delay
-        .AccumulateRawDuration(delta);
-    // GLAM EXPERIMENT
-    // This metric is temporary, disabled by default, and will be enabled only
-    // for the purpose of experimenting with client-side sampling of data for
-    // GLAM use. See Bug 1947604 for more information.
-    glean::glam_experiment::
-        http_content_html5parser_ondatafinished_to_onstop_delay
-            .AccumulateRawDuration(delta);
-    // END GLAM EXPERIMENT
   }
   return NS_OK;
 }
@@ -1483,41 +1496,51 @@ void nsHtml5StreamParser::DoDataAvailableBuffer(
     mBufferedBytes.Clear();
     return;
   }
-  CheckedInt<size_t> bufferedPlusLength(aBuffer.Length());
-  bufferedPlusLength += mNumBytesBuffered;
-  if (!bufferedPlusLength.isValid()) {
-    MarkAsBroken(NS_ERROR_OUT_OF_MEMORY);
-    return;
-  }
-  // Ensure that WriteStreamBytes() sees buffers ending
-  // exactly at the two special boundaries.
-  bool metaBoundaryWithinBuffer =
-      mLookingForMetaCharset &&
-      mNumBytesBuffered < UNCONDITIONAL_META_SCAN_BOUNDARY &&
-      bufferedPlusLength.value() > UNCONDITIONAL_META_SCAN_BOUNDARY;
-  bool localFileLimitWithinBuffer =
-      mDecodingLocalFileWithoutTokenizing &&
-      mNumBytesBuffered < LOCAL_FILE_UTF_8_BUFFER_SIZE &&
-      bufferedPlusLength.value() > LOCAL_FILE_UTF_8_BUFFER_SIZE;
-  if (!metaBoundaryWithinBuffer && !localFileLimitWithinBuffer) {
-    // Truncation OK, because we just checked the range.
-    mNumBytesBuffered = bufferedPlusLength.value();
-    mBufferedBytes.AppendElement(std::move(aBuffer));
-    DoDataAvailable(mBufferedBytes.LastElement());
-  } else {
-    MOZ_RELEASE_ASSERT(
-        !(metaBoundaryWithinBuffer && localFileLimitWithinBuffer),
-        "How can Necko give us a buffer this large?");
+  // Ensure that WriteStreamBytes() (called from DoDataAvailable())
+  // sees buffers ending exactly at the two special boundaries. A
+  // single buffer may straddle both, so split repeatedly,
+  // re-evaluating the boundaries against the current state after
+  // each piece.
+  Span<const uint8_t> remaining = aBuffer.AsSpan();
+  for (;;) {
+    CheckedInt<size_t> bufferedPlusLength(remaining.Length());
+    bufferedPlusLength += mNumBytesBuffered;
+    if (!bufferedPlusLength.isValid()) {
+      MarkAsBroken(NS_ERROR_OUT_OF_MEMORY);
+      return;
+    }
+    bool metaBoundaryWithinBuffer =
+        mLookingForMetaCharset &&
+        mNumBytesBuffered < UNCONDITIONAL_META_SCAN_BOUNDARY &&
+        bufferedPlusLength.value() > UNCONDITIONAL_META_SCAN_BOUNDARY;
+    bool localFileLimitWithinBuffer =
+        mDecodingLocalFileWithoutTokenizing &&
+        mNumBytesBuffered < LOCAL_FILE_UTF_8_BUFFER_SIZE &&
+        bufferedPlusLength.value() > LOCAL_FILE_UTF_8_BUFFER_SIZE;
+    if (!metaBoundaryWithinBuffer && !localFileLimitWithinBuffer) {
+      if (remaining.Elements() == aBuffer.Elements()) {
+        mBufferedBytes.AppendElement(std::move(aBuffer));
+      } else {
+        Maybe<Buffer<uint8_t>> maybeTail = Buffer<uint8_t>::CopyFrom(remaining);
+        if (maybeTail.isNothing()) {
+          MarkAsBroken(NS_ERROR_OUT_OF_MEMORY);
+          return;
+        }
+        mBufferedBytes.AppendElement(std::move(*maybeTail));
+      }
+      // Truncation OK, because we just checked the range.
+      mNumBytesBuffered = bufferedPlusLength.value();
+      DoDataAvailable(mBufferedBytes.LastElement());
+      break;
+    }
     size_t boundary = metaBoundaryWithinBuffer
                           ? UNCONDITIONAL_META_SCAN_BOUNDARY
                           : LOCAL_FILE_UTF_8_BUFFER_SIZE;
     // Truncation OK, because the constant is small enough.
     size_t overBoundary = bufferedPlusLength.value() - boundary;
-    MOZ_RELEASE_ASSERT(overBoundary < aBuffer.Length());
-    size_t untilBoundary = aBuffer.Length() - overBoundary;
-    auto span = aBuffer.AsSpan();
-    auto head = span.To(untilBoundary);
-    auto tail = span.From(untilBoundary);
+    MOZ_RELEASE_ASSERT(overBoundary < remaining.Length());
+    size_t untilBoundary = remaining.Length() - overBoundary;
+    Span<const uint8_t> head = remaining.To(untilBoundary);
     MOZ_RELEASE_ASSERT(mNumBytesBuffered + untilBoundary == boundary);
     // The following copies may end up being useless, but optimizing
     // them away would add complexity.
@@ -1531,14 +1554,7 @@ void nsHtml5StreamParser::DoDataAvailableBuffer(
     DoDataAvailable(mBufferedBytes.LastElement());
     // Re-decode may have happened here.
 
-    Maybe<Buffer<uint8_t>> maybeTail = Buffer<uint8_t>::CopyFrom(tail);
-    if (maybeTail.isNothing()) {
-      MarkAsBroken(NS_ERROR_OUT_OF_MEMORY);
-      return;
-    }
-    mNumBytesBuffered += tail.Length();
-    mBufferedBytes.AppendElement(std::move(*maybeTail));
-    DoDataAvailable(mBufferedBytes.LastElement());
+    remaining = remaining.From(untilBoundary);
   }
   // Do this clean-up here to avoid use-after-free when
   // DoDataAvailable is passed a span pointing into an
@@ -1597,7 +1613,7 @@ void nsHtml5StreamParser::DoDataAvailable(Span<const uint8_t> aBuffer) {
         nsHtml5StreamParser::TimerCallback, static_cast<void*>(this),
         mFlushTimerEverFired ? StaticPrefs::html5_flushtimer_initialdelay()
                              : StaticPrefs::html5_flushtimer_subsequentdelay(),
-        nsITimer::TYPE_ONE_SHOT, "nsHtml5StreamParser::DoDataAvailable");
+        nsITimer::TYPE_ONE_SHOT, "nsHtml5StreamParser::DoDataAvailable"_ns);
   }
   mFlushTimerArmed = true;
 }
@@ -1769,8 +1785,7 @@ bool nsHtml5StreamParser::internalEncodingDeclaration(nsHtml5String aEncoding) {
                                             mTokenizer->getLineNumber());
   }
 
-  if (mForceAutoDetection &&
-      (encoding->IsAsciiCompatible() || encoding == ISO_2022_JP_ENCODING)) {
+  if (mForceAutoDetection && encoding->IsAsciiCompatible()) {
     return false;
   }
 
@@ -2163,8 +2178,7 @@ bool nsHtml5StreamParser::ProcessLookingForMetaCharset(bool aEof) {
         encoding = xmldecl_parse(contiguous.begin(), contiguous.length());
       }
       if (encoding) {
-        if (!(mForceAutoDetection && (encoding->IsAsciiCompatible() ||
-                                      encoding == ISO_2022_JP_ENCODING))) {
+        if (!(mForceAutoDetection && encoding->IsAsciiCompatible())) {
           mForceAutoDetection = false;
           mNeedsEncodingSwitchTo = encoding;
           mEncodingSwitchSource = kCharsetFromXmlDeclaration;
@@ -2350,6 +2364,16 @@ bool nsHtml5StreamParser::ProcessLookingForMetaCharset(bool aEof) {
         MarkAsBroken(r.unwrapErr());
         return false;
       }
+    } else if (mNumBytesBuffered == LOCAL_FILE_UTF_8_BUFFER_SIZE) {
+      // WriteStreamBytes() already passed the boundary while
+      // mLookingForMetaCharset was still true.
+      nsresult rv = CommitOrReDecodeLocalFile();
+      if (NS_FAILED(rv)) {
+        MarkAsBroken(rv);
+        return false;
+      }
+      MOZ_ASSERT(!mBufferingBytes);
+      mBufferedBytes.Clear();
     }
   }
   return rewound;
@@ -2538,7 +2562,7 @@ void nsHtml5StreamParser::ParseAvailableData() {
       }
     }
     if (mLookingForMetaCharset) {
-      Unused << ProcessLookingForMetaCharset(false);
+      (void)ProcessLookingForMetaCharset(false);
     }
   }
 }
@@ -2678,7 +2702,7 @@ void nsHtml5StreamParser::ContinueAfterScriptsOrEncodingCommitment(
 
       nsContentUtils::ReportToConsole(
           nsIScriptError::warningFlag, "DOM Events"_ns,
-          mExecutor->GetDocument(), nsContentUtils::eDOM_PROPERTIES,
+          mExecutor->GetDocument(), PropertiesFile::DOM_PROPERTIES,
           "SpeculationFailed2", nsTArray<nsString>(),
           SourceLocation(mExecutor->GetDocument()->GetDocumentURI(),
                          speculation->GetStartLineNumber(),
@@ -2881,6 +2905,6 @@ void nsHtml5StreamParser::MarkAsBroken(nsresult aRv) {
 }
 
 nsresult nsHtml5StreamParser::DispatchToMain(
-    already_AddRefed<nsIRunnable>&& aRunnable) {
+    already_AddRefed<nsIRunnable> aRunnable) {
   return SchedulerGroup::Dispatch(std::move(aRunnable));
 }

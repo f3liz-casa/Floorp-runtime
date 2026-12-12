@@ -3,8 +3,6 @@
 
 "use strict";
 
-const ALL_CHANNELS = Ci.nsITelemetry.DATASET_ALL_CHANNELS;
-
 /**
  * Test the sidepanel_changed telemetry event.
  */
@@ -18,12 +16,8 @@ add_task(async function () {
   const Actions = windowRequire("devtools/client/netmonitor/src/actions/index");
   store.dispatch(Actions.batchEnable(false));
 
-  // Remove all telemetry events (you can check about:telemetry).
-  Services.telemetry.clearEvents();
-
-  // Ensure no events have been logged
-  const snapshot = Services.telemetry.snapshotEvents(ALL_CHANNELS, true);
-  ok(!snapshot.parent, "No events have been logged for the main process");
+  // Remove all events (you can check about:glean).
+  Services.fog.testResetFOG();
 
   // Reload to have one request in the list.
   const waitForEvents = waitForNetworkEvents(monitor, 1);
@@ -35,27 +29,19 @@ add_task(async function () {
   const waitForHeaders = waitUntil(() =>
     document.querySelector(".headers-overview")
   );
-  EventUtils.sendMouseEvent(
-    { type: "mousedown" },
-    document.querySelectorAll(".request-list-item")[0]
-  );
+  clickOnRequestRow(document.querySelectorAll(".request-list-item")[0]);
   await waitForHeaders;
-  await waitForRequestData(store, ["requestHeaders", "responseHeaders"]);
+  await waitForRequestData(monitor, ["requestHeaders", "responseHeaders"]);
 
   // Click on the Cookies panel and wait till it's opened.
   info("Click on the Cookies panel");
   clickOnSidebarTab(document, "cookies");
-  await waitForRequestData(store, ["requestCookies", "responseCookies"]);
+  await waitForRequestData(monitor, ["requestCookies", "responseCookies"]);
 
-  checkTelemetryEvent(
-    {
-      oldpanel: "headers",
-      newpanel: "cookies",
-    },
-    {
-      method: "sidepanel_changed",
-    }
-  );
+  const events = Glean.devtoolsMain.sidepanelChangedNetmonitor.testGetValue();
+  is(1, events.length);
+  is("headers", events[0].extra.oldpanel);
+  is("cookies", events[0].extra.newpanel);
 
   return teardown(monitor);
 });

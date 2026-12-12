@@ -7,7 +7,9 @@ package org.mozilla.focus.searchwidget
 import android.content.Context
 import android.os.Bundle
 import androidx.annotation.VisibleForTesting
+import mozilla.components.browser.state.search.SearchAccessPoint
 import mozilla.components.browser.state.state.SessionState
+import mozilla.components.concept.engine.EngineSession.LoadUrlFlags
 import mozilla.components.feature.search.widget.BaseVoiceSearchActivity
 import mozilla.telemetry.glean.private.NoExtras
 import org.mozilla.focus.GleanMetrics.SearchWidget
@@ -18,9 +20,7 @@ import org.mozilla.focus.perf.Performance
 import org.mozilla.focus.state.AppAction
 import org.mozilla.focus.utils.SearchUtils
 
-/**
- * Handles all actions from outside the app that starts it.
- */
+/** Handles all actions from outside the app that starts it. */
 object ExternalIntentNavigation {
 
     /**
@@ -43,17 +43,14 @@ object ExternalIntentNavigation {
     }
 
     /**
-     * Handle the app being opened with no specified destination.
-     * This can show the onboarding or the app's home screen.
+     * Handle the app being opened with no specified destination. This can show the onboarding or the app's home screen.
      */
     @VisibleForTesting
     internal fun handleAppOpened(
         bundle: Bundle?,
         context: Context,
     ) {
-        if (context.settings.isFirstRun &&
-            !Performance.processIntentIfPerformanceTest(bundle, context)
-        ) {
+        if (context.settings.isFirstRun && !Performance.processIntentIfPerformanceTest(bundle, context)) {
             context.components.appStore.dispatch(AppAction.ShowFirstRun)
         }
     }
@@ -88,7 +85,7 @@ object ExternalIntentNavigation {
         return when (searchWidgetIntent == true) {
             true -> {
                 SearchWidget.newTabButton.record(NoExtras())
-                context.components.appStore.dispatch(AppAction.ShowHomeScreen)
+                context.components.appStore.dispatch(AppAction.ShowHomeScreen(SearchAccessPoint.WIDGET))
                 true
             }
             else -> false
@@ -106,16 +103,20 @@ object ExternalIntentNavigation {
 
         return when (!voiceSearchText.isNullOrEmpty()) {
             true -> {
-                val tabId = context.components.tabsUseCases.addTab(
-                    url = SearchUtils.createSearchUrl(
-                        context,
-                        voiceSearchText,
-                    ),
-                    source = SessionState.Source.External.ActionSend(null),
-                    searchTerms = voiceSearchText,
-                    selectTab = true,
-                    private = true,
-                )
+                val tabId =
+                    context.components.tabsUseCases.addTab(
+                        url =
+                            SearchUtils.createSearchUrl(
+                                context = context,
+                                text = voiceSearchText,
+                                accessPoint = SearchAccessPoint.WIDGET,
+                            ),
+                        source = SessionState.Source.External.ActionSend(null),
+                        searchTerms = voiceSearchText,
+                        selectTab = true,
+                        private = true,
+                        flags = LoadUrlFlags.external(),
+                    )
                 context.components.appStore.dispatch(AppAction.OpenTab(tabId))
                 true
             }

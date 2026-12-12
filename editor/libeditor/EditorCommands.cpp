@@ -1,19 +1,19 @@
-/* -*- Mode: C++; tab-width: 2; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "EditorCommands.h"
 
-#include "mozilla/ArrayUtils.h"
 #include "mozilla/Assertions.h"
 #include "mozilla/EditorBase.h"
 #include "mozilla/FlushType.h"
 #include "mozilla/HTMLEditor.h"
 #include "mozilla/Maybe.h"
 #include "mozilla/MozPromise.h"  // for mozilla::detail::Any
+#include "mozilla/dom/DataTransfer.h"
 #include "mozilla/dom/Document.h"
 #include "mozilla/dom/Selection.h"
+#include "mozilla/dom/UserActivation.h"
 #include "nsCommandParams.h"
 #include "nsIClipboard.h"
 #include "nsIEditingSession.h"
@@ -37,43 +37,18 @@ using detail::Any;
  * mozilla::EditorCommand
  ******************************************************************************/
 
-NS_IMPL_ISUPPORTS(EditorCommand, nsIControllerCommand)
-
-NS_IMETHODIMP EditorCommand::IsCommandEnabled(const char* aCommandName,
-                                              nsISupports* aCommandRefCon,
-                                              bool* aIsEnabled) {
-  if (NS_WARN_IF(!aCommandName) || NS_WARN_IF(!aIsEnabled)) {
-    return NS_ERROR_INVALID_ARG;
-  }
-
+bool EditorCommand::IsCommandEnabled(const nsACString& aCommandName,
+                                     nsISupports* aCommandRefCon) {
   nsCOMPtr<nsIEditor> editor = do_QueryInterface(aCommandRefCon);
   EditorBase* editorBase = editor ? editor->AsEditorBase() : nullptr;
-  *aIsEnabled = IsCommandEnabled(GetInternalCommand(aCommandName),
-                                 MOZ_KnownLive(editorBase));
-  return NS_OK;
+  return IsCommandEnabled(GetInternalCommand(aCommandName),
+                          MOZ_KnownLive(editorBase));
 }
 
-NS_IMETHODIMP EditorCommand::DoCommand(const char* aCommandName,
-                                       nsISupports* aCommandRefCon) {
-  if (NS_WARN_IF(!aCommandName) || NS_WARN_IF(!aCommandRefCon)) {
-    return NS_ERROR_INVALID_ARG;
-  }
-  nsCOMPtr<nsIEditor> editor = do_QueryInterface(aCommandRefCon);
-  if (NS_WARN_IF(!editor)) {
-    return NS_ERROR_INVALID_ARG;
-  }
-  nsresult rv = DoCommand(GetInternalCommand(aCommandName),
-                          MOZ_KnownLive(*editor->AsEditorBase()), nullptr);
-  NS_WARNING_ASSERTION(
-      NS_SUCCEEDED(rv),
-      "Failed to do command from nsIControllerCommand::DoCommand()");
-  return rv;
-}
-
-NS_IMETHODIMP EditorCommand::DoCommandParams(const char* aCommandName,
-                                             nsICommandParams* aParams,
-                                             nsISupports* aCommandRefCon) {
-  if (NS_WARN_IF(!aCommandName) || NS_WARN_IF(!aCommandRefCon)) {
+nsresult EditorCommand::DoCommand(const nsACString& aCommandName,
+                                  nsICommandParams* aParams,
+                                  nsISupports* aCommandRefCon) {
+  if (NS_WARN_IF(!aCommandRefCon)) {
     return NS_ERROR_INVALID_ARG;
   }
   nsCOMPtr<nsIEditor> editor = do_QueryInterface(aCommandRefCon);
@@ -233,29 +208,21 @@ NS_IMETHODIMP EditorCommand::DoCommandParams(const char* aCommandName,
   return NS_ERROR_NOT_IMPLEMENTED;
 }
 
-NS_IMETHODIMP EditorCommand::GetCommandStateParams(
-    const char* aCommandName, nsICommandParams* aParams,
-    nsISupports* aCommandRefCon) {
-  if (NS_WARN_IF(!aCommandName) || NS_WARN_IF(!aParams)) {
-    return NS_ERROR_INVALID_ARG;
-  }
-  nsCOMPtr<nsIEditor> editor = do_QueryInterface(aCommandRefCon);
-  if (editor) {
-    return GetCommandStateParams(GetInternalCommand(aCommandName),
-                                 MOZ_KnownLive(*aParams->AsCommandParams()),
-                                 MOZ_KnownLive(editor->AsEditorBase()),
-                                 nullptr);
+void EditorCommand::GetCommandStateParams(const nsACString& aCommandName,
+                                          nsICommandParams* aParams,
+                                          nsISupports* aCommandRefCon) {
+  MOZ_ASSERT(aParams);
+  if (nsCOMPtr<nsIEditor> editor = do_QueryInterface(aCommandRefCon)) {
+    GetCommandStateParams(GetInternalCommand(aCommandName),
+                          MOZ_KnownLive(*aParams->AsCommandParams()),
+                          MOZ_KnownLive(editor->AsEditorBase()), nullptr);
+    return;
   }
   nsCOMPtr<nsIEditingSession> editingSession =
       do_QueryInterface(aCommandRefCon);
-  if (editingSession) {
-    return GetCommandStateParams(GetInternalCommand(aCommandName),
-                                 MOZ_KnownLive(*aParams->AsCommandParams()),
-                                 nullptr, editingSession);
-  }
-  return GetCommandStateParams(GetInternalCommand(aCommandName),
-                               MOZ_KnownLive(*aParams->AsCommandParams()),
-                               nullptr, nullptr);
+  GetCommandStateParams(GetInternalCommand(aCommandName),
+                        MOZ_KnownLive(*aParams->AsCommandParams()), nullptr,
+                        editingSession);
 }
 
 /******************************************************************************
@@ -264,7 +231,7 @@ NS_IMETHODIMP EditorCommand::GetCommandStateParams(
 
 StaticRefPtr<UndoCommand> UndoCommand::sInstance;
 
-bool UndoCommand::IsCommandEnabled(Command aCommand,
+bool UndoCommand::IsCommandEnabled(Command /*aCommand*/,
                                    EditorBase* aEditorBase) const {
   if (!aEditorBase) {
     return false;
@@ -273,7 +240,7 @@ bool UndoCommand::IsCommandEnabled(Command aCommand,
          aEditorBase->CanUndo();
 }
 
-nsresult UndoCommand::DoCommand(Command aCommand, EditorBase& aEditorBase,
+nsresult UndoCommand::DoCommand(Command /*aCommand*/, EditorBase& aEditorBase,
                                 nsIPrincipal* aPrincipal) const {
   nsresult rv = aEditorBase.UndoAsAction(1, aPrincipal);
   NS_WARNING_ASSERTION(NS_SUCCEEDED(rv), "EditorBase::UndoAsAction() failed");
@@ -282,7 +249,7 @@ nsresult UndoCommand::DoCommand(Command aCommand, EditorBase& aEditorBase,
 
 nsresult UndoCommand::GetCommandStateParams(
     Command aCommand, nsCommandParams& aParams, EditorBase* aEditorBase,
-    nsIEditingSession* aEditingSession) const {
+    nsIEditingSession* /*aEditingSession*/) const {
   return aParams.SetBool(STATE_ENABLED,
                          IsCommandEnabled(aCommand, aEditorBase));
 }
@@ -293,7 +260,7 @@ nsresult UndoCommand::GetCommandStateParams(
 
 StaticRefPtr<RedoCommand> RedoCommand::sInstance;
 
-bool RedoCommand::IsCommandEnabled(Command aCommand,
+bool RedoCommand::IsCommandEnabled(Command /*aCommand*/,
                                    EditorBase* aEditorBase) const {
   if (!aEditorBase) {
     return false;
@@ -302,7 +269,7 @@ bool RedoCommand::IsCommandEnabled(Command aCommand,
          aEditorBase->CanRedo();
 }
 
-nsresult RedoCommand::DoCommand(Command aCommand, EditorBase& aEditorBase,
+nsresult RedoCommand::DoCommand(Command /*aCommand*/, EditorBase& aEditorBase,
                                 nsIPrincipal* aPrincipal) const {
   nsresult rv = aEditorBase.RedoAsAction(1, aPrincipal);
   NS_WARNING_ASSERTION(NS_SUCCEEDED(rv), "EditorBase::RedoAsAction() failed");
@@ -311,7 +278,7 @@ nsresult RedoCommand::DoCommand(Command aCommand, EditorBase& aEditorBase,
 
 nsresult RedoCommand::GetCommandStateParams(
     Command aCommand, nsCommandParams& aParams, EditorBase* aEditorBase,
-    nsIEditingSession* aEditingSession) const {
+    nsIEditingSession* /*aEditingSession*/) const {
   return aParams.SetBool(STATE_ENABLED,
                          IsCommandEnabled(aCommand, aEditorBase));
 }
@@ -322,7 +289,7 @@ nsresult RedoCommand::GetCommandStateParams(
 
 StaticRefPtr<CutCommand> CutCommand::sInstance;
 
-bool CutCommand::IsCommandEnabled(Command aCommand,
+bool CutCommand::IsCommandEnabled(Command /*aCommand*/,
                                   EditorBase* aEditorBase) const {
   if (!aEditorBase) {
     return false;
@@ -331,7 +298,7 @@ bool CutCommand::IsCommandEnabled(Command aCommand,
          aEditorBase->IsCutCommandEnabled();
 }
 
-nsresult CutCommand::DoCommand(Command aCommand, EditorBase& aEditorBase,
+nsresult CutCommand::DoCommand(Command /*aCommand*/, EditorBase& aEditorBase,
                                nsIPrincipal* aPrincipal) const {
   nsresult rv = aEditorBase.CutAsAction(aPrincipal);
   NS_WARNING_ASSERTION(NS_SUCCEEDED(rv), "EditorBase::CutAsAction() failed");
@@ -340,7 +307,7 @@ nsresult CutCommand::DoCommand(Command aCommand, EditorBase& aEditorBase,
 
 nsresult CutCommand::GetCommandStateParams(
     Command aCommand, nsCommandParams& aParams, EditorBase* aEditorBase,
-    nsIEditingSession* aEditingSession) const {
+    nsIEditingSession* /*aEditingSession*/) const {
   return aParams.SetBool(STATE_ENABLED,
                          IsCommandEnabled(aCommand, aEditorBase));
 }
@@ -351,7 +318,7 @@ nsresult CutCommand::GetCommandStateParams(
 
 StaticRefPtr<CutOrDeleteCommand> CutOrDeleteCommand::sInstance;
 
-bool CutOrDeleteCommand::IsCommandEnabled(Command aCommand,
+bool CutOrDeleteCommand::IsCommandEnabled(Command /*aCommand*/,
                                           EditorBase* aEditorBase) const {
   if (!aEditorBase) {
     return false;
@@ -359,7 +326,7 @@ bool CutOrDeleteCommand::IsCommandEnabled(Command aCommand,
   return aEditorBase->IsSelectionEditable();
 }
 
-nsresult CutOrDeleteCommand::DoCommand(Command aCommand,
+nsresult CutOrDeleteCommand::DoCommand(Command /*aCommand*/,
                                        EditorBase& aEditorBase,
                                        nsIPrincipal* aPrincipal) const {
   dom::Selection* selection = aEditorBase.GetSelection();
@@ -377,7 +344,7 @@ nsresult CutOrDeleteCommand::DoCommand(Command aCommand,
 
 nsresult CutOrDeleteCommand::GetCommandStateParams(
     Command aCommand, nsCommandParams& aParams, EditorBase* aEditorBase,
-    nsIEditingSession* aEditingSession) const {
+    nsIEditingSession* /*aEditingSession*/) const {
   return aParams.SetBool(STATE_ENABLED,
                          IsCommandEnabled(aCommand, aEditorBase));
 }
@@ -388,7 +355,7 @@ nsresult CutOrDeleteCommand::GetCommandStateParams(
 
 StaticRefPtr<CopyCommand> CopyCommand::sInstance;
 
-bool CopyCommand::IsCommandEnabled(Command aCommand,
+bool CopyCommand::IsCommandEnabled(Command /*aCommand*/,
                                    EditorBase* aEditorBase) const {
   if (!aEditorBase) {
     return false;
@@ -396,8 +363,8 @@ bool CopyCommand::IsCommandEnabled(Command aCommand,
   return aEditorBase->IsCopyCommandEnabled();
 }
 
-nsresult CopyCommand::DoCommand(Command aCommand, EditorBase& aEditorBase,
-                                nsIPrincipal* aPrincipal) const {
+nsresult CopyCommand::DoCommand(Command /*aCommand*/, EditorBase& aEditorBase,
+                                nsIPrincipal* /*aPrincipal*/) const {
   // Shouldn't cause "beforeinput" event so that we don't need to specify
   // the given principal.
   return aEditorBase.Copy();
@@ -405,7 +372,7 @@ nsresult CopyCommand::DoCommand(Command aCommand, EditorBase& aEditorBase,
 
 nsresult CopyCommand::GetCommandStateParams(
     Command aCommand, nsCommandParams& aParams, EditorBase* aEditorBase,
-    nsIEditingSession* aEditingSession) const {
+    nsIEditingSession* /*aEditingSession*/) const {
   return aParams.SetBool(STATE_ENABLED,
                          IsCommandEnabled(aCommand, aEditorBase));
 }
@@ -416,7 +383,7 @@ nsresult CopyCommand::GetCommandStateParams(
 
 StaticRefPtr<CopyOrDeleteCommand> CopyOrDeleteCommand::sInstance;
 
-bool CopyOrDeleteCommand::IsCommandEnabled(Command aCommand,
+bool CopyOrDeleteCommand::IsCommandEnabled(Command /*aCommand*/,
                                            EditorBase* aEditorBase) const {
   if (!aEditorBase) {
     return false;
@@ -424,7 +391,7 @@ bool CopyOrDeleteCommand::IsCommandEnabled(Command aCommand,
   return aEditorBase->IsSelectionEditable();
 }
 
-nsresult CopyOrDeleteCommand::DoCommand(Command aCommand,
+nsresult CopyOrDeleteCommand::DoCommand(Command /*aCommand*/,
                                         EditorBase& aEditorBase,
                                         nsIPrincipal* aPrincipal) const {
   dom::Selection* selection = aEditorBase.GetSelection();
@@ -444,7 +411,7 @@ nsresult CopyOrDeleteCommand::DoCommand(Command aCommand,
 
 nsresult CopyOrDeleteCommand::GetCommandStateParams(
     Command aCommand, nsCommandParams& aParams, EditorBase* aEditorBase,
-    nsIEditingSession* aEditingSession) const {
+    nsIEditingSession* /*aEditingSession*/) const {
   return aParams.SetBool(STATE_ENABLED,
                          IsCommandEnabled(aCommand, aEditorBase));
 }
@@ -455,7 +422,7 @@ nsresult CopyOrDeleteCommand::GetCommandStateParams(
 
 StaticRefPtr<PasteCommand> PasteCommand::sInstance;
 
-bool PasteCommand::IsCommandEnabled(Command aCommand,
+bool PasteCommand::IsCommandEnabled(Command /*aCommand*/,
                                     EditorBase* aEditorBase) const {
   if (!aEditorBase) {
     return false;
@@ -464,11 +431,37 @@ bool PasteCommand::IsCommandEnabled(Command aCommand,
          aEditorBase->CanPaste(nsIClipboard::kGlobalClipboard);
 }
 
-nsresult PasteCommand::DoCommand(Command aCommand, EditorBase& aEditorBase,
+nsresult PasteCommand::DoCommand(Command /*aCommand*/, EditorBase& aEditorBase,
                                  nsIPrincipal* aPrincipal) const {
+  RefPtr<dom::DataTransfer> dataTransfer;
+  nsCOMPtr<nsIPrincipal> subjectPrincipal =
+      aPrincipal ? aPrincipal
+                 : nsContentUtils::SubjectPrincipalOrSystemIfNativeCaller();
+  MOZ_ASSERT(subjectPrincipal);
+
+  // If we don't need to get user confirmation for clipboard access, we could
+  // just let EditorBase::PasteAsAction() to create DataTransfer instance
+  // synchronously for paste event. Otherwise, we need to spin the event loop to
+  // wait for the clipboard paste contextmenu to be shown and get user
+  // confirmation which are all handled in parent process before sending the
+  // paste event.
+  if (!nsContentUtils::PrincipalHasPermission(*subjectPrincipal,
+                                              nsGkAtoms::clipboardRead) &&
+      !dom::UserActivation::IsHandlingKeyboardInputWithPasteActions()) {
+    MOZ_DIAGNOSTIC_ASSERT(StaticPrefs::dom_execCommand_paste_enabled(),
+                          "How did we get here?");
+    // This will spin the event loop.
+    nsCOMPtr<nsPIDOMWindowOuter> window = aEditorBase.GetWindow();
+    dataTransfer = dom::DataTransfer::WaitForClipboardDataSnapshotAndCreate(
+        window, subjectPrincipal);
+    if (!dataTransfer) {
+      return NS_SUCCESS_DOM_NO_OPERATION;
+    }
+  }
+
   nsresult rv = aEditorBase.PasteAsAction(nsIClipboard::kGlobalClipboard,
                                           EditorBase::DispatchPasteEvent::Yes,
-                                          nullptr, aPrincipal);
+                                          dataTransfer, aPrincipal);
   NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
                        "EditorBase::PasteAsAction(nsIClipboard::"
                        "kGlobalClipboard, DispatchPasteEvent::Yes) failed");
@@ -477,7 +470,47 @@ nsresult PasteCommand::DoCommand(Command aCommand, EditorBase& aEditorBase,
 
 nsresult PasteCommand::GetCommandStateParams(
     Command aCommand, nsCommandParams& aParams, EditorBase* aEditorBase,
-    nsIEditingSession* aEditingSession) const {
+    nsIEditingSession* /*aEditingSession*/) const {
+  return aParams.SetBool(STATE_ENABLED,
+                         IsCommandEnabled(aCommand, aEditorBase));
+}
+
+/*****************************************************************************
+ * mozilla::PasteNoFormattingCommand
+ *****************************************************************************/
+
+StaticRefPtr<PasteNoFormattingCommand> PasteNoFormattingCommand::sInstance;
+
+bool PasteNoFormattingCommand::IsCommandEnabled(Command /*aCommand*/,
+                                                EditorBase* aEditorBase) const {
+  return aEditorBase && aEditorBase->IsSelectionEditable() &&
+         aEditorBase->CanPaste(nsIClipboard::kGlobalClipboard);
+}
+
+nsresult PasteNoFormattingCommand::DoCommand(Command /*aCommand*/,
+                                             EditorBase& aEditorBase,
+                                             nsIPrincipal* aPrincipal) const {
+#ifdef DEBUG
+  // cmd_pasteNoFormatting is not available through document.execCommand.
+  // So it should always have clipboardRead permission.
+  nsCOMPtr<nsIPrincipal> subjectPrincipal =
+      aPrincipal ? aPrincipal
+                 : nsContentUtils::SubjectPrincipalOrSystemIfNativeCaller();
+  MOZ_ASSERT(nsContentUtils::PrincipalHasPermission(*subjectPrincipal,
+                                                    nsGkAtoms::clipboardRead));
+#endif
+  nsresult rv = aEditorBase.PasteNoFormattingAsAction(
+      nsIClipboard::kGlobalClipboard, EditorBase::DispatchPasteEvent::Yes,
+      nullptr, aPrincipal);
+  NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
+                       "EditorBase::PasteNoFormattingAsAction(nsIClipboard::"
+                       "kGlobalClipboard, DispatchPasteEvent::Yes) failed");
+  return rv;
+}
+
+nsresult PasteNoFormattingCommand::GetCommandStateParams(
+    Command aCommand, nsCommandParams& aParams, EditorBase* aEditorBase,
+    nsIEditingSession* /*aEditingSession*/) const {
   return aParams.SetBool(STATE_ENABLED,
                          IsCommandEnabled(aCommand, aEditorBase));
 }
@@ -488,7 +521,7 @@ nsresult PasteCommand::GetCommandStateParams(
 
 StaticRefPtr<PasteTransferableCommand> PasteTransferableCommand::sInstance;
 
-bool PasteTransferableCommand::IsCommandEnabled(Command aCommand,
+bool PasteTransferableCommand::IsCommandEnabled(Command /*aCommand*/,
                                                 EditorBase* aEditorBase) const {
   if (!aEditorBase) {
     return false;
@@ -497,14 +530,14 @@ bool PasteTransferableCommand::IsCommandEnabled(Command aCommand,
          aEditorBase->CanPasteTransferable(nullptr);
 }
 
-nsresult PasteTransferableCommand::DoCommand(Command aCommand,
-                                             EditorBase& aEditorBase,
-                                             nsIPrincipal* aPrincipal) const {
+nsresult PasteTransferableCommand::DoCommand(
+    Command /*aCommand*/, EditorBase& /*aEditorBase*/,
+    nsIPrincipal* /*aPrincipal*/) const {
   return NS_ERROR_FAILURE;
 }
 
 nsresult PasteTransferableCommand::DoCommandParam(
-    Command aCommand, nsITransferable* aTransferableParam,
+    Command /*aCommand*/, nsITransferable* aTransferableParam,
     EditorBase& aEditorBase, nsIPrincipal* aPrincipal) const {
   if (NS_WARN_IF(!aTransferableParam)) {
     return NS_ERROR_INVALID_ARG;
@@ -518,8 +551,8 @@ nsresult PasteTransferableCommand::DoCommandParam(
 }
 
 nsresult PasteTransferableCommand::GetCommandStateParams(
-    Command aCommand, nsCommandParams& aParams, EditorBase* aEditorBase,
-    nsIEditingSession* aEditingSession) const {
+    Command /*aCommand*/, nsCommandParams& aParams, EditorBase* aEditorBase,
+    nsIEditingSession* /*aEditingSession*/) const {
   if (NS_WARN_IF(!aEditorBase)) {
     return NS_ERROR_INVALID_ARG;
   }
@@ -546,14 +579,14 @@ nsresult PasteTransferableCommand::GetCommandStateParams(
 StaticRefPtr<SwitchTextDirectionCommand> SwitchTextDirectionCommand::sInstance;
 
 bool SwitchTextDirectionCommand::IsCommandEnabled(
-    Command aCommand, EditorBase* aEditorBase) const {
+    Command /*aCommand*/, EditorBase* aEditorBase) const {
   if (!aEditorBase) {
     return false;
   }
   return aEditorBase->IsModifiable() && aEditorBase->IsSelectionEditable();
 }
 
-nsresult SwitchTextDirectionCommand::DoCommand(Command aCommand,
+nsresult SwitchTextDirectionCommand::DoCommand(Command /*aCommand*/,
                                                EditorBase& aEditorBase,
                                                nsIPrincipal* aPrincipal) const {
   nsresult rv = aEditorBase.ToggleTextDirectionAsAction(aPrincipal);
@@ -564,7 +597,7 @@ nsresult SwitchTextDirectionCommand::DoCommand(Command aCommand,
 
 nsresult SwitchTextDirectionCommand::GetCommandStateParams(
     Command aCommand, nsCommandParams& aParams, EditorBase* aEditorBase,
-    nsIEditingSession* aEditingSession) const {
+    nsIEditingSession* /*aEditingSession*/) const {
   return aParams.SetBool(STATE_ENABLED,
                          IsCommandEnabled(aCommand, aEditorBase));
 }
@@ -632,7 +665,7 @@ nsresult DeleteCommand::DoCommand(Command aCommand, EditorBase& aEditorBase,
 
 nsresult DeleteCommand::GetCommandStateParams(
     Command aCommand, nsCommandParams& aParams, EditorBase* aEditorBase,
-    nsIEditingSession* aEditingSession) const {
+    nsIEditingSession* /*aEditingSession*/) const {
   return aParams.SetBool(STATE_ENABLED,
                          IsCommandEnabled(aCommand, aEditorBase));
 }
@@ -643,7 +676,7 @@ nsresult DeleteCommand::GetCommandStateParams(
 
 StaticRefPtr<SelectAllCommand> SelectAllCommand::sInstance;
 
-bool SelectAllCommand::IsCommandEnabled(Command aCommand,
+bool SelectAllCommand::IsCommandEnabled(Command /*aCommand*/,
                                         EditorBase* aEditorBase) const {
   // You can always select all, unless the selection is editable,
   // and the editable region is empty!
@@ -655,8 +688,9 @@ bool SelectAllCommand::IsCommandEnabled(Command aCommand,
   return !aEditorBase->IsEmpty();
 }
 
-nsresult SelectAllCommand::DoCommand(Command aCommand, EditorBase& aEditorBase,
-                                     nsIPrincipal* aPrincipal) const {
+nsresult SelectAllCommand::DoCommand(Command /*aCommand*/,
+                                     EditorBase& aEditorBase,
+                                     nsIPrincipal* /*aPrincipal*/) const {
   // Shouldn't cause "beforeinput" event so that we don't need to specify
   // aPrincipal.
   nsresult rv = aEditorBase.SelectAll();
@@ -666,7 +700,7 @@ nsresult SelectAllCommand::DoCommand(Command aCommand, EditorBase& aEditorBase,
 
 nsresult SelectAllCommand::GetCommandStateParams(
     Command aCommand, nsCommandParams& aParams, EditorBase* aEditorBase,
-    nsIEditingSession* aEditingSession) const {
+    nsIEditingSession* /*aEditingSession*/) const {
   return aParams.SetBool(STATE_ENABLED,
                          IsCommandEnabled(aCommand, aEditorBase));
 }
@@ -677,7 +711,7 @@ nsresult SelectAllCommand::GetCommandStateParams(
 
 StaticRefPtr<SelectionMoveCommands> SelectionMoveCommands::sInstance;
 
-bool SelectionMoveCommands::IsCommandEnabled(Command aCommand,
+bool SelectionMoveCommands::IsCommandEnabled(Command /*aCommand*/,
                                              EditorBase* aEditorBase) const {
   if (!aEditorBase) {
     return false;
@@ -711,6 +745,9 @@ static const struct MoveCommand {
      Command::SelectWordNext, &nsISelectionController::WordMove},
     {Command::BeginLine, Command::EndLine, Command::SelectBeginLine,
      Command::SelectEndLine, &nsISelectionController::IntraLineMove},
+    {Command::BeginParagraph, Command::EndParagraph,
+     Command::SelectBeginParagraph, Command::SelectEndParagraph,
+     &nsISelectionController::ParagraphMove},
     {Command::MovePageUp, Command::MovePageDown, Command::SelectPageUp,
      Command::SelectPageDown, &nsISelectionController::PageMove},
     {Command::MoveTop, Command::MoveBottom, Command::SelectTop,
@@ -735,11 +772,15 @@ static const struct PhysicalCommand {
      nsISelectionController::MOVE_RIGHT, 1},
     {Command::MoveUp2, Command::SelectUp2, nsISelectionController::MOVE_UP, 1},
     {Command::MoveDown2, Command::SelectDown2,
-     nsISelectionController::MOVE_DOWN, 1}};
+     nsISelectionController::MOVE_DOWN, 1},
+    {Command::MoveLeft3, Command::SelectLeft3,
+     nsISelectionController::MOVE_LEFT, 2},
+    {Command::MoveRight3, Command::SelectRight3,
+     nsISelectionController::MOVE_RIGHT, 2}};
 
 nsresult SelectionMoveCommands::DoCommand(Command aCommand,
                                           EditorBase& aEditorBase,
-                                          nsIPrincipal* aPrincipal) const {
+                                          nsIPrincipal* /*aPrincipal*/) const {
   RefPtr<dom::Document> document = aEditorBase.GetDocument();
   if (document) {
     // Most of the commands below (possibly all of them) need layout to
@@ -754,8 +795,7 @@ nsresult SelectionMoveCommands::DoCommand(Command aCommand,
   }
 
   // scroll commands
-  for (size_t i = 0; i < std::size(scrollCommands); i++) {
-    const ScrollCommand& cmd = scrollCommands[i];
+  for (const auto& cmd : scrollCommands) {
     if (aCommand == cmd.mReverseScroll) {
       return (selectionController->*(cmd.scroll))(false);
     }
@@ -765,8 +805,7 @@ nsresult SelectionMoveCommands::DoCommand(Command aCommand,
   }
 
   // caret movement/selection commands
-  for (size_t i = 0; i < std::size(moveCommands); i++) {
-    const MoveCommand& cmd = moveCommands[i];
+  for (const auto& cmd : moveCommands) {
     if (aCommand == cmd.mReverseMove) {
       return (selectionController->*(cmd.move))(false, false);
     }
@@ -782,8 +821,7 @@ nsresult SelectionMoveCommands::DoCommand(Command aCommand,
   }
 
   // physical-direction movement/selection
-  for (size_t i = 0; i < std::size(physicalCommands); i++) {
-    const PhysicalCommand& cmd = physicalCommands[i];
+  for (auto cmd : physicalCommands) {
     if (aCommand == cmd.mMove) {
       nsresult rv =
           selectionController->PhysicalMove(cmd.direction, cmd.amount, false);
@@ -807,7 +845,7 @@ nsresult SelectionMoveCommands::DoCommand(Command aCommand,
 
 nsresult SelectionMoveCommands::GetCommandStateParams(
     Command aCommand, nsCommandParams& aParams, EditorBase* aEditorBase,
-    nsIEditingSession* aEditingSession) const {
+    nsIEditingSession* /*aEditingSession*/) const {
   return aParams.SetBool(STATE_ENABLED,
                          IsCommandEnabled(aCommand, aEditorBase));
 }
@@ -818,7 +856,7 @@ nsresult SelectionMoveCommands::GetCommandStateParams(
 
 StaticRefPtr<InsertPlaintextCommand> InsertPlaintextCommand::sInstance;
 
-bool InsertPlaintextCommand::IsCommandEnabled(Command aCommand,
+bool InsertPlaintextCommand::IsCommandEnabled(Command /*aCommand*/,
                                               EditorBase* aEditorBase) const {
   if (!aEditorBase) {
     return false;
@@ -826,7 +864,7 @@ bool InsertPlaintextCommand::IsCommandEnabled(Command aCommand,
   return aEditorBase->IsModifiable() && aEditorBase->IsSelectionEditable();
 }
 
-nsresult InsertPlaintextCommand::DoCommand(Command aCommand,
+nsresult InsertPlaintextCommand::DoCommand(Command /*aCommand*/,
                                            EditorBase& aEditorBase,
                                            nsIPrincipal* aPrincipal) const {
   // XXX InsertTextAsAction() is not same as OnInputText().  However, other
@@ -843,8 +881,8 @@ nsresult InsertPlaintextCommand::DoCommand(Command aCommand,
 }
 
 nsresult InsertPlaintextCommand::DoCommandParam(
-    Command aCommand, const nsAString& aStringParam, EditorBase& aEditorBase,
-    nsIPrincipal* aPrincipal) const {
+    Command /*aCommand*/, const nsAString& aStringParam,
+    EditorBase& aEditorBase, nsIPrincipal* aPrincipal) const {
   if (NS_WARN_IF(aStringParam.IsVoid())) {
     return NS_ERROR_INVALID_ARG;
   }
@@ -864,7 +902,7 @@ nsresult InsertPlaintextCommand::DoCommandParam(
 
 nsresult InsertPlaintextCommand::GetCommandStateParams(
     Command aCommand, nsCommandParams& aParams, EditorBase* aEditorBase,
-    nsIEditingSession* aEditingSession) const {
+    nsIEditingSession* /*aEditingSession*/) const {
   return aParams.SetBool(STATE_ENABLED,
                          IsCommandEnabled(aCommand, aEditorBase));
 }
@@ -875,7 +913,7 @@ nsresult InsertPlaintextCommand::GetCommandStateParams(
 
 StaticRefPtr<InsertParagraphCommand> InsertParagraphCommand::sInstance;
 
-bool InsertParagraphCommand::IsCommandEnabled(Command aCommand,
+bool InsertParagraphCommand::IsCommandEnabled(Command /*aCommand*/,
                                               EditorBase* aEditorBase) const {
   if (!aEditorBase || aEditorBase->IsSingleLineEditor()) {
     return false;
@@ -883,7 +921,7 @@ bool InsertParagraphCommand::IsCommandEnabled(Command aCommand,
   return aEditorBase->IsModifiable() && aEditorBase->IsSelectionEditable();
 }
 
-nsresult InsertParagraphCommand::DoCommand(Command aCommand,
+nsresult InsertParagraphCommand::DoCommand(Command /*aCommand*/,
                                            EditorBase& aEditorBase,
                                            nsIPrincipal* aPrincipal) const {
   if (aEditorBase.IsSingleLineEditor()) {
@@ -905,7 +943,7 @@ nsresult InsertParagraphCommand::DoCommand(Command aCommand,
 
 nsresult InsertParagraphCommand::GetCommandStateParams(
     Command aCommand, nsCommandParams& aParams, EditorBase* aEditorBase,
-    nsIEditingSession* aEditingSession) const {
+    nsIEditingSession* /*aEditingSession*/) const {
   return aParams.SetBool(STATE_ENABLED,
                          IsCommandEnabled(aCommand, aEditorBase));
 }
@@ -916,7 +954,7 @@ nsresult InsertParagraphCommand::GetCommandStateParams(
 
 StaticRefPtr<InsertLineBreakCommand> InsertLineBreakCommand::sInstance;
 
-bool InsertLineBreakCommand::IsCommandEnabled(Command aCommand,
+bool InsertLineBreakCommand::IsCommandEnabled(Command /*aCommand*/,
                                               EditorBase* aEditorBase) const {
   if (!aEditorBase || aEditorBase->IsSingleLineEditor()) {
     return false;
@@ -924,7 +962,7 @@ bool InsertLineBreakCommand::IsCommandEnabled(Command aCommand,
   return aEditorBase->IsModifiable() && aEditorBase->IsSelectionEditable();
 }
 
-nsresult InsertLineBreakCommand::DoCommand(Command aCommand,
+nsresult InsertLineBreakCommand::DoCommand(Command /*aCommand*/,
                                            EditorBase& aEditorBase,
                                            nsIPrincipal* aPrincipal) const {
   if (aEditorBase.IsSingleLineEditor()) {
@@ -938,7 +976,7 @@ nsresult InsertLineBreakCommand::DoCommand(Command aCommand,
 
 nsresult InsertLineBreakCommand::GetCommandStateParams(
     Command aCommand, nsCommandParams& aParams, EditorBase* aEditorBase,
-    nsIEditingSession* aEditingSession) const {
+    nsIEditingSession* /*aEditingSession*/) const {
   return aParams.SetBool(STATE_ENABLED,
                          IsCommandEnabled(aCommand, aEditorBase));
 }
@@ -949,7 +987,7 @@ nsresult InsertLineBreakCommand::GetCommandStateParams(
 
 StaticRefPtr<PasteQuotationCommand> PasteQuotationCommand::sInstance;
 
-bool PasteQuotationCommand::IsCommandEnabled(Command aCommand,
+bool PasteQuotationCommand::IsCommandEnabled(Command /*aCommand*/,
                                              EditorBase* aEditorBase) const {
   if (!aEditorBase) {
     return false;
@@ -958,7 +996,7 @@ bool PasteQuotationCommand::IsCommandEnabled(Command aCommand,
          aEditorBase->CanPaste(nsIClipboard::kGlobalClipboard);
 }
 
-nsresult PasteQuotationCommand::DoCommand(Command aCommand,
+nsresult PasteQuotationCommand::DoCommand(Command /*aCommand*/,
                                           EditorBase& aEditorBase,
                                           nsIPrincipal* aPrincipal) const {
   nsresult rv = aEditorBase.PasteAsQuotationAsAction(
@@ -971,8 +1009,8 @@ nsresult PasteQuotationCommand::DoCommand(Command aCommand,
 }
 
 nsresult PasteQuotationCommand::GetCommandStateParams(
-    Command aCommand, nsCommandParams& aParams, EditorBase* aEditorBase,
-    nsIEditingSession* aEditingSession) const {
+    Command /*aCommand*/, nsCommandParams& aParams, EditorBase* aEditorBase,
+    nsIEditingSession* /*aEditingSession*/) const {
   if (!aEditorBase) {
     return NS_OK;
   }

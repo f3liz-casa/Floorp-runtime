@@ -8,15 +8,17 @@ import android.content.Context
 import android.view.View
 import android.widget.FrameLayout
 import androidx.appcompat.content.res.AppCompatResources
+import com.google.android.material.R as materialR
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import mozilla.components.browser.icons.IconRequest
 import mozilla.components.support.ktx.android.view.putCompoundDrawablesRelativeWithIntrinsicBounds
+import mozilla.components.ui.icons.R as iconsR
 import org.mozilla.focus.R
 import org.mozilla.focus.databinding.ConnectionDetailsBinding
 import org.mozilla.focus.ext.components
 
-@SuppressWarnings("LongParameterList")
+/** A bottom sheet panel that displays connection security details for the current site. */
 class ConnectionDetailsPanel(
     context: Context,
     private val tabTitle: String,
@@ -25,8 +27,7 @@ class ConnectionDetailsPanel(
     private val goBack: () -> Unit,
 ) : BottomSheetDialog(context) {
 
-    private var binding: ConnectionDetailsBinding =
-        ConnectionDetailsBinding.inflate(layoutInflater, null, false)
+    private var binding: ConnectionDetailsBinding = ConnectionDetailsBinding.inflate(layoutInflater, null, false)
 
     init {
         setContentView(binding.root)
@@ -38,8 +39,7 @@ class ConnectionDetailsPanel(
     }
 
     private fun expandBottomSheet() {
-        val bottomSheet =
-            findViewById<View>(com.google.android.material.R.id.design_bottom_sheet) as FrameLayout
+        val bottomSheet = findViewById<View>(materialR.id.design_bottom_sheet) as FrameLayout
         BottomSheetBehavior.from(bottomSheet).state = BottomSheetBehavior.STATE_EXPANDED
     }
 
@@ -54,17 +54,19 @@ class ConnectionDetailsPanel(
     }
 
     private fun updateConnectionState() {
-        binding.securityInfo.text = if (isConnectionSecure) {
-            context.getString(R.string.secure_connection)
-        } else {
-            context.getString(R.string.insecure_connection)
-        }
+        binding.securityInfo.text =
+            if (isConnectionSecure) {
+                context.getString(R.string.secure_connection)
+            } else {
+                context.getString(R.string.insecure_connection)
+            }
 
-        val securityIcon = if (isConnectionSecure) {
-            AppCompatResources.getDrawable(context, R.drawable.mozac_ic_lock_24)
-        } else {
-            AppCompatResources.getDrawable(context, R.drawable.mozac_ic_warning_fill_24)
-        }
+        val securityIcon =
+            if (isConnectionSecure) {
+                AppCompatResources.getDrawable(context, iconsR.drawable.mozac_ic_lock_24)
+            } else {
+                AppCompatResources.getDrawable(context, iconsR.drawable.mozac_ic_warning_fill_24)
+            }
 
         binding.securityInfo.putCompoundDrawablesRelativeWithIntrinsicBounds(
             start = securityIcon,

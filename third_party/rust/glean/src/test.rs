@@ -3,13 +3,12 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use std::io::Read;
-use std::sync::{Arc, Barrier, Mutex};
-use std::thread::{self, ThreadId};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::RecvTimeoutError;
 use flate2::read::GzDecoder;
-use glean_core::{glean_test_get_experimentation_id, DynamicLabelType};
+use glean_core::{glean_test_get_experimentation_id, LabeledCounter, MetricLabel};
 use serde_json::Value as JsonValue;
 
 use crate::private::PingType;
@@ -63,6 +62,7 @@ fn send_a_ping() {
         .with_uploader(FakeUploader { sender: s })
         .build();
 
+    glean_core::glean_set_test_mode(true);
     let _t = new_glean(Some(cfg), true);
 
     // Define a new ping and submit it.
@@ -105,6 +105,7 @@ fn send_a_ping_without_info_sections() {
         .with_uploader(FakeUploader { sender: s })
         .build();
 
+    glean_core::glean_set_test_mode(true);
     let _t = new_glean(Some(cfg), true);
 
     // Define a new ping and submit it.
@@ -141,7 +142,8 @@ fn disabling_upload_disables_metrics_recording() {
         send_in_pings: vec!["store1".into()],
         lifetime: Lifetime::Application,
         disabled: false,
-        dynamic_label: None,
+        label: None,
+        ..Default::default()
     });
 
     crate::set_upload_enabled(false);
@@ -272,6 +274,7 @@ fn sending_of_foreground_background_pings() {
         .with_uploader(FakeUploader { sender: s })
         .build();
 
+    glean_core::glean_set_test_mode(true);
     let _t = new_glean(Some(cfg), true);
 
     // Simulate becoming active.
@@ -355,6 +358,8 @@ fn sending_of_startup_baseline_ping() {
 fn no_dirty_baseline_on_clean_shutdowns() {
     let _lock = lock_test();
 
+    glean_core::glean_set_test_mode(true);
+
     // Create an instance of Glean, wait for init and then flip the dirty
     // bit to true.
     let data_dir = new_glean(None, true);
@@ -433,7 +438,8 @@ fn queued_recorded_metrics_correctly_record_during_init() {
         send_in_pings: vec!["store1".into()],
         lifetime: Lifetime::Application,
         disabled: false,
-        dynamic_label: None,
+        label: None,
+        ..Default::default()
     });
 
     // This will queue 3 tasks that will add to the metric value once Glean is initialized
@@ -481,6 +487,7 @@ fn initializing_twice_is_a_noop() {
             .with_server_endpoint("invalid-test-host")
             .build(),
         ClientInfoMetrics::unknown(),
+        None,
     );
 
     // We don't need to sleep here.
@@ -589,6 +596,8 @@ fn ping_collection_must_happen_after_concurrently_scheduled_metrics_recordings()
     let _lock = lock_test();
 
     let (s, r) = crossbeam_channel::bounded(1);
+
+    glean_core::glean_set_test_mode(true);
 
     // Define a fake uploader that reports back the submission URL
     // using a crossbeam channel.
@@ -770,6 +779,8 @@ fn no_sending_of_deletion_ping_if_unchanged_outside_of_run() {
     let _lock = lock_test();
 
     let (s, r) = crossbeam_channel::bounded::<String>(1);
+
+    glean_core::glean_set_test_mode(true);
 
     // Define a fake uploader that reports back the submission URL
     // using a crossbeam channel.
@@ -1078,6 +1089,7 @@ fn setting_source_tags_after_initialization_should_not_crash() {
         .with_uploader(FakeUploader { sender: s })
         .build();
 
+    glean_core::glean_set_test_mode(true);
     let _t = new_glean(Some(cfg), true);
 
     // Attempt to set source tags after `Glean.initialize` is called,
@@ -1114,6 +1126,8 @@ fn flipping_upload_enabled_respects_order_of_events() {
     let _lock = lock_test();
 
     let (s, r) = crossbeam_channel::bounded::<String>(1);
+
+    glean_core::glean_set_test_mode(true);
 
     // Define a fake uploader that reports back the submission URL
     // using a crossbeam channel.
@@ -1195,6 +1209,7 @@ fn registering_pings_before_init_must_work() {
         .with_uploader(FakeUploader { sender: s })
         .build();
 
+    glean_core::glean_set_test_mode(true);
     let _t = new_glean(Some(cfg), true);
 
     // Submit a test ping.
@@ -1234,6 +1249,7 @@ fn test_a_ping_before_submission() {
         .with_uploader(FakeUploader { sender: s })
         .build();
 
+    glean_core::glean_set_test_mode(true);
     let _t = new_glean(Some(cfg), true);
 
     // Create a custom ping and register it.
@@ -1245,7 +1261,8 @@ fn test_a_ping_before_submission() {
         send_in_pings: vec!["custom1".into()],
         lifetime: Lifetime::Application,
         disabled: false,
-        dynamic_label: None,
+        label: None,
+        ..Default::default()
     });
 
     metric.add(1);
@@ -1275,12 +1292,46 @@ fn test_boolean_get_num_errors() {
         send_in_pings: vec!["custom1".into()],
         lifetime: Lifetime::Application,
         disabled: false,
-        dynamic_label: Some(DynamicLabelType::Label(str::to_string("asdf"))),
+        label: Some(MetricLabel::Label(str::to_string("asdf"))),
+        ..Default::default()
     });
 
     // Check specifically for an invalid label
     let result = metric.test_get_num_recorded_errors(ErrorType::InvalidLabel);
 
+    assert_eq!(result, 0);
+}
+
+#[test]
+fn test_labeled_counter_metric() {
+    let _lock = lock_test();
+
+    let _t = new_glean(None, false);
+
+    let metric = LabeledCounter::new(
+        LabeledMetricData::Common {
+            cmd: CommonMetricData {
+                name: "labeled_counter".into(),
+                category: "telemetry".into(),
+                send_in_pings: vec!["store1".into()],
+                disabled: false,
+                lifetime: Lifetime::Ping,
+                ..Default::default()
+            },
+        },
+        Some(vec!["key1".into()]),
+    );
+
+    metric.get("key1").add(1);
+    metric.get("key2").add(2);
+
+    // Check that the value was recorded
+    let value = metric.test_get_value(Some("store1".into())).unwrap();
+    assert_eq!(value["key1"], 1);
+    assert_eq!(value["__other__"], 2);
+
+    // Check for an invalid label
+    let result = metric.test_get_num_recorded_errors(ErrorType::InvalidLabel);
     assert_eq!(result, 0);
 }
 
@@ -1328,7 +1379,8 @@ fn test_text_can_hold_long_string() {
         send_in_pings: vec!["custom1".into()],
         lifetime: Lifetime::Application,
         disabled: false,
-        dynamic_label: Some(DynamicLabelType::Label(str::to_string("text"))),
+        label: Some(MetricLabel::Label(str::to_string("text"))),
+        ..Default::default()
     });
 
     // 216 characters, which would overflow StringMetric
@@ -1342,80 +1394,12 @@ fn test_text_can_hold_long_string() {
 }
 
 #[test]
-fn signaling_done() {
-    let _lock = lock_test();
-
-    // Define a fake uploader that reports back the submission URL
-    // using a crossbeam channel.
-    #[derive(Debug)]
-    pub struct FakeUploader {
-        barrier: Arc<Barrier>,
-        counter: Arc<Mutex<HashMap<ThreadId, u32>>>,
-    }
-    impl net::PingUploader for FakeUploader {
-        fn upload(&self, _upload_request: net::CapablePingUploadRequest) -> net::UploadResult {
-            let mut map = self.counter.lock().unwrap();
-            *map.entry(thread::current().id()).or_insert(0) += 1;
-
-            // Wait for the sync.
-            self.barrier.wait();
-
-            // Signal that this uploader thread is done.
-            net::UploadResult::done()
-        }
-    }
-
-    // Create a custom configuration to use a fake uploader.
-    let dir = tempfile::tempdir().unwrap();
-    let tmpname = dir.path().to_path_buf();
-
-    // We use a barrier to sync this test thread with the uploader thread.
-    let barrier = Arc::new(Barrier::new(2));
-    // We count how many times `upload` was invoked per thread.
-    let call_count = Arc::new(Mutex::default());
-
-    let cfg = ConfigurationBuilder::new(true, tmpname, GLOBAL_APPLICATION_ID)
-        .with_server_endpoint("invalid-test-host")
-        .with_uploader(FakeUploader {
-            barrier: Arc::clone(&barrier),
-            counter: Arc::clone(&call_count),
-        })
-        .build();
-
-    let _t = new_glean(Some(cfg), true);
-
-    // Define a new ping and submit it.
-    const PING_NAME: &str = "test-ping";
-    let custom_ping = new_test_ping(PING_NAME);
-    custom_ping.submit(None);
-    custom_ping.submit(None);
-
-    // Sync up with the upload thread.
-    barrier.wait();
-
-    // Submit another ping and wait for it to do work.
-    custom_ping.submit(None);
-
-    // Sync up with the upload thread again.
-    // This will not be the same thread as the one before (hopefully).
-    barrier.wait();
-
-    // No one's ever gonna wait for the uploader thread (the RLB doesn't store the handle to it),
-    // so all we can do is hope it finishes within time.
-    std::thread::sleep(std::time::Duration::from_millis(100));
-
-    let map = call_count.lock().unwrap();
-    assert_eq!(2, map.len(), "should have launched 2 uploader threads");
-    for &count in map.values() {
-        assert_eq!(1, count, "each thread should call upload only once");
-    }
-}
-
-#[test]
 fn configure_ping_throttling() {
     let _lock = lock_test();
 
     let (s, r) = crossbeam_channel::bounded::<String>(1);
+
+    glean_core::glean_set_test_mode(true);
 
     // Define a fake uploader that reports back the submission URL
     // using a crossbeam channel.
@@ -1450,7 +1434,7 @@ fn configure_ping_throttling() {
         .build();
     let pings_per_interval = 10;
     cfg.rate_limit = Some(crate::PingRateLimit {
-        seconds_per_interval: 1,
+        seconds_per_interval: 5,
         pings_per_interval,
     });
 
@@ -1520,6 +1504,7 @@ fn pings_ride_along_builtin_pings() {
         .with_ping_schedule(ping_schedule)
         .build();
 
+    glean_core::glean_set_test_mode(true);
     let _t = new_glean(Some(cfg), true);
 
     let _ride_along_ping = new_test_ping("ride-along");
@@ -1588,7 +1573,7 @@ fn pings_get_submitted_on_disabled_ping_schedule() {
     handle_client_active();
 
     // We expect a ride-along ping to ride along.
-    let url = r.recv_timeout(Duration::from_millis(100)).unwrap();
+    let url = r.recv_timeout(Duration::from_millis(1000)).unwrap();
     assert!(url.contains("ride-along"));
 }
 
@@ -1636,4 +1621,240 @@ fn test_attribution_and_distribution_updates_before_glean_inits() {
     attribution.term = Some("new term".into());
     assert_eq!(attribution, test_get_attribution());
     assert_eq!(distribution_update, test_get_distribution());
+}
+
+#[test]
+fn test_attribution_and_distribution_clears_before_glean_inits() {
+    let _lock = lock_test();
+    let dir = tempfile::tempdir().unwrap();
+    let tmpname = dir.path().to_path_buf();
+
+    // Create a Glean for our test_get_* later.
+    test_reset_glean(
+        ConfigurationBuilder::new(true, &tmpname, GLOBAL_APPLICATION_ID)
+            .with_server_endpoint("invalid-test-host")
+            .build(),
+        ClientInfoMetrics::unknown(),
+        false,
+    );
+
+    // Let's set some attribution + distribution.
+    let attribution = AttributionMetrics {
+        source: Some("source".into()),
+        medium: Some("medium".into()),
+        campaign: Some("campaign".into()),
+        term: Some("term".into()),
+        content: Some("content".into()),
+    };
+    let distribution = DistributionMetrics {
+        name: Some("name".into()),
+    };
+    update_attribution(attribution.clone());
+    update_distribution(distribution.clone());
+
+    // Ensure the updated attribution + distribution are correctly stored.
+    assert_eq!(attribution, test_get_attribution());
+    assert_eq!(distribution, test_get_distribution());
+
+    // Now destroy Glean to re-enter pre-init time.
+    destroy_glean(true, &tmpname);
+
+    // No Glean, let's clear some attribution + distribution.
+    clear_attribution();
+    clear_distribution();
+
+    // This inits, and will flush the clear actions.
+    test_reset_glean(
+        ConfigurationBuilder::new(true, &tmpname, GLOBAL_APPLICATION_ID)
+            .with_server_endpoint("invalid-test-host")
+            .build(),
+        ClientInfoMetrics::unknown(),
+        false,
+    );
+
+    // Ensure the attribution + distribution are clear.
+    assert_eq!(
+        <AttributionMetrics as Default>::default(),
+        test_get_attribution()
+    );
+    assert_eq!(
+        <DistributionMetrics as Default>::default(),
+        test_get_distribution()
+    );
+}
+
+fn extract_payload(ping: net::PingUploadRequest) -> (String, JsonValue) {
+    let net::PingUploadRequest { body, url, .. } = ping;
+    // Decode the gzipped body.
+    let mut gzip_decoder = GzDecoder::new(&body[..]);
+    let mut s = String::with_capacity(body.len());
+
+    let data = gzip_decoder
+        .read_to_string(&mut s)
+        .ok()
+        .map(|_| &s[..])
+        .or_else(|| std::str::from_utf8(&body).ok())
+        .and_then(|payload| serde_json::from_str(payload).ok())
+        .unwrap();
+
+    let doc_id = url.rsplit('/').next().unwrap();
+    (doc_id.to_string(), data)
+}
+
+#[test]
+fn different_http_error_codes_are_handled() {
+    let _lock = lock_test();
+
+    let (s, r) = crossbeam_channel::bounded::<net::PingUploadRequest>(1);
+    let (next_result_tx, next_result_rx) = crossbeam_channel::unbounded();
+
+    // Define a fake uploader that reports back the ping upload request.
+    #[derive(Debug)]
+    pub struct HttpResultUploader {
+        sender: crossbeam_channel::Sender<net::PingUploadRequest>,
+        next_result: crossbeam_channel::Receiver<i32>,
+    }
+    impl net::PingUploader for HttpResultUploader {
+        fn upload(&self, upload_request: net::CapablePingUploadRequest) -> net::UploadResult {
+            let upload_request = upload_request.capable(|_| true).unwrap();
+            self.sender.send(upload_request).unwrap();
+            net::UploadResult::http_status(self.next_result.recv().unwrap())
+        }
+    }
+
+    // Create a custom configuration to use a fake uploader.
+    let dir = tempfile::tempdir().unwrap();
+    let tmpname = dir.path().to_path_buf();
+
+    let cfg = ConfigurationBuilder::new(true, tmpname, GLOBAL_APPLICATION_ID)
+        .with_server_endpoint("invalid-test-host")
+        .with_uploader(HttpResultUploader {
+            sender: s,
+            next_result: next_result_rx,
+        })
+        .build();
+
+    glean_core::glean_set_test_mode(true);
+    let _t = new_glean(Some(cfg), true);
+
+    // Define a new ping and submit it.
+    let metrics_ping = new_test_ping("metrics");
+    const PING_NAME: &str = "test-ping";
+    let custom_ping = new_test_ping(PING_NAME);
+
+    // 404 pings will get rejected as unrecoverable
+    next_result_tx.send(404).unwrap();
+    custom_ping.submit(None);
+
+    let upload_request = r.recv().unwrap();
+    assert_eq!(upload_request.ping_name, PING_NAME);
+
+    next_result_tx.send(200).unwrap();
+    metrics_ping.submit(None);
+    let upload_request = r.recv().unwrap();
+    assert_eq!(upload_request.ping_name, "metrics");
+    let (_doc_id, payload) = extract_payload(upload_request);
+    assert_eq!(
+        1,
+        payload["metrics"]["labeled_counter"]["glean.upload.ping_upload_failure"]
+            ["status_code_4xx"],
+        "{payload:#?}"
+    );
+    // No ping has succeeded yet.
+    assert_eq!(
+        serde_json::json!(null),
+        payload["metrics"]["timing_distribution"]["glean.upload.send_success"],
+        "{payload:#?}"
+    );
+
+    next_result_tx.send(408).unwrap();
+    // The 408 ping will be retried.
+    next_result_tx.send(200).unwrap();
+
+    custom_ping.submit(None);
+    let upload_request = r.recv().unwrap();
+    assert_eq!(upload_request.ping_name, PING_NAME);
+    let (doc_id_408, _) = extract_payload(upload_request);
+
+    // Next we reject a ping again, with a different error.
+    next_result_tx.send(429).unwrap();
+    // The 429 pings will be retried, we let them through this time.
+    next_result_tx.send(200).unwrap();
+
+    custom_ping.submit(None);
+
+    // First we get the previously rejected ping.
+    let upload_request = r.recv().unwrap();
+    assert_eq!(upload_request.ping_name, PING_NAME);
+    let (doc_id, _) = extract_payload(upload_request);
+    assert_eq!(doc_id_408, doc_id);
+
+    // Then the 429 ping
+    let upload_request = r.recv().unwrap();
+    assert_eq!(upload_request.ping_name, PING_NAME);
+    let (doc_id_429, _) = extract_payload(upload_request);
+
+    // Then we use a different error code, this is also recoverable
+    next_result_tx.send(300).unwrap();
+    // Then let the 300 ping pass this time.
+    next_result_tx.send(200).unwrap();
+
+    custom_ping.submit(None);
+
+    // We get the 429 ping again
+    let upload_request = r.recv().unwrap();
+    assert_eq!(upload_request.ping_name, PING_NAME);
+    let (doc_id, _) = extract_payload(upload_request);
+    assert_eq!(doc_id_429, doc_id);
+
+    let upload_request = r.recv().unwrap();
+    assert_eq!(upload_request.ping_name, PING_NAME);
+    let (doc_id_300, _) = extract_payload(upload_request);
+
+    // The metrics ping also goes through
+    next_result_tx.send(200).unwrap();
+
+    // The metrics ping will tell us about the retried pings.
+    metrics_ping.submit(None);
+
+    let upload_request = r.recv().unwrap();
+    assert_eq!(upload_request.ping_name, PING_NAME);
+    let (doc_id, _) = extract_payload(upload_request);
+    assert_eq!(doc_id_300, doc_id);
+
+    let upload_request = r.recv().unwrap();
+    assert_eq!(upload_request.ping_name, "metrics");
+    let (_doc_id, payload) = extract_payload(upload_request);
+
+    assert_eq!(
+        1,
+        payload["metrics"]["labeled_counter"]["glean.upload.ping_upload_failure"]
+            ["status_code_408"],
+        "{payload:#?}"
+    );
+    assert_eq!(
+        1,
+        payload["metrics"]["labeled_counter"]["glean.upload.ping_upload_failure"]
+            ["status_code_429"],
+        "{payload:#?}"
+    );
+    assert_eq!(
+        1,
+        payload["metrics"]["labeled_counter"]["glean.upload.ping_upload_failure"]
+            ["status_code_unknown"],
+        "{payload:#?}"
+    );
+
+    let success = payload["metrics"]["timing_distribution"]["glean.upload.send_success"]["values"]
+        .as_object()
+        .unwrap();
+    let success_count: u64 = success.values().map(|val| val.as_u64().unwrap()).sum();
+    // The glean.upload thread runs asynchronously.
+    // Depending on timing it might upload one or more pings at once before stopping (and getting
+    // started again).
+    // Upload success is thus not guaranteed to be recorded before the `metrics` ping is submitted.
+    assert!(
+        3 == success_count || 4 == success_count,
+        "success_count={success_count} payload={payload:#?}"
+    );
 }

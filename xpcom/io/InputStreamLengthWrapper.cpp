@@ -1,10 +1,9 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "InputStreamLengthWrapper.h"
+
 #include "mozilla/ipc/InputStreamUtils.h"
 #include "nsISeekableStream.h"
 #include "nsStreamUtils.h"
@@ -69,7 +68,6 @@ InputStreamLengthWrapper::InputStreamLengthWrapper(
       mWeakTellableInputStream(nullptr),
       mWeakAsyncInputStream(nullptr),
       mLength(aLength),
-      mConsumed(false),
       mMutex("InputStreamLengthWrapper::mMutex") {
   MOZ_ASSERT(mLength >= 0);
 
@@ -84,7 +82,6 @@ InputStreamLengthWrapper::InputStreamLengthWrapper()
       mWeakTellableInputStream(nullptr),
       mWeakAsyncInputStream(nullptr),
       mLength(-1),
-      mConsumed(false),
       mMutex("InputStreamLengthWrapper::mMutex") {}
 
 InputStreamLengthWrapper::~InputStreamLengthWrapper() = default;
@@ -148,7 +145,6 @@ NS_IMETHODIMP
 InputStreamLengthWrapper::Read(char* aBuffer, uint32_t aCount,
                                uint32_t* aReadCount) {
   NS_ENSURE_STATE(mInputStream);
-  mConsumed = true;
   return mInputStream->Read(aBuffer, aCount, aReadCount);
 }
 
@@ -200,7 +196,6 @@ InputStreamLengthWrapper::CloseWithStatus(nsresult aStatus) {
   NS_ENSURE_STATE(mInputStream);
   NS_ENSURE_STATE(mWeakAsyncInputStream);
 
-  mConsumed = true;
   return mWeakAsyncInputStream->CloseWithStatus(aStatus);
 }
 
@@ -270,7 +265,6 @@ void InputStreamLengthWrapper::Serialize(
   InputStreamHelper::SerializeInputStream(mInputStream, params.stream(),
                                           aMaxSize, aSizeUsed);
   params.length() = mLength;
-  params.consumed() = mConsumed;
 
   aParams = params;
 }
@@ -298,7 +292,6 @@ bool InputStreamLengthWrapper::Deserialize(
   SetSourceStream(stream.forget());
 
   mLength = params.length();
-  mConsumed = params.consumed();
 
   return true;
 }
@@ -310,7 +303,6 @@ InputStreamLengthWrapper::Seek(int32_t aWhence, int64_t aOffset) {
   NS_ENSURE_STATE(mInputStream);
   NS_ENSURE_STATE(mWeakSeekableInputStream);
 
-  mConsumed = true;
   return mWeakSeekableInputStream->Seek(aWhence, aOffset);
 }
 
@@ -319,7 +311,6 @@ InputStreamLengthWrapper::SetEOF() {
   NS_ENSURE_STATE(mInputStream);
   NS_ENSURE_STATE(mWeakSeekableInputStream);
 
-  mConsumed = true;
   return mWeakSeekableInputStream->SetEOF();
 }
 

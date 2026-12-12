@@ -1,6 +1,4 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*-
- * vim: set ts=8 sts=2 et sw=2 tw=80:
- * This Source Code Form is subject to the terms of the Mozilla Public
+/* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
@@ -22,17 +20,18 @@ enum class BindingKind : uint8_t {
   Var,
   Let,
   Const,
-#ifdef ENABLE_EXPLICIT_RESOURCE_MANAGEMENT
   Using,
-#endif
 
   // So you think named lambda callee names are consts? Nope! They don't
   // throw when being assigned to in sloppy mode.
   NamedLambdaCallee,
 
   // ClassBodyScope bindings that aren't bindings in the spec, but are put into
-  // a scope as an implementation detail: `.privateBrand`,
-  // `.staticInitializers`, private names, and private accessor functions.
+  // a scope as an implementation detail: `.privateBrand`, `.fieldKeys`, private
+  // names, and private accessor functions.
+  //
+  // Like PrivateMethod bindings, these are only written when they're
+  // initialized.
   Synthetic,
 
   // ClassBodyScope binding that stores the function object for a non-static
@@ -41,11 +40,8 @@ enum class BindingKind : uint8_t {
 };
 
 static inline bool BindingKindIsLexical(BindingKind kind) {
-  return kind == BindingKind::Let || kind == BindingKind::Const
-#ifdef ENABLE_EXPLICIT_RESOURCE_MANAGEMENT
-         || kind == BindingKind::Using
-#endif
-      ;
+  return kind == BindingKind::Let || kind == BindingKind::Const ||
+         kind == BindingKind::Using;
 }
 
 class BindingLocation {
@@ -92,13 +88,7 @@ class BindingLocation {
     return BindingLocation(Kind::NamedLambdaCallee, UINT32_MAX);
   }
 
-  bool operator==(const BindingLocation& other) const {
-    return kind_ == other.kind_ && slot_ == other.slot_;
-  }
-
-  bool operator!=(const BindingLocation& other) const {
-    return !operator==(other);
-  }
+  bool operator==(const BindingLocation& other) const = default;
 
   Kind kind() const { return kind_; }
 

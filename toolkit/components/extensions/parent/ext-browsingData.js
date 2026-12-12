@@ -8,7 +8,8 @@ ChromeUtils.defineESModuleGetters(this, {
   // This helper contains the platform-specific bits of browsingData.
   BrowsingDataDelegate: "resource:///modules/ExtensionBrowsingData.sys.mjs",
   LoginHelper: "resource://gre/modules/LoginHelper.sys.mjs",
-  ServiceWorkerCleanUp: "resource://gre/modules/ServiceWorkerCleanUp.sys.mjs",
+  ServiceWorkerCleanUp:
+    "moz-src:///toolkit/components/cleardata/ServiceWorkerCleanUp.sys.mjs",
   setTimeout: "resource://gre/modules/Timer.sys.mjs",
 });
 
@@ -210,6 +211,24 @@ const clearLocalStorage = async function (options) {
       message: "Firefox does not support clearing localStorage with 'since'.",
     });
   }
+  const notifySessionStorage = function (hostname, cookieStoreId) {
+    if (hostname || cookieStoreId) {
+      const entry = Cc["@mozilla.org/clear-by-site-entry;1"].createInstance(
+        Ci.nsIClearBySiteEntry
+      );
+
+      entry.schemelessSite = hostname || "";
+      entry.patternJSON = cookieStoreId
+        ? JSON.stringify(
+            getOriginAttributesPatternForCookieStoreId(cookieStoreId)
+          )
+        : "";
+
+      Services.obs.notifyObservers(entry, "extension:purge-sessionStorage");
+    } else {
+      Services.obs.notifyObservers(null, "extension:purge-sessionStorage");
+    }
+  };
 
   // The legacy LocalStorage implementation that will eventually be removed
   // depends on this observer notification.  Some other subsystems like
@@ -222,9 +241,12 @@ const clearLocalStorage = async function (options) {
         "extension:purge-localStorage",
         hostname
       );
+
+      notifySessionStorage(hostname, options.cookieStoreId);
     }
   } else {
     Services.obs.notifyObservers(null, "extension:purge-localStorage");
+    notifySessionStorage(null, options.cookieStoreId);
   }
 
   if (Services.domStorageManager.nextGenLocalStorageEnabled) {
@@ -239,7 +261,8 @@ const clearPasswords = async function (options) {
   for (let login of await LoginHelper.getAllUserFacingLogins()) {
     login.QueryInterface(Ci.nsILoginMetaInfo);
     if (!options.since || login.timePasswordChanged >= options.since) {
-      Services.logins.removeLogin(login);
+      await Services.logins.removeLoginAsync(login);
+      // TODO Bug 2014169: cleanup clearPassword workaround introduced to prevent Services.logins.removeLogin from blocking the main thread for too long
       if (++yieldCounter % YIELD_PERIOD == 0) {
         await new Promise(resolve => setTimeout(resolve, 0)); // Don't block the main thread too long.
       }

@@ -84,6 +84,27 @@ function waitForScrollEndFallbackToDelayWithoutScrollEvent(eventTargets) {
   });
 }
 
+// Waits for the end of scrolling, but resolves after the given timeout if no
+// scroll event occurs.
+function waitForScrollEndOrTimeout(eventTarget, timeout) {
+  const rafTimeout = new Promise(resolve => {
+    const startTime = performance.now();
+    const tick = () => {
+      if (performance.now() - startTime >= timeout) {
+        resolve();
+      } else {
+        requestAnimationFrame(tick);
+      }
+    };
+    requestAnimationFrame(tick);
+  });
+
+  return Promise.race([
+    waitForScrollEndFallbackToDelayWithoutScrollEvent(eventTarget),
+    rafTimeout
+  ]);
+}
+
 async function waitForPointercancelEvent(test, target, timeoutMs = 500) {
   return waitForEvent("pointercancel", test, target, timeoutMs);
 }
@@ -95,8 +116,9 @@ async function waitForScrollReset(test, scroller, x = 0, y = 0) {
     if (scroller.scrollLeft == x && scroller.scrollTop == y) {
       resolve();
     } else {
-      const eventTarget =
-        scroller == document.scrollingElement ? document : scroller;
+      const eventTarget = scroller == scroller.ownerDocument.scrollingElement ?
+          scroller.ownerDocument :
+          scroller;
       scroller.scrollTo(x, y);
       waitForScrollendEventNoTimeout(eventTarget).then(resolve);
     }
@@ -105,10 +127,15 @@ async function waitForScrollReset(test, scroller, x = 0, y = 0) {
 
 async function createScrollendPromiseForTarget(test,
                                                target_div,
-                                               timeoutMs = 500) {
+                                               timeoutMs = 500,
+                                               targetIsRoot = false) {
   return waitForScrollendEvent(test, target_div, timeoutMs).then(evt => {
     assert_false(evt.cancelable, 'Event is not cancelable');
-    assert_false(evt.bubbles, 'Event targeting element does not bubble');
+    if (targetIsRoot) {
+      assert_true(evt.bubbles, 'Event targeting element does not bubble');
+    } else {
+      assert_false(evt.bubbles, 'Event targeting element does not bubble');
+    }
   });
 }
 
@@ -185,6 +212,19 @@ async function waitForCompositorReady() {
   const animation =
       document.body.animate({ opacity: [ 0, 1 ] }, {duration: 1 });
   return animation.finished;
+}
+
+// Overlay scrollbars are not visible by default, so this initiates a scroll to
+// show the scrollbar and then restores the initial scroll position.
+async function ensureOverlayScrollbarVisible(scroller =
+                                                 document.scrollingElement) {
+  await waitForCompositorReady();
+  const initialLeft = scroller.scrollLeft;
+  const initialTop = scroller.scrollTop;
+  scroller.scrollTo(initialLeft == 0 ? 1 : initialLeft - 1,
+                    initialTop == 0 ? 1 : initialTop - 1);
+  await waitForCompositorCommit();
+  scroller.scrollTo(initialLeft, initialTop);
 }
 
 function waitForNextFrame() {
@@ -339,4 +379,24 @@ function scrollElementLeft(element, scroll_amount) {
   let actions = new test_driver.Actions()
   .scroll(x, y, delta_x, delta_y, {origin: element});
   return  actions.send();
+}
+
+async function scrollElementByKeyboard(key) {
+  const KEY_CODE_MAP = {
+    'ArrowLeft':  '\uE012',
+    'ArrowUp':    '\uE013',
+    'ArrowRight': '\uE014',
+    'ArrowDown':  '\uE015',
+  };
+
+  if (!KEY_CODE_MAP.hasOwnProperty(key)) {
+    return Promise.reject(`Invalid key for scrollElementByKeyboard: ${key}`);
+  }
+  const code = KEY_CODE_MAP[key];
+  for (let i = 0; i < 10; i++) {
+    await new test_driver.Actions()
+      .keyDown(code)
+      .keyUp(code)
+      .send();
+  }
 }

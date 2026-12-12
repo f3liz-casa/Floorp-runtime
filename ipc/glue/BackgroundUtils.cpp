@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this file,
  * You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -189,7 +187,7 @@ already_AddRefed<nsIContentSecurityPolicy> CSPInfoToCSP(
   nsresult stackResult;
   nsresult& rv = aOptionalResult ? *aOptionalResult : stackResult;
 
-  RefPtr<nsCSPContext> csp = new nsCSPContext();
+  RefPtr csp = MakeRefPtr<nsCSPContext>();
 
   if (aRequestingDoc) {
     rv = csp->SetRequestContextWithDocument(aRequestingDoc);
@@ -370,97 +368,55 @@ bool IsPrincipalInfoPrivate(const PrincipalInfo& aPrincipalInfo) {
 
 already_AddRefed<nsIRedirectHistoryEntry> RHEntryInfoToRHEntry(
     const RedirectHistoryEntryInfo& aRHEntryInfo) {
-  auto principalOrErr = PrincipalInfoToPrincipal(aRHEntryInfo.principalInfo());
-  if (NS_WARN_IF(principalOrErr.isErr())) {
-    return nullptr;
-  }
-
-  nsCOMPtr<nsIPrincipal> principal = principalOrErr.unwrap();
-  nsCOMPtr<nsIURI> referrerUri = DeserializeURI(aRHEntryInfo.referrerUri());
-
   nsCOMPtr<nsIRedirectHistoryEntry> entry = new nsRedirectHistoryEntry(
-      principal, referrerUri, aRHEntryInfo.remoteAddress());
+      aRHEntryInfo.principal(), aRHEntryInfo.referrerUri(),
+      aRHEntryInfo.remoteAddress());
 
   return entry.forget();
 }
 
-nsresult RHEntryToRHEntryInfo(nsIRedirectHistoryEntry* aRHEntry,
-                              RedirectHistoryEntryInfo* aRHEntryInfo) {
+Result<RedirectHistoryEntryInfo, nsresult> RHEntryToRHEntryInfo(
+    nsIRedirectHistoryEntry* aRHEntry) {
   MOZ_ASSERT(aRHEntry);
-  MOZ_ASSERT(aRHEntryInfo);
 
-  nsresult rv;
-  aRHEntry->GetRemoteAddress(aRHEntryInfo->remoteAddress());
+  nsAutoCString remoteAddress;
+  MOZ_TRY(aRHEntry->GetRemoteAddress(remoteAddress));
 
   nsCOMPtr<nsIURI> referrerUri;
-  rv = aRHEntry->GetReferrerURI(getter_AddRefs(referrerUri));
-  NS_ENSURE_SUCCESS(rv, rv);
-  SerializeURI(referrerUri, aRHEntryInfo->referrerUri());
+  MOZ_TRY(aRHEntry->GetReferrerURI(getter_AddRefs(referrerUri)));
 
   nsCOMPtr<nsIPrincipal> principal;
-  rv = aRHEntry->GetPrincipal(getter_AddRefs(principal));
-  NS_ENSURE_SUCCESS(rv, rv);
+  MOZ_TRY(aRHEntry->GetPrincipal(getter_AddRefs(principal)));
+  if (NS_WARN_IF(!principal)) {
+    return Err(NS_ERROR_UNEXPECTED);
+  }
 
-  return PrincipalToPrincipalInfo(principal, &aRHEntryInfo->principalInfo());
+  return RedirectHistoryEntryInfo(WrapNotNull(principal), referrerUri,
+                                  remoteAddress);
 }
 
 nsresult LoadInfoToLoadInfoArgs(nsILoadInfo* aLoadInfo,
                                 LoadInfoArgs* outLoadInfoArgs) {
   nsresult rv = NS_OK;
-  Maybe<PrincipalInfo> loadingPrincipalInfo;
-  if (nsIPrincipal* loadingPrin = aLoadInfo->GetLoadingPrincipal()) {
-    loadingPrincipalInfo.emplace();
-    rv = PrincipalToPrincipalInfo(loadingPrin, loadingPrincipalInfo.ptr());
-    NS_ENSURE_SUCCESS(rv, rv);
-  }
 
-  PrincipalInfo triggeringPrincipalInfo;
-  rv = PrincipalToPrincipalInfo(aLoadInfo->TriggeringPrincipal(),
-                                &triggeringPrincipalInfo);
-  NS_ENSURE_SUCCESS(rv, rv);
-
-  Maybe<PrincipalInfo> principalToInheritInfo;
-  if (nsIPrincipal* principalToInherit = aLoadInfo->PrincipalToInherit()) {
-    principalToInheritInfo.emplace();
-    rv = PrincipalToPrincipalInfo(principalToInherit,
-                                  principalToInheritInfo.ptr());
-    NS_ENSURE_SUCCESS(rv, rv);
-  }
-
-  Maybe<PrincipalInfo> topLevelPrincipalInfo;
-  if (nsIPrincipal* topLevenPrin = aLoadInfo->GetTopLevelPrincipal()) {
-    topLevelPrincipalInfo.emplace();
-    rv = PrincipalToPrincipalInfo(topLevenPrin, topLevelPrincipalInfo.ptr());
-    NS_ENSURE_SUCCESS(rv, rv);
-  }
-
-  Maybe<URIParams> optionalResultPrincipalURI;
   nsCOMPtr<nsIURI> resultPrincipalURI;
-  Unused << aLoadInfo->GetResultPrincipalURI(
-      getter_AddRefs(resultPrincipalURI));
-  if (resultPrincipalURI) {
-    SerializeURI(resultPrincipalURI, optionalResultPrincipalURI);
-  }
+  (void)aLoadInfo->GetResultPrincipalURI(getter_AddRefs(resultPrincipalURI));
 
-  nsCString triggeringRemoteType;
+  RemoteType triggeringRemoteType;
   rv = aLoadInfo->GetTriggeringRemoteType(triggeringRemoteType);
   NS_ENSURE_SUCCESS(rv, rv);
 
   nsTArray<RedirectHistoryEntryInfo> redirectChainIncludingInternalRedirects;
   for (const nsCOMPtr<nsIRedirectHistoryEntry>& redirectEntry :
        aLoadInfo->RedirectChainIncludingInternalRedirects()) {
-    RedirectHistoryEntryInfo* entry =
-        redirectChainIncludingInternalRedirects.AppendElement();
-    rv = RHEntryToRHEntryInfo(redirectEntry, entry);
-    NS_ENSURE_SUCCESS(rv, rv);
+    redirectChainIncludingInternalRedirects.AppendElement(
+        MOZ_TRY(RHEntryToRHEntryInfo(redirectEntry)));
   }
 
   nsTArray<RedirectHistoryEntryInfo> redirectChain;
   for (const nsCOMPtr<nsIRedirectHistoryEntry>& redirectEntry :
        aLoadInfo->RedirectChain()) {
-    RedirectHistoryEntryInfo* entry = redirectChain.AppendElement();
-    rv = RHEntryToRHEntryInfo(redirectEntry, entry);
-    NS_ENSURE_SUCCESS(rv, rv);
+    redirectChain.AppendElement(MOZ_TRY(RHEntryToRHEntryInfo(redirectEntry)));
   }
 
   Maybe<IPCClientInfo> ipcClientInfo;
@@ -490,10 +446,10 @@ nsresult LoadInfoToLoadInfoArgs(nsILoadInfo* aLoadInfo,
   }
 
   nsAutoString cspNonce;
-  Unused << NS_WARN_IF(NS_FAILED(aLoadInfo->GetCspNonce(cspNonce)));
+  (void)NS_WARN_IF(NS_FAILED(aLoadInfo->GetCspNonce(cspNonce)));
 
   nsAutoString integrityMetadata;
-  Unused << NS_WARN_IF(
+  (void)NS_WARN_IF(
       NS_FAILED(aLoadInfo->GetIntegrityMetadata(integrityMetadata)));
 
   nsCOMPtr<nsICookieJarSettings> cookieJarSettings;
@@ -505,7 +461,7 @@ nsresult LoadInfoToLoadInfoArgs(nsILoadInfo* aLoadInfo,
       ->Serialize(cookieJarSettingsArgs);
 
   nsCOMPtr<nsIURI> unstrippedURI;
-  Unused << aLoadInfo->GetUnstrippedURI(getter_AddRefs(unstrippedURI));
+  (void)aLoadInfo->GetUnstrippedURI(getter_AddRefs(unstrippedURI));
 
   Maybe<bool> isThirdPartyContextToTopWindow;
   if (static_cast<LoadInfo*>(aLoadInfo)
@@ -517,23 +473,19 @@ nsresult LoadInfoToLoadInfoArgs(nsILoadInfo* aLoadInfo,
   Maybe<InterceptionInfoArg> interceptionInfoArg;
   nsIInterceptionInfo* interceptionInfo = aLoadInfo->InterceptionInfo();
   if (interceptionInfo) {
-    Maybe<PrincipalInfo> triggeringPrincipalInfo;
-    if (interceptionInfo->TriggeringPrincipal()) {
-      triggeringPrincipalInfo.emplace();
-      rv = PrincipalToPrincipalInfo(interceptionInfo->TriggeringPrincipal(),
-                                    triggeringPrincipalInfo.ptr());
+    nsIPrincipal* triggeringPrincipal = interceptionInfo->TriggeringPrincipal();
+    if (NS_WARN_IF(!triggeringPrincipal)) {
+      return NS_ERROR_UNEXPECTED;
     }
 
     nsTArray<RedirectHistoryEntryInfo> redirectChain;
     for (const nsCOMPtr<nsIRedirectHistoryEntry>& redirectEntry :
          interceptionInfo->RedirectChain()) {
-      RedirectHistoryEntryInfo* entry = redirectChain.AppendElement();
-      rv = RHEntryToRHEntryInfo(redirectEntry, entry);
-      NS_ENSURE_SUCCESS(rv, rv);
+      redirectChain.AppendElement(MOZ_TRY(RHEntryToRHEntryInfo(redirectEntry)));
     }
 
     interceptionInfoArg = Some(InterceptionInfoArg(
-        triggeringPrincipalInfo, interceptionInfo->ContentPolicyType(),
+        WrapNotNull(triggeringPrincipal), interceptionInfo->ContentPolicyType(),
         redirectChain, interceptionInfo->FromThirdParty()));
   }
 
@@ -560,12 +512,12 @@ nsresult LoadInfoToLoadInfoArgs(nsILoadInfo* aLoadInfo,
   }
 
   *outLoadInfoArgs = LoadInfoArgs(
-      loadingPrincipalInfo, triggeringPrincipalInfo, principalToInheritInfo,
-      topLevelPrincipalInfo, optionalResultPrincipalURI, triggeringRemoteType,
+      aLoadInfo->GetLoadingPrincipal(), aLoadInfo->TriggeringPrincipal(),
+      aLoadInfo->PrincipalToInherit(), aLoadInfo->GetTopLevelPrincipal(),
+      resultPrincipalURI, triggeringRemoteType,
       aLoadInfo->GetSandboxedNullPrincipalID(), aLoadInfo->GetSecurityFlags(),
       aLoadInfo->GetSandboxFlags(), aLoadInfo->GetTriggeringSandboxFlags(),
       aLoadInfo->GetTriggeringWindowId(),
-      aLoadInfo->GetTriggeringStorageAccess(),
       aLoadInfo->GetTriggeringFirstPartyClassificationFlags(),
       aLoadInfo->GetTriggeringThirdPartyClassificationFlags(),
       aLoadInfo->InternalContentPolicyType(),
@@ -577,19 +529,21 @@ nsresult LoadInfoToLoadInfoArgs(nsILoadInfo* aLoadInfo,
       aLoadInfo->GetBrowserWouldUpgradeInsecureRequests(),
       aLoadInfo->GetForceAllowDataURI(),
       aLoadInfo->GetAllowInsecureRedirectToDataURI(),
+      aLoadInfo->GetForceMediaDocument(),
       aLoadInfo->GetSkipContentPolicyCheckForWebRequest(),
       aLoadInfo->GetOriginalFrameSrcLoad(),
       aLoadInfo->GetForceInheritPrincipalDropped(),
       aLoadInfo->GetInnerWindowID(), aLoadInfo->GetBrowsingContextID(),
+      aLoadInfo->GetAssociatedBrowsingContextID(),
       aLoadInfo->GetFrameBrowsingContextID(),
       aLoadInfo->GetInitialSecurityCheckDone(),
       aLoadInfo->GetIsInThirdPartyContext(), isThirdPartyContextToTopWindow,
       aLoadInfo->GetIsOn3PCBExceptionList(), aLoadInfo->GetIsFormSubmission(),
       aLoadInfo->GetIsGETRequest(), aLoadInfo->GetSendCSPViolationEvents(),
       aLoadInfo->GetOriginAttributes(), redirectChainIncludingInternalRedirects,
-      redirectChain, aLoadInfo->GetHasInjectedCookieForCookieBannerHandling(),
-      aLoadInfo->GetSchemelessInput(), aLoadInfo->GetHttpsUpgradeTelemetry(),
-      ipcClientInfo, ipcReservedClientInfo, ipcInitialClientInfo, ipcController,
+      redirectChain, aLoadInfo->GetSchemelessInput(),
+      aLoadInfo->GetHttpsUpgradeTelemetry(), ipcClientInfo,
+      ipcReservedClientInfo, ipcInitialClientInfo, ipcController,
       aLoadInfo->CorsUnsafeHeaders(), aLoadInfo->GetForcePreflight(),
       aLoadInfo->GetIsPreflight(), aLoadInfo->GetLoadTriggeredFromExternal(),
       aLoadInfo->GetServiceWorkerTaintingSynthesized(),
@@ -603,27 +557,30 @@ nsresult LoadInfoToLoadInfoArgs(nsILoadInfo* aLoadInfo,
       aLoadInfo->GetAllowDeprecatedSystemRequests(),
       aLoadInfo->GetIsInDevToolsContext(), aLoadInfo->GetParserCreatedScript(),
       requestMode, aLoadInfo->GetIsFromProcessingFrameAttributes(),
-      aLoadInfo->GetIsMediaRequest(), aLoadInfo->GetIsMediaInitialRequest(),
-      aLoadInfo->GetIsFromObjectOrEmbed(), cookieJarSettingsArgs,
+      aLoadInfo->GetIsMediaRequest(), cookieJarSettingsArgs,
       aLoadInfo->GetRequestBlockingReason(), maybePolicyContainerToInherit,
       aLoadInfo->GetStoragePermission(), aLoadInfo->GetParentIpAddressSpace(),
       aLoadInfo->GetIpAddressSpace(), overriddenFingerprintingSettingsArg,
-      aLoadInfo->GetIsMetaRefresh(), aLoadInfo->GetLoadingEmbedderPolicy(),
+      aLoadInfo->GetIsMetaRefresh(),
+      aLoadInfo->GetActivatedFromNavigationalPrefetch(),
+      aLoadInfo->GetPrefetchCandidateMatched(),
+      aLoadInfo->GetLoadingEmbedderPolicy(),
       aLoadInfo->GetIsOriginTrialCoepCredentiallessEnabledForTopLevel(),
       unstrippedURI, interceptionInfoArg, aLoadInfo->GetIsNewWindowTarget(),
-      aLoadInfo->GetUserNavigationInvolvement());
+      aLoadInfo->GetUserNavigationInvolvement(),
+      aLoadInfo->GetContainerPermissionsPolicyInfo(), {});
 
   return NS_OK;
 }
 
 nsresult LoadInfoArgsToLoadInfo(const LoadInfoArgs& aLoadInfoArgs,
-                                const nsACString& aOriginRemoteType,
+                                const RemoteType& aOriginRemoteType,
                                 nsILoadInfo** outLoadInfo) {
   return LoadInfoArgsToLoadInfo(aLoadInfoArgs, aOriginRemoteType, nullptr,
                                 outLoadInfo);
 }
 nsresult LoadInfoArgsToLoadInfo(const LoadInfoArgs& aLoadInfoArgs,
-                                const nsACString& aOriginRemoteType,
+                                const RemoteType& aOriginRemoteType,
                                 nsINode* aCspToInheritLoadingContext,
                                 nsILoadInfo** outLoadInfo) {
   RefPtr<LoadInfo> loadInfo;
@@ -637,43 +594,26 @@ nsresult LoadInfoArgsToLoadInfo(const LoadInfoArgs& aLoadInfoArgs,
 }
 
 nsresult LoadInfoArgsToLoadInfo(const LoadInfoArgs& aLoadInfoArgs,
-                                const nsACString& aOriginRemoteType,
+                                const RemoteType& aOriginRemoteType,
                                 LoadInfo** outLoadInfo) {
   return LoadInfoArgsToLoadInfo(aLoadInfoArgs, aOriginRemoteType, nullptr,
                                 outLoadInfo);
 }
 nsresult LoadInfoArgsToLoadInfo(const LoadInfoArgs& loadInfoArgs,
-                                const nsACString& aOriginRemoteType,
+                                const RemoteType& aOriginRemoteType,
                                 nsINode* aCspToInheritLoadingContext,
                                 LoadInfo** outLoadInfo) {
-  nsCOMPtr<nsIPrincipal> loadingPrincipal;
-  if (loadInfoArgs.requestingPrincipalInfo().isSome()) {
-    auto loadingPrincipalOrErr =
-        PrincipalInfoToPrincipal(loadInfoArgs.requestingPrincipalInfo().ref());
-    if (NS_WARN_IF(loadingPrincipalOrErr.isErr())) {
-      return loadingPrincipalOrErr.unwrapErr();
-    }
-    loadingPrincipal = loadingPrincipalOrErr.unwrap();
-  }
+  nsCOMPtr<nsIPrincipal> loadingPrincipal = loadInfoArgs.requestingPrincipal();
 
-  auto triggeringPrincipalOrErr =
-      PrincipalInfoToPrincipal(loadInfoArgs.triggeringPrincipalInfo());
-  if (NS_WARN_IF(triggeringPrincipalOrErr.isErr())) {
-    return triggeringPrincipalOrErr.unwrapErr();
-  }
   nsCOMPtr<nsIPrincipal> triggeringPrincipal =
-      triggeringPrincipalOrErr.unwrap();
+      loadInfoArgs.triggeringPrincipal();
+  if (NS_WARN_IF(!triggeringPrincipal)) {
+    return NS_ERROR_UNEXPECTED;
+  }
 
   nsCOMPtr<nsIPrincipal> principalToInherit;
-  nsCOMPtr<nsIPrincipal> flattenedPrincipalToInherit;
-  if (loadInfoArgs.principalToInheritInfo().isSome()) {
-    auto principalToInheritOrErr =
-        PrincipalInfoToPrincipal(loadInfoArgs.principalToInheritInfo().ref());
-    if (NS_WARN_IF(principalToInheritOrErr.isErr())) {
-      return principalToInheritOrErr.unwrapErr();
-    }
-    flattenedPrincipalToInherit = principalToInheritOrErr.unwrap();
-  }
+  nsCOMPtr<nsIPrincipal> flattenedPrincipalToInherit =
+      loadInfoArgs.principalToInherit();
 
   if (XRE_IsContentProcess()) {
     auto targetBrowsingContextId = loadInfoArgs.frameBrowsingContextID()
@@ -696,25 +636,13 @@ nsresult LoadInfoArgsToLoadInfo(const LoadInfoArgs& loadInfoArgs,
       }
     }
   }
-  if (!principalToInherit && loadInfoArgs.principalToInheritInfo().isSome()) {
+  if (!principalToInherit) {
     principalToInherit = flattenedPrincipalToInherit;
   }
 
-  nsCOMPtr<nsIPrincipal> topLevelPrincipal;
-  if (loadInfoArgs.topLevelPrincipalInfo().isSome()) {
-    auto topLevelPrincipalOrErr =
-        PrincipalInfoToPrincipal(loadInfoArgs.topLevelPrincipalInfo().ref());
-    if (NS_WARN_IF(topLevelPrincipalOrErr.isErr())) {
-      return topLevelPrincipalOrErr.unwrapErr();
-    }
-    topLevelPrincipal = topLevelPrincipalOrErr.unwrap();
-  }
+  nsCOMPtr<nsIPrincipal> topLevelPrincipal = loadInfoArgs.topLevelPrincipal();
 
-  nsCOMPtr<nsIURI> resultPrincipalURI;
-  if (loadInfoArgs.resultPrincipalURI().isSome()) {
-    resultPrincipalURI = DeserializeURI(loadInfoArgs.resultPrincipalURI());
-    NS_ENSURE_TRUE(resultPrincipalURI, NS_ERROR_UNEXPECTED);
-  }
+  nsCOMPtr<nsIURI> resultPrincipalURI(loadInfoArgs.resultPrincipalURI());
 
   // If we received this message from a content process, reset
   // triggeringRemoteType to the process which sent us the message. If the
@@ -724,8 +652,8 @@ nsresult LoadInfoArgsToLoadInfo(const LoadInfoArgs& loadInfoArgs,
   // This means that the triggering remote type will be reset if a LoadInfo is
   // bounced through a content process, as the LoadInfo can no longer be
   // validated to be coming from the originally specified remote type.
-  nsCString triggeringRemoteType = loadInfoArgs.triggeringRemoteType();
-  if (aOriginRemoteType != NOT_REMOTE_TYPE &&
+  RemoteType triggeringRemoteType = loadInfoArgs.triggeringRemoteType();
+  if (!aOriginRemoteType.IsNotRemote() &&
       aOriginRemoteType != triggeringRemoteType) {
     triggeringRemoteType = aOriginRemoteType;
   }
@@ -761,6 +689,12 @@ nsresult LoadInfoArgsToLoadInfo(const LoadInfoArgs& loadInfoArgs,
     if (parentBC) {
       LoadInfo::ComputeAncestors(parentBC->Canonical(), ancestorPrincipals,
                                  ancestorBrowsingContextIDs);
+    }
+  } else {
+    // Fill out (possibly redacted) ancestor principals for
+    // Location.ancestorOrigins
+    for (const auto& principal : loadInfoArgs.ancestorOrigins()) {
+      ancestorPrincipals.AppendElement(principal);
     }
   }
 
@@ -824,16 +758,6 @@ nsresult LoadInfoArgsToLoadInfo(const LoadInfoArgs& loadInfoArgs,
   if (loadInfoArgs.interceptionInfo().isSome()) {
     const InterceptionInfoArg& interceptionInfoArg =
         loadInfoArgs.interceptionInfo().ref();
-    nsCOMPtr<nsIPrincipal> triggeringPrincipal;
-    if (interceptionInfoArg.triggeringPrincipalInfo().isSome()) {
-      auto triggeringPrincipalOrErr = PrincipalInfoToPrincipal(
-          interceptionInfoArg.triggeringPrincipalInfo().ref());
-      if (NS_WARN_IF(triggeringPrincipalOrErr.isErr())) {
-        return triggeringPrincipalOrErr.unwrapErr();
-      }
-      triggeringPrincipal = triggeringPrincipalOrErr.unwrap();
-    }
-
     RedirectHistoryArray redirectChain;
     for (const RedirectHistoryEntryInfo& entryInfo :
          interceptionInfoArg.redirectChain()) {
@@ -844,8 +768,9 @@ nsresult LoadInfoArgsToLoadInfo(const LoadInfoArgs& loadInfoArgs,
     }
 
     interceptionInfo = new InterceptionInfo(
-        triggeringPrincipal, interceptionInfoArg.contentPolicyType(),
-        redirectChain, interceptionInfoArg.fromThirdParty());
+        interceptionInfoArg.triggeringPrincipal(),
+        interceptionInfoArg.contentPolicyType(), redirectChain,
+        interceptionInfoArg.fromThirdParty());
   }
 
   RefPtr<PolicyContainer> policyContainerToInherit;
@@ -860,76 +785,31 @@ nsresult LoadInfoArgsToLoadInfo(const LoadInfoArgs& loadInfoArgs,
   RefPtr<mozilla::net::LoadInfo> loadInfo = new mozilla::net::LoadInfo(
       loadingPrincipal, triggeringPrincipal, principalToInherit,
       topLevelPrincipal, resultPrincipalURI, cookieJarSettings,
-      policyContainerToInherit, triggeringRemoteType,
-      loadInfoArgs.sandboxedNullPrincipalID(), clientInfo, reservedClientInfo,
-      initialClientInfo, controller, loadInfoArgs.securityFlags(),
-      loadInfoArgs.sandboxFlags(), loadInfoArgs.triggeringSandboxFlags(),
-      loadInfoArgs.triggeringWindowId(), loadInfoArgs.triggeringStorageAccess(),
-      loadInfoArgs.triggeringFirstPartyClassificationFlags(),
-      loadInfoArgs.triggeringThirdPartyClassificationFlags(),
+      policyContainerToInherit, loadInfoArgs.containerPermissionsPolicyInfo(),
+      triggeringRemoteType, loadInfoArgs.sandboxedNullPrincipalID(), clientInfo,
+      reservedClientInfo, initialClientInfo, controller,
+      loadInfoArgs.securityFlags(), loadInfoArgs.sandboxFlags(),
       loadInfoArgs.contentPolicyType(),
+      loadInfoArgs.serviceWorkerTaintingSynthesized(),
       static_cast<LoadTainting>(loadInfoArgs.tainting()),
-      loadInfoArgs.blockAllMixedContent(),
-      loadInfoArgs.upgradeInsecureRequests(),
-      loadInfoArgs.browserUpgradeInsecureRequests(),
-      loadInfoArgs.browserDidUpgradeInsecureRequests(),
-      loadInfoArgs.browserWouldUpgradeInsecureRequests(),
-      loadInfoArgs.forceAllowDataURI(),
-      loadInfoArgs.allowInsecureRedirectToDataURI(),
-      loadInfoArgs.skipContentPolicyCheckForWebRequest(),
-      loadInfoArgs.originalFrameSrcLoad(),
-      loadInfoArgs.forceInheritPrincipalDropped(), loadInfoArgs.innerWindowID(),
-      loadInfoArgs.browsingContextID(), loadInfoArgs.frameBrowsingContextID(),
-      loadInfoArgs.initialSecurityCheckDone(),
+
+#define DEFINE_ARGUMENT(_t, _n, name, _d) loadInfoArgs.name(),
+      LOADINFO_FOR_EACH_FIELD(DEFINE_ARGUMENT, LOADINFO_DUMMY_SETTER)
+#undef DEFINE_ARGUMENT
+
+          loadInfoArgs.initialSecurityCheckDone(),
       loadInfoArgs.isInThirdPartyContext(), isThirdPartyContextToTopWindow,
-      loadInfoArgs.isOn3PCBExceptionList(), loadInfoArgs.isFormSubmission(),
-      loadInfoArgs.isGETRequest(), loadInfoArgs.sendCSPViolationEvents(),
       loadInfoArgs.originAttributes(),
       std::move(redirectChainIncludingInternalRedirects),
       std::move(redirectChain), std::move(ancestorPrincipals),
       ancestorBrowsingContextIDs, loadInfoArgs.corsUnsafeHeaders(),
-      loadInfoArgs.forcePreflight(), loadInfoArgs.isPreflight(),
-      loadInfoArgs.loadTriggeredFromExternal(),
-      loadInfoArgs.serviceWorkerTaintingSynthesized(),
-      loadInfoArgs.documentHasUserInteracted(),
-      loadInfoArgs.allowListFutureDocumentsCreatedFromThisRedirectChain(),
-      loadInfoArgs.needForCheckingAntiTrackingHeuristic(),
-      loadInfoArgs.cspNonce(), loadInfoArgs.integrityMetadata(),
-      loadInfoArgs.skipContentSniffing(), loadInfoArgs.httpsOnlyStatus(),
-      loadInfoArgs.hstsStatus(), loadInfoArgs.hasValidUserGestureActivation(),
-      loadInfoArgs.textDirectiveUserActivation(),
+      loadInfoArgs.loadTriggeredFromExternal(), loadInfoArgs.cspNonce(),
+      loadInfoArgs.integrityMetadata(),
       // This function is only called for moving LoadInfo across processes.
       // Same-document navigation won't cross process boundaries.
-      /* aIsSameDocumentNavigation */ false,
-      loadInfoArgs.allowDeprecatedSystemRequests(),
-      loadInfoArgs.isInDevToolsContext(), loadInfoArgs.parserCreatedScript(),
-      loadInfoArgs.requestMode(), loadInfoArgs.storagePermission(),
-      loadInfoArgs.parentIPAddressSpace(), loadInfoArgs.ipAddressSpace(),
-      overriddenFingerprintingSettings, loadInfoArgs.isMetaRefresh(),
-      loadInfoArgs.requestBlockingReason(), loadingContext,
-      loadInfoArgs.loadingEmbedderPolicy(),
-      loadInfoArgs.originTrialCoepCredentiallessEnabledForTopLevel(),
-      loadInfoArgs.unstrippedURI(), interceptionInfo,
-      loadInfoArgs.hasInjectedCookieForCookieBannerHandling(),
-      loadInfoArgs.schemelessInput(), loadInfoArgs.httpsUpgradeTelemetry(),
-      loadInfoArgs.isNewWindowTarget(),
-      loadInfoArgs.userNavigationInvolvement());
-
-  if (loadInfoArgs.isFromProcessingFrameAttributes()) {
-    loadInfo->SetIsFromProcessingFrameAttributes();
-  }
-
-  if (loadInfoArgs.isMediaRequest()) {
-    loadInfo->SetIsMediaRequest(true);
-
-    if (loadInfoArgs.isMediaInitialRequest()) {
-      loadInfo->SetIsMediaInitialRequest(true);
-    }
-  }
-
-  if (loadInfoArgs.isFromObjectOrEmbed()) {
-    loadInfo->SetIsFromObjectOrEmbed(true);
-  }
+      /* aIsSameDocumentNavigation */ false, overriddenFingerprintingSettings,
+      loadingContext, loadInfoArgs.unstrippedURI(), interceptionInfo,
+      loadInfoArgs.schemelessInput(), loadInfoArgs.userNavigationInvolvement());
 
   loadInfo.forget(outLoadInfo);
   return NS_OK;
@@ -944,7 +824,7 @@ void LoadInfoToParentLoadInfoForwarder(
   }
 
   uint32_t tainting = nsILoadInfo::TAINTING_BASIC;
-  Unused << aLoadInfo->GetTainting(&tainting);
+  (void)aLoadInfo->GetTainting(&tainting);
 
   Maybe<CookieJarSettingsArgs> cookieJarSettingsArgs;
 
@@ -960,7 +840,7 @@ void LoadInfoToParentLoadInfoForwarder(
   }
 
   nsCOMPtr<nsIURI> unstrippedURI;
-  Unused << aLoadInfo->GetUnstrippedURI(getter_AddRefs(unstrippedURI));
+  (void)aLoadInfo->GetUnstrippedURI(getter_AddRefs(unstrippedURI));
 
   Maybe<bool> isThirdPartyContextToTopWindow;
   if (static_cast<LoadInfo*>(aLoadInfo)
@@ -991,11 +871,10 @@ void LoadInfoToParentLoadInfoForwarder(
       aLoadInfo->GetIsInDevToolsContext(), aLoadInfo->GetParserCreatedScript(),
       requestMode, aLoadInfo->GetTriggeringSandboxFlags(),
       aLoadInfo->GetTriggeringWindowId(),
-      aLoadInfo->GetTriggeringStorageAccess(),
       aLoadInfo->GetServiceWorkerTaintingSynthesized(),
       aLoadInfo->GetDocumentHasUserInteracted(),
       aLoadInfo->GetAllowListFutureDocumentsCreatedFromThisRedirectChain(),
-      cookieJarSettingsArgs, aLoadInfo->GetContainerFeaturePolicyInfo(),
+      cookieJarSettingsArgs, aLoadInfo->GetContainerPermissionsPolicyInfo(),
       aLoadInfo->GetRequestBlockingReason(), aLoadInfo->GetStoragePermission(),
       overriddenFingerprintingSettingsArg, aLoadInfo->GetIsMetaRefresh(),
       isThirdPartyContextToTopWindow, aLoadInfo->GetIsInThirdPartyContext(),
@@ -1050,10 +929,6 @@ nsresult MergeParentLoadInfoForwarder(
   rv = aLoadInfo->SetTriggeringWindowId(aForwarderArgs.triggeringWindowId());
   NS_ENSURE_SUCCESS(rv, rv);
 
-  rv = aLoadInfo->SetTriggeringStorageAccess(
-      aForwarderArgs.triggeringStorageAccess());
-  NS_ENSURE_SUCCESS(rv, rv);
-
   rv = aLoadInfo->SetHasValidUserGestureActivation(
       aForwarderArgs.hasValidUserGestureActivation());
   NS_ENSURE_SUCCESS(rv, rv);
@@ -1101,7 +976,7 @@ nsresult MergeParentLoadInfoForwarder(
   rv = aLoadInfo->SetIsMetaRefresh(aForwarderArgs.isMetaRefresh());
   NS_ENSURE_SUCCESS(rv, rv);
 
-  const Maybe<RFPTargetSet> overriddenFingerprintingSettings =
+  const Maybe<RFPTargetSet>& overriddenFingerprintingSettings =
       aForwarderArgs.overriddenFingerprintingSettings();
   if (overriddenFingerprintingSettings.isSome()) {
     aLoadInfo->SetOverriddenFingerprintingSettings(
@@ -1126,9 +1001,9 @@ nsresult MergeParentLoadInfoForwarder(
   rv = aLoadInfo->SetUnstrippedURI(aForwarderArgs.unstrippedURI());
   NS_ENSURE_SUCCESS(rv, rv);
 
-  if (aForwarderArgs.containerFeaturePolicyInfo()) {
-    aLoadInfo->SetContainerFeaturePolicyInfo(
-        *aForwarderArgs.containerFeaturePolicyInfo());
+  if (aForwarderArgs.containerPermissionsPolicyInfo()) {
+    aLoadInfo->SetContainerPermissionsPolicyInfo(
+        *aForwarderArgs.containerPermissionsPolicyInfo());
   }
 
   aLoadInfo->SetUserNavigationInvolvement(

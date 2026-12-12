@@ -446,9 +446,9 @@ impl BlockContext<'_> {
         // and negative values in a single instruction: negative values of
         // `input_id` get treated as very large positive values.
         let restricted_id = self.gen_id();
-        block.body.push(Instruction::ext_inst(
+        block.body.push(Instruction::ext_inst_gl_op(
             self.writer.gl450_ext_inst_id,
-            spirv::GLOp::UMin,
+            spirv::GlslStd450Op::UMin,
             type_id,
             restricted_id,
             &[input_id, limit_id],
@@ -580,9 +580,9 @@ impl BlockContext<'_> {
         // and negative values in a single instruction: negative values of
         // `coordinates` get treated as very large positive values.
         let restricted_coordinates_id = self.gen_id();
-        block.body.push(Instruction::ext_inst(
+        block.body.push(Instruction::ext_inst_gl_op(
             self.writer.gl450_ext_inst_id,
-            spirv::GLOp::UMin,
+            spirv::GlslStd450Op::UMin,
             coordinates.type_id,
             restricted_coordinates_id,
             &[coordinates.value_id, coordinate_limit_id],
@@ -843,7 +843,42 @@ impl BlockContext<'_> {
 
         let sampler_id = self.get_handle_id(sampler);
 
-        let coordinates = self.write_image_coordinates(coordinate, array_index, block)?;
+        let mut coordinates = self.write_image_coordinates(coordinate, array_index, block)?;
+        let is_cube = matches!(
+            self.ir_module.types[image_type].inner,
+            crate::TypeInner::Image {
+                dim: crate::ImageDimension::Cube,
+                ..
+            }
+        );
+        if is_cube {
+            // Replace NaN components of the direction with zero so that cube
+            // face selection behaves consistently across drivers.
+            let size = coordinates
+                .size
+                .ok_or(Error::Validation("cube coordinate type"))?;
+            let bool_type_id = self.get_numeric_type_id(NumericType::Vector {
+                size,
+                scalar: crate::Scalar::BOOL,
+            });
+            let is_nan_id = self.gen_id();
+            block.body.push(Instruction::relational(
+                spirv::Op::IsNan,
+                bool_type_id,
+                is_nan_id,
+                coordinates.value_id,
+            ));
+            let zero_id = self.writer.get_constant_null(coordinates.type_id);
+            let sanitized_id = self.gen_id();
+            block.body.push(Instruction::select(
+                coordinates.type_id,
+                sanitized_id,
+                is_nan_id,
+                zero_id,
+                coordinates.value_id,
+            ));
+            coordinates.value_id = sanitized_id;
+        }
         let coordinates_id = if clamp_to_edge {
             self.writer.require_any(
                 "clamp sample coordinates to edge",
@@ -923,9 +958,9 @@ impl BlockContext<'_> {
 
             // Clamp the coords to the calculated margins
             let clamped_coords_id = self.gen_id();
-            block.body.push(Instruction::ext_inst(
+            block.body.push(Instruction::ext_inst_gl_op(
                 self.writer.gl450_ext_inst_id,
-                spirv::GLOp::NClamp,
+                spirv::GlslStd450Op::NClamp,
                 vec2f_type_id,
                 clamped_coords_id,
                 &[coordinates.value_id, margin_left_id, margin_right_id],

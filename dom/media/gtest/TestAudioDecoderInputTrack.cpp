@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 2; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim:set ts=2 sw=2 sts=2 et cindent: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this file,
  * You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -13,6 +11,7 @@
 #include "VideoUtils.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "mozilla/ScopeExit.h"
 #include "mozilla/gtest/WaitFor.h"
 #include "nsThreadUtils.h"
 
@@ -30,7 +29,7 @@ constexpr uint32_t kChannels = 2;
 class MockTestGraph : public MediaTrackGraphImpl {
  public:
   explicit MockTestGraph(TrackRate aRate)
-      : MediaTrackGraphImpl(0, aRate, nullptr, NS_GetCurrentThread()) {
+      : MediaTrackGraphImpl(0, aRate, nullptr, AbstractThread::GetCurrent()) {
     ON_CALL(*this, OnGraphThread).WillByDefault(Return(true));
   }
 
@@ -59,7 +58,7 @@ class MockTestGraph : public MediaTrackGraphImpl {
 
     MOCK_METHOD0(Start, void());
     MOCK_METHOD0(Shutdown, void());
-    MOCK_METHOD0(IterationDuration, uint32_t());
+    MOCK_METHOD0(IterationDuration, TimeDuration());
     MOCK_METHOD0(EnsureNextIteration, void());
     MOCK_CONST_METHOD0(OnThread, bool());
     MOCK_CONST_METHOD0(ThreadRunning, bool());
@@ -67,8 +66,6 @@ class MockTestGraph : public MediaTrackGraphImpl {
    protected:
     ~MockDriver() = default;
   };
-
-  bool mEnableFakeAppend = false;
 };
 
 AudioData* CreateAudioDataFromInfo(uint32_t aFrames, const AudioInfo& aInfo) {
@@ -81,10 +78,9 @@ AudioDecoderInputTrack* CreateTrack(MediaTrackGraph* aGraph,
                                     nsISerialEventTarget* aThread,
                                     const AudioInfo& aInfo,
                                     float aPlaybackRate = 1.0,
-                                    float aVolume = 1.0,
                                     bool aPreservesPitch = true) {
   return AudioDecoderInputTrack::Create(aGraph, aThread, aInfo, aPlaybackRate,
-                                        aVolume, aPreservesPitch);
+                                        aPreservesPitch);
 }
 
 class TestAudioDecoderInputTrack : public testing::Test {
@@ -104,9 +100,7 @@ class TestAudioDecoderInputTrack : public testing::Test {
     // before the `Destroy()`.
     mTrack->Close();
     mTrack->Destroy();
-    // Remove the reference of the track from the mock graph, and then release
-    // the self-reference of mock graph.
-    mGraph->RemoveTrackGraphThread(mTrack);
+    // Release the self-reference of mock graph.
     mGraph->Destroy();
   }
 
@@ -156,7 +150,7 @@ TEST_F(TestAudioDecoderInputTrack, BasicAppendData) {
 
   // Expected: outputDuration=20, outputFrames=5, outputSilence=15
   RefPtr<AudioData> audio1 = CreateAudioData(5);
-  mTrack->AppendData(audio1, nullptr);
+  mTrack->AppendData(audio1, PRINCIPAL_HANDLE_NONE);
   start = end;
   end += 10;
   mTrack->ProcessInput(start, end, kNoFlags);
@@ -166,7 +160,7 @@ TEST_F(TestAudioDecoderInputTrack, BasicAppendData) {
 
   // Expected: outputDuration=30, outputFrames=15, outputSilence=15
   RefPtr<AudioData> audio2 = CreateAudioData(10);
-  mTrack->AppendData(audio2, nullptr);
+  mTrack->AppendData(audio2, PRINCIPAL_HANDLE_NONE);
   start = end;
   end += 10;
   mTrack->ProcessInput(start, end, kNoFlags);
@@ -194,7 +188,7 @@ TEST_F(TestAudioDecoderInputTrack, ClearFuture) {
   // Start from [0:10] and each time we move the time by 10ms.
   // Expected: appended=30, expected duration=10
   RefPtr<AudioData> audio1 = CreateAudioData(30);
-  mTrack->AppendData(audio1, nullptr);
+  mTrack->AppendData(audio1, PRINCIPAL_HANDLE_NONE);
   TrackTime start = 0;
   TrackTime end = 10;
   mTrack->ProcessInput(start, end, kNoFlags);
@@ -218,7 +212,7 @@ TEST_F(TestAudioDecoderInputTrack, ClearFuture) {
   // Test appending data again, to see if we can append data correctly after
   // calling `ClearFutureData()`.
   RefPtr<AudioData> audio2 = CreateAudioData(10);
-  mTrack->AppendData(audio2, nullptr);
+  mTrack->AppendData(audio2, PRINCIPAL_HANDLE_NONE);
   start = end;
   end += 10;
   mTrack->ProcessInput(start, end, kNoFlags);
@@ -251,11 +245,29 @@ TEST_F(TestAudioDecoderInputTrack, ClearFuture) {
             (audio1->Frames() - 10 /* got clear */) + audio2->Frames());
 }
 
+TEST_F(TestAudioDecoderInputTrack, ClearFutureTimeStretched) {
+  RefPtr<AudioDecoderInputTrack> track =
+      CreateTrack(mGraph, NS_GetCurrentThread(), mInfo, 0.5, false);
+  RefPtr<AudioData> audio = CreateAudioData(4096);
+  track->AppendData(audio, PRINCIPAL_HANDLE_NONE);
+  track->ProcessInput(0, 10, kNoFlags);
+
+  track->ClearFutureData();
+  track->ProcessInput(10, 20, kNoFlags);
+
+  AudioSegment output;
+  output.AppendSlice(*track->GetData(), 10, 20);
+  EXPECT_TRUE(output.IsNull());
+
+  track->Close();
+  track->Destroy();
+}
+
 TEST_F(TestAudioDecoderInputTrack, InputRateChange) {
   // Start from [0:10] and each time we move the time by 10ms.
   // Expected: appended=10, expected duration=10
   RefPtr<AudioData> audio1 = CreateAudioData(10);
-  mTrack->AppendData(audio1, nullptr);
+  mTrack->AppendData(audio1, PRINCIPAL_HANDLE_NONE);
   TrackTime start = 0;
   TrackTime end = 10;
   mTrack->ProcessInput(start, end, kNoFlags);
@@ -267,7 +279,7 @@ TEST_F(TestAudioDecoderInputTrack, InputRateChange) {
   //           expected duration=10 + 5*2 (resampled)
   mInfo.mRate = kRate / 2;
   RefPtr<AudioData> audioHalfSampleRate = CreateAudioData(5);
-  mTrack->AppendData(audioHalfSampleRate, nullptr);
+  mTrack->AppendData(audioHalfSampleRate, PRINCIPAL_HANDLE_NONE);
   start = end;
   end += 10;
   mTrack->ProcessInput(start, end, kNoFlags);
@@ -280,7 +292,7 @@ TEST_F(TestAudioDecoderInputTrack, InputRateChange) {
   mInfo.mRate = kRate * 2;
   RefPtr<AudioData> audioDoubleSampleRate = CreateAudioData(10);
   TrackTime expectedDuration = audioDoubleSampleRate->Frames() / 2;
-  mTrack->AppendData(audioDoubleSampleRate, nullptr);
+  mTrack->AppendData(audioDoubleSampleRate, PRINCIPAL_HANDLE_NONE);
   start = end;
   end += 10;
   mTrack->ProcessInput(start, end, kNoFlags);
@@ -300,7 +312,7 @@ TEST_F(TestAudioDecoderInputTrack, ChannelChange) {
   // reflect the maximum channel in the audio segment.
   mInfo.mChannels = 1;
   RefPtr<AudioData> audioMono = CreateAudioData(10);
-  mTrack->AppendData(audioMono, nullptr);
+  mTrack->AppendData(audioMono, PRINCIPAL_HANDLE_NONE);
   TrackTime start = 0;
   TrackTime end = 10;
   mTrack->ProcessInput(start, end, kNoFlags);
@@ -310,7 +322,7 @@ TEST_F(TestAudioDecoderInputTrack, ChannelChange) {
   // Then append audio data with 5 channels.
   mInfo.mChannels = 5;
   RefPtr<AudioData> audioWithFiveChannels = CreateAudioData(10);
-  mTrack->AppendData(audioWithFiveChannels, nullptr);
+  mTrack->AppendData(audioWithFiveChannels, PRINCIPAL_HANDLE_NONE);
   start = end;
   end += 10;
   mTrack->ProcessInput(start, end, kNoFlags);
@@ -320,44 +332,11 @@ TEST_F(TestAudioDecoderInputTrack, ChannelChange) {
             audioMono->Frames() + audioWithFiveChannels->Frames());
 }
 
-TEST_F(TestAudioDecoderInputTrack, VolumeChange) {
-  // In order to run the volume change directly without using a real graph.
-  // one for setting the track's volume, another for the track destruction.
-  EXPECT_CALL(*mGraph, AppendMessage)
-      .Times(2)
-      .WillOnce(
-          [](UniquePtr<ControlMessageInterface> aMessage) { aMessage->Run(); })
-      .WillOnce([](UniquePtr<ControlMessageInterface> aMessage) {});
-
-  // The default volume is 1.0.
-  float expectedVolume = 1.0;
-  RefPtr<AudioData> audio = CreateAudioData(20);
-  TrackTime start = 0;
-  TrackTime end = 10;
-  mTrack->AppendData(audio, nullptr);
-  mTrack->ProcessInput(start, end, kNoFlags);
-  EXPECT_PRED_FORMAT2(ExpectSegmentNonSilence, start, end);
-  EXPECT_TRUE(GetTrackSegment()->GetLastChunk()->mVolume == expectedVolume);
-
-  // After setting volume on the track, the data in the output chunk should be
-  // changed as well.
-  expectedVolume = 0.1;
-  mTrack->SetVolume(expectedVolume);
-  SpinEventLoopUntil<ProcessFailureBehavior::IgnoreAndContinue>(
-      "TEST_F(TestAudioDecoderInputTrack, VolumeChange)"_ns,
-      [&] { return mTrack->Volume() == expectedVolume; });
-  start = end;
-  end += 10;
-  mTrack->ProcessInput(start, end, kNoFlags);
-  EXPECT_PRED_FORMAT2(ExpectSegmentNonSilence, start, end);
-  EXPECT_TRUE(GetTrackSegment()->GetLastChunk()->mVolume == expectedVolume);
-}
-
 TEST_F(TestAudioDecoderInputTrack, BatchedData) {
   uint32_t appendedFrames = 0;
   RefPtr<AudioData> audio = CreateAudioData(10);
   for (size_t idx = 0; idx < 50; idx++) {
-    mTrack->AppendData(audio, nullptr);
+    mTrack->AppendData(audio, PRINCIPAL_HANDLE_NONE);
     appendedFrames += audio->Frames();
   }
 
@@ -394,30 +373,21 @@ TEST_F(TestAudioDecoderInputTrack, OutputAndEndEvent) {
   // Append an audio and EOS, the output event should notify the amount of
   // frames that is equal to the amount of audio we appended.
   RefPtr<AudioData> audio = CreateAudioData(10);
-  MozPromiseHolder<GenericPromise> holder;
-  RefPtr<GenericPromise> p = holder.Ensure(__func__);
-  MediaEventListener outputListener =
-      mTrack->OnOutput().Connect(NS_GetCurrentThread(), [&](TrackTime aFrame) {
-        EXPECT_EQ(aFrame, audio->Frames());
-        holder.Resolve(true, __func__);
-      });
-  mTrack->AppendData(audio, nullptr);
+  auto outputPromise = TakeN(mTrack->OnOutput(), 1);
+  mTrack->AppendData(audio, PRINCIPAL_HANDLE_NONE);
   mTrack->NotifyEndOfStream();
   TrackTime start = 0;
   TrackTime end = 10;
   mTrack->ProcessInput(start, end, ProcessedMediaTrack::ALLOW_END);
-  Unused << WaitFor(p);
+  auto output = WaitFor(outputPromise).unwrap()[0];
+  EXPECT_EQ(std::get<int64_t>(output), audio->Frames());
 
   // Track should end in this iteration, so the end event should be notified.
-  p = holder.Ensure(__func__);
-  MediaEventListener endListener = mTrack->OnEnd().Connect(
-      NS_GetCurrentThread(), [&]() { holder.Resolve(true, __func__); });
+  auto endPromise = TakeN(mTrack->OnEnd(), 1);
   start = end;
   end += 10;
   mTrack->ProcessInput(start, end, ProcessedMediaTrack::ALLOW_END);
-  Unused << WaitFor(p);
-  outputListener.Disconnect();
-  endListener.Disconnect();
+  (void)WaitFor(endPromise);
 }
 
 TEST_F(TestAudioDecoderInputTrack, PlaybackRateChange) {
@@ -441,14 +411,53 @@ TEST_F(TestAudioDecoderInputTrack, PlaybackRateChange) {
   // only append data once, so signal an EOS after appending data, in order to
   // ask the track to flush all samples from the time strecther.
   RefPtr<AudioData> audio = CreateAudioData(100);
-  mTrack->AppendData(audio, nullptr);
+  mTrack->AppendData(audio, PRINCIPAL_HANDLE_NONE);
   mTrack->NotifyEndOfStream();
 
   // Playback rate is 2x, so we should only get 1/2x sample frames, another 1/2
-  // should be silence.
+  // should be silence. Output should not be rate-aware.
+  auto outputPromise = TakeN(mTrack->OnOutput(), 1);
   TrackTime start = 0;
   TrackTime end = audio->Frames();
   mTrack->ProcessInput(start, end, kNoFlags);
+  auto output = WaitFor(outputPromise).unwrap()[0];
+  EXPECT_EQ(std::get<int64_t>(output), audio->Frames());
   EXPECT_PRED_FORMAT2(ExpectSegmentNonSilence, start, audio->Frames() / 2);
   EXPECT_PRED_FORMAT2(ExpectSegmentSilence, start + audio->Frames() / 2, end);
 }
+
+// The transpose this exercises asks SoundTouch for millions of samples, which
+// a wasm32 sandbox cannot grow to hold on 32-bit builds.
+#ifdef HAVE_64BIT_BUILD
+TEST(AudioDecoderInputTrack, LimitsLargeRateTransposeOutput)
+{
+  constexpr TrackRate graphRate = 48000;
+  constexpr uint32_t inputFrames = 700000;
+  // The MAX_DEST_LIMIT defined in libsoundtouch's TransposerBase::transpose
+  constexpr uint32_t maxDestLimit = 10240000;
+
+  RefPtr<MockTestGraph> graph = MakeRefPtr<NiceMock<MockTestGraph>>(graphRate);
+  graph->Init(1);
+
+  AudioInfo info;
+  info.mRate = graphRate;
+  info.mChannels = 1;
+  RefPtr<AudioDecoderInputTrack> track =
+      CreateTrack(graph, NS_GetCurrentThread(), info, 0.0625, false);
+  RefPtr<AudioData> audio = CreateAudioDataFromInfo(inputFrames, info);
+  track->AppendData(audio, PRINCIPAL_HANDLE_NONE);
+
+  // Tear the graph down even if an assertion below returns early, so a failure
+  // here cannot leave the MediaTrackGraph running into later tests.
+  auto cleanup = MakeScopeExit([&] {
+    track->Close();
+    track->Destroy();
+    graph->Destroy();
+  });
+
+  track->ProcessInput(0, 1, kNoFlags);
+  const uint32_t timeStretcherSamples = track->TimeStretcherSamplesForTesting();
+  ASSERT_GT(timeStretcherSamples, 0u);
+  EXPECT_LT(timeStretcherSamples, maxDestLimit);
+}
+#endif

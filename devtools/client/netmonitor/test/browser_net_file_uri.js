@@ -19,12 +19,15 @@ add_task(async function test_file_uris() {
 
   const { document, store, windowRequire } = monitor.panelWin;
   const Actions = windowRequire("devtools/client/netmonitor/src/actions/index");
+  const { getSortedRequests } = windowRequire(
+    "devtools/client/netmonitor/src/selectors/index"
+  );
 
   store.dispatch(Actions.batchEnable(false));
 
-  const wait = waitForNetworkEvents(monitor, 2);
-  reloadBrowser({ waitForLoad: false });
-  await wait;
+  const onNetworkEvents = waitForNetworkEvents(monitor, 2);
+  reloadSelectedTab({ waitForLoad: false });
+  await onNetworkEvents;
 
   const htmlEntry = document.querySelectorAll(".request-list-item")[0];
   ok(
@@ -63,7 +66,10 @@ add_task(async function test_file_uris() {
   store.dispatch(Actions.selectRequestByIndex(1));
   document.querySelector("#response-tab").click();
   const [imageNode] = await waitDOM;
-  await once(imageNode, "load");
+  await waitFor(
+    () => imageNode.complete === true && imageNode.naturalWidth > 0,
+    "Wait for the image to load"
+  );
   await onResponseContent;
 
   info("Verify we only have 2 requests, and the chrome request was not listed");

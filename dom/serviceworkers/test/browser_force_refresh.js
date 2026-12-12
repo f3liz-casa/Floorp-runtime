@@ -19,7 +19,7 @@ async function done() {
   ChromeUtils.unregisterWindowActor("ForceRefresh");
   let tab = gBrowser.selectedTab;
   let tabBrowser = gBrowser.getBrowserForTab(tab);
-  await ContentTask.spawn(tabBrowser, null, async function () {
+  await SpecialPowers.spawn(tabBrowser, [], async function () {
     const swr = await content.navigator.serviceWorker.getRegistration();
     await swr.unregister();
   });
@@ -46,14 +46,17 @@ function test() {
         getRootDirectory(gTestPath) + "ForceRefreshParent.sys.mjs"
       );
 
+      // The module outlives this test, so clear the previous run's state.
+      ForceRefreshParent.resetState();
+
       // setup helper functions for ForceRefreshParent
       ForceRefreshParent.SimpleTest = SimpleTest;
       ForceRefreshParent.refresh = refresh;
       ForceRefreshParent.forceRefresh = forceRefresh;
       ForceRefreshParent.done = done;
 
-      // setup window actor options
-      let windowActorOptions = {
+      // register ForceRefresh window actors
+      ChromeUtils.registerWindowActor("ForceRefresh", {
         parent: {
           esModuleURI:
             getRootDirectory(gTestPath) + "ForceRefreshParent.sys.mjs",
@@ -70,10 +73,8 @@ function test() {
           },
         },
         allFrames: true,
-      };
-
-      // register ForceRefresh window actors
-      ChromeUtils.registerWindowActor("ForceRefresh", windowActorOptions);
+        safeForUntrustedWebProcess: true,
+      });
 
       // create a new tab and load test url
       var url = gTestRoot + "browser_base_force_refresh.html";

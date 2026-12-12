@@ -14,6 +14,8 @@ ChromeUtils.defineESModuleGetters(lazy, {
 
 ChromeUtils.defineLazyGetter(lazy, "console", () => lazy.Utils.log);
 
+const DELETE_CHUNK_SIZE = 50;
+
 class EmptyDatabaseError extends Error {
   constructor(cid) {
     super(`"${cid}" has not been synced yet`);
@@ -292,6 +294,43 @@ export class Database {
     }
   }
 
+  /**
+   * Delete attachments in small transactions, so that a shutdown only has to
+   * wait for the current one. Rejects once shutdown has started.
+   *
+   * @param {Array<string>} attachmentIds
+   */
+  async deleteAttachments(attachmentIds) {
+    try {
+      for (let i = 0; i < attachmentIds.length; i += DELETE_CHUNK_SIZE) {
+        if (Services.startup.shuttingDown) {
+          throw new lazy.IDBHelpers.ShutdownError(
+            "The application is shutting down",
+            "deleteAttachments()"
+          );
+        }
+        const chunk = attachmentIds.slice(i, i + DELETE_CHUNK_SIZE);
+        await executeIDB(
+          "attachments",
+          store => {
+            for (const attachmentId of chunk) {
+              store.delete([this.identifier, attachmentId]);
+            }
+          },
+          {
+            desc: `deleteAttachments(<${chunk.length} items>) in ${this.identifier}`,
+          }
+        );
+      }
+    } catch (e) {
+      throw new lazy.IDBHelpers.IndexedDBError(
+        e,
+        "deleteAttachments()",
+        this.identifier
+      );
+    }
+  }
+
   async hasAttachments() {
     let count = 0;
     try {
@@ -329,7 +368,7 @@ export class Database {
    * Since we run the pruning logic after syncing, any attachment without a
    * matching record can be discarded as they will be unreachable forever.
    *
-   * @param {Array<String>} excludeIds List of attachments IDs to exclude from pruning.
+   * @param {Array<string>} excludeIds List of attachments IDs to exclude from pruning.
    */
   async pruneAttachments(excludeIds) {
     const _cid = this.identifier;
@@ -487,6 +526,14 @@ async function openIDB() {
   let db = await gDBPromise;
   if (!gDB) {
     gDB = db;
+    // The connection can be closed without us asking for it, e.g. when storage
+    // is reset. Open it again next time instead of using a closed database.
+    db.onclose = () => {
+      if (gDB === db) {
+        gDB = null;
+        gDBPromise = null;
+      }
+    };
   }
 }
 
@@ -496,11 +543,11 @@ const gPendingWriteOperations = new Set();
  * Helper to wrap some IDBObjectStore operations into a promise.
  *
  * @param {IDBDatabase} db
- * @param {String|String[]} storeNames - either a string or an array of strings.
+ * @param {string | string[]} storeNames - either a string or an array of strings.
  * @param {function} callback
- * @param {Object} options
- * @param {String} options.mode
- * @param {String} options.desc   for shutdown tracking.
+ * @param {object} options
+ * @param {string} options.mode
+ * @param {string} options.desc   for shutdown tracking.
  */
 async function executeIDB(storeNames, callback, options = {}) {
   if (!gDB) {
@@ -620,7 +667,6 @@ Database._cancelShutdown = () => {
 let gShutdownBlocker = false;
 Database._shutdownHandler = () => {
   gShutdownStarted = true;
-  const NS_ERROR_DOM_INDEXEDDB_NOT_ALLOWED_ERR = 0x80660006;
   // Duplicate the list (to avoid it being modified) and then
   // abort all read-only transactions.
   for (let transaction of Array.from(gPendingReadOnlyTransactions)) {
@@ -633,7 +679,7 @@ Database._shutdownHandler = () => {
       // is complete, ie if we manage to get called in between the
       // transaction completing, and our completion handler being called
       // to remove the item from the set. We don't care about that.
-      if (ex.result != NS_ERROR_DOM_INDEXEDDB_NOT_ALLOWED_ERR) {
+      if (ex.result != Cr.NS_ERROR_DOM_INDEXEDDB_NOT_ALLOWED_ERR) {
         // Report any other errors:
         console.error(ex);
       }

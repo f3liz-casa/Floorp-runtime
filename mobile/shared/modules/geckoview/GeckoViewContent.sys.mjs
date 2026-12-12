@@ -6,14 +6,17 @@ import { GeckoViewModule } from "resource://gre/modules/GeckoViewModule.sys.mjs"
 
 export class GeckoViewContent extends GeckoViewModule {
   onInit() {
+    // Tracks whether the embedder has focused this session (GeckoView:SetFocused).
+    // Kept separate from the "primary" attribute, which tracks activeness.
+    this._focused = false;
     this.registerListener([
       "GeckoViewContent:ExitFullScreen",
       "GeckoView:ClearMatches",
       "GeckoView:DisplayMatches",
       "GeckoView:FindInPage",
-      "GeckoView:HasCookieBannerRuleForBrowsingContextTree",
       "GeckoView:RestoreState",
       "GeckoView:ContainsFormData",
+      "GeckoView:ProcessBackPressed",
       "GeckoView:ScrollBy",
       "GeckoView:ScrollTo",
       "GeckoView:SetActive",
@@ -22,7 +25,9 @@ export class GeckoViewContent extends GeckoViewModule {
       "GeckoView:UpdateInitData",
       "GeckoView:ZoomToInput",
       "GeckoView:IsPdfJs",
+      "GeckoView:GetBrokenSiteReport",
       "GeckoView:GetWebCompatInfo",
+      "GeckoView:SendGleanBrokenSiteReport",
       "GeckoView:SendMoreWebCompatInfo",
     ]);
   }
@@ -51,9 +56,6 @@ export class GeckoViewContent extends GeckoViewModule {
     this.window.addEventListener("pagetitlechanged", this);
     this.window.addEventListener("pageinfo", this);
 
-    this.window.addEventListener("cookiebannerdetected", this);
-    this.window.addEventListener("cookiebannerhandled", this);
-
     Services.obs.addObserver(this, "oop-frameloader-crashed");
     Services.obs.addObserver(this, "ipc:content-shutdown");
   }
@@ -78,9 +80,6 @@ export class GeckoViewContent extends GeckoViewModule {
     this.window.removeEventListener("DOMWindowClose", this);
     this.window.removeEventListener("pagetitlechanged", this);
     this.window.removeEventListener("pageinfo", this);
-
-    this.window.removeEventListener("cookiebannerdetected", this);
-    this.window.removeEventListener("cookiebannerhandled", this);
 
     Services.obs.removeObserver(this, "oop-frameloader-crashed");
     Services.obs.removeObserver(this, "ipc:content-shutdown");
@@ -254,13 +253,24 @@ export class GeckoViewContent extends GeckoViewModule {
         break;
       case "GeckoView:SetActive":
         this.browser.docShellIsActive = !!aData.active;
+        // Toggle "primary" to re-register this browser as the primary tab. The
+        // registration (RemoteTabRemoved/RemoteTabAdded via
+        // nsFrameLoader::AttributeChanged) only re-runs on an actual mutation,
+        // and setAttribute with an unchanged value fires no notification, so the
+        // attribute must be removed first. Do not simplify the removal away.
+        // The tree owner tracks the primary tab per AppWindow and each GeckoView
+        // session has its own window, so this only re-registers this browser in
+        // its own window; it does not affect another session's primary tab.
+        this.browser.removeAttribute("primary");
+        if (aData.active) {
+          this.browser.setAttribute("primary", "true");
+        }
         break;
       case "GeckoView:SetFocused":
+        this._focused = !!aData.focused;
         if (aData.focused) {
           this.browser.focus();
-          this.browser.setAttribute("primary", "true");
         } else {
-          this.browser.removeAttribute("primary");
           this.browser.blur();
         }
         break;
@@ -278,8 +288,14 @@ export class GeckoViewContent extends GeckoViewModule {
       case "GeckoView:ContainsFormData":
         this._containsFormData(aCallback);
         break;
+      case "GeckoView:GetBrokenSiteReport":
+        this._getBrokenSiteReport(aCallback);
+        break;
       case "GeckoView:GetWebCompatInfo":
         this._getWebCompatInfo(aCallback);
+        break;
+      case "GeckoView:SendGleanBrokenSiteReport":
+        this._sendGleanBrokenSiteReport(aData, aCallback);
         break;
       case "GeckoView:SendMoreWebCompatInfo":
         this._sendMoreWebCompatInfo(aData, aCallback);
@@ -287,8 +303,8 @@ export class GeckoViewContent extends GeckoViewModule {
       case "GeckoView:IsPdfJs":
         aCallback.onSuccess(this.isPdfJs);
         break;
-      case "GeckoView:HasCookieBannerRuleForBrowsingContextTree":
-        this._hasCookieBannerRuleForBrowsingContextTree(aCallback);
+      case "GeckoView:ProcessBackPressed":
+        this._processBackPressed(aCallback);
         break;
     }
   }
@@ -302,17 +318,17 @@ export class GeckoViewContent extends GeckoViewModule {
         if (this.browser != aEvent.target) {
           return;
         }
-        if (this.browser.hasAttribute("primary")) {
+        if (this._focused) {
           return;
         }
-        this.eventDispatcher.sendRequest({
-          type: "GeckoView:FocusRequest",
-        });
-        aEvent.preventDefault();
+        this.eventDispatcher.sendRequest("GeckoView:FocusRequest");
+        if (!this.browser.docShellIsActive) {
+          aEvent.preventDefault();
+        }
         break;
       case "MozDOMFullscreen:Entered":
         if (this.browser == aEvent.target) {
-          const chromeWindow = this.browser.ownerGlobal;
+          const chromeWindow = this.browser.documentGlobal;
           const requestOrigin =
             chromeWindow.browsingContext?.fullscreenRequestOrigin?.get();
           if (!requestOrigin) {
@@ -328,8 +344,7 @@ export class GeckoViewContent extends GeckoViewModule {
         this.#sendExitDOMFullScreenEvent();
         break;
       case "pagetitlechanged":
-        this.eventDispatcher.sendRequest({
-          type: "GeckoView:PageTitleChanged",
+        this.eventDispatcher.sendRequest("GeckoView:PageTitleChanged", {
           title: this.browser.contentTitle,
         });
         break;
@@ -339,27 +354,14 @@ export class GeckoViewContent extends GeckoViewModule {
         // here Gecko will close it immediately.
         aEvent.preventDefault();
 
-        this.eventDispatcher.sendRequest({
-          type: "GeckoView:DOMWindowClose",
-        });
+        this.eventDispatcher.sendRequest("GeckoView:DOMWindowClose");
         break;
       case "pageinfo":
         if (aEvent.detail.previewImageURL) {
-          this.eventDispatcher.sendRequest({
-            type: "GeckoView:PreviewImage",
+          this.eventDispatcher.sendRequest("GeckoView:PreviewImage", {
             previewImageUrl: aEvent.detail.previewImageURL,
           });
         }
-        break;
-      case "cookiebannerdetected":
-        this.eventDispatcher.sendRequest({
-          type: "GeckoView:CookieBannerEvent:Detected",
-        });
-        break;
-      case "cookiebannerhandled":
-        this.eventDispatcher.sendRequest({
-          type: "GeckoView:CookieBannerEvent:Handled",
-        });
         break;
     }
   }
@@ -377,13 +379,9 @@ export class GeckoViewContent extends GeckoViewModule {
         }
         this.window.setTimeout(() => {
           if (this._contentCrashed) {
-            this.eventDispatcher.sendRequest({
-              type: "GeckoView:ContentCrash",
-            });
+            this.eventDispatcher.sendRequest("GeckoView:ContentCrash");
           } else {
-            this.eventDispatcher.sendRequest({
-              type: "GeckoView:ContentKill",
-            });
+            this.eventDispatcher.sendRequest("GeckoView:ContentKill");
           }
         }, 250);
         break;
@@ -401,6 +399,36 @@ export class GeckoViewContent extends GeckoViewModule {
         }
         break;
       }
+    }
+  }
+
+  async _getBrokenSiteReport(aCallback) {
+    if (
+      Cu.isInAutomation &&
+      Services.prefs.getBoolPref(
+        "browser.webcompat.geckoview.enableAllTestMocks",
+        false
+      )
+    ) {
+      const mockResult = {
+        devicePixelRatio: 2.5,
+        antitracking: { hasTrackingContentBlocked: false },
+      };
+      aCallback.onSuccess(JSON.stringify(mockResult));
+      return;
+    }
+    try {
+      const actor =
+        this.browser.browsingContext.currentWindowGlobal.getActor(
+          "ReportBrokenSite"
+        );
+      const info = await actor.getBrokenSiteReport();
+
+      // Stringify to convert potential non-ASCII
+      // characters in the returned web compat info map.
+      aCallback.onSuccess(JSON.stringify(info));
+    } catch (error) {
+      aCallback.onError(`Cannot get broken site report, error: ${error}`);
     }
   }
 
@@ -434,6 +462,22 @@ export class GeckoViewContent extends GeckoViewModule {
     }
   }
 
+  async _sendGleanBrokenSiteReport(aData, aCallback) {
+    try {
+      const actor =
+        this.browser.browsingContext.currentWindowGlobal.getActor(
+          "ReportBrokenSite"
+        );
+
+      actor.sendBrokenSiteReport(aData);
+      aCallback.onSuccess();
+    } catch (error) {
+      aCallback.onError(
+        `Cannot send broken site report via Glean, error: ${error}`
+      );
+    }
+  }
+
   async _sendMoreWebCompatInfo(aData, aCallback) {
     if (
       Cu.isInAutomation &&
@@ -461,13 +505,6 @@ export class GeckoViewContent extends GeckoViewModule {
 
   async _containsFormData(aCallback) {
     aCallback.onSuccess(await this.actor.containsFormData());
-  }
-
-  async _hasCookieBannerRuleForBrowsingContextTree(aCallback) {
-    const { browsingContext } = this.actor;
-    aCallback.onSuccess(
-      Services.cookieBanners.hasRuleForBrowsingContextTree(browsingContext)
-    );
   }
 
   _findInPage(aData, aCallback) {
@@ -631,6 +668,15 @@ export class GeckoViewContent extends GeckoViewModule {
     }
     const linksOnly = this._finderListener.response.linksOnly;
     finder.highlight(true, finder.searchString, linksOnly, !!aData.drawOutline);
+  }
+
+  _processBackPressed(aCallback) {
+    if (!this.browser?.hasActiveCloseWatcher) {
+      aCallback.onSuccess(false);
+      return;
+    }
+    this.browser.processCloseRequest();
+    aCallback.onSuccess(true);
   }
 }
 

@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -8,12 +6,15 @@
 
 #include "CookieStoreNotificationWatcher.h"
 #include "CookieStoreSubscriptionService.h"
+#include "mozilla/BasePrincipal.h"
 #include "mozilla/Components.h"
 #include "mozilla/Maybe.h"
 #include "mozilla/ScopeExit.h"
-#include "mozilla/Unused.h"
+#include "mozilla/StaticPrefs_network.h"
+#include "mozilla/dom/ProcessIsolation.h"
 #include "mozilla/ipc/BackgroundParent.h"
-#include "mozilla/ipc/URIUtils.h"  // for IPDLParamTraits<nsIURI*>
+#include "mozilla/ipc/BackgroundUtils.h"
+#include "mozilla/ipc/URIUtils.h"  // for ParamTraits<nsIURI*>
 #include "mozilla/net/Cookie.h"
 #include "mozilla/net/CookieCommons.h"
 #include "mozilla/net/CookieParser.h"
@@ -24,6 +25,8 @@
 #include "nsICookieManager.h"
 #include "nsICookieService.h"
 #include "nsIEffectiveTLDService.h"
+#include "nsMixedContentBlocker.h"
+#include "nsNetUtil.h"
 #include "nsProxyRelease.h"
 
 using namespace mozilla::ipc;
@@ -33,36 +36,72 @@ namespace mozilla::dom {
 
 namespace {
 
-bool CheckContentProcessSecurity(ThreadsafeContentParentHandle* aParent,
-                                 const nsACString& aDomain,
-                                 const OriginAttributes& aOriginAttributes) {
+CookieServiceParent* GetCookieServiceParent(ContentParent* aContentParent) {
+  AssertIsOnMainThread();
+
+  PNeckoParent* neckoParent =
+      LoneManagedOrNullAsserts(aContentParent->ManagedPNeckoParent());
+  if (!neckoParent) {
+    return nullptr;
+  }
+
+  return static_cast<CookieServiceParent*>(
+      LoneManagedOrNullAsserts(neckoParent->ManagedPCookieServiceParent()));
+}
+
+ContentProcessCookieAccess CheckContentProcessSecurity(
+    ThreadsafeContentParentHandle* aParent, const nsACString& aDomain,
+    const RefPtr<nsIURI> aCookieURI,
+    const OriginAttributes& aOriginAttributes) {
   AssertIsOnMainThread();
 
   // ContentParent is null if we are dealing with the same process.
+  if (!aParent) {
+    return ContentProcessCookieAccess::eAll;
+  }
+
+  RefPtr<ContentParent> contentParent = aParent->GetContentParent();
+  if (!contentParent) {
+    return ContentProcessCookieAccess::eNone;
+  }
+
+  if (CookieServiceParent* cs = GetCookieServiceParent(contentParent)) {
+    return cs->GetContentProcessCookieAccess(aDomain, aOriginAttributes);
+  }
+
+  // No cookie service, so no key set to consult: a process hosting only a
+  // service worker. Check the principal instead.
+  nsCOMPtr<nsIPrincipal> principal =
+      BasePrincipal::CreateContentPrincipal(aCookieURI, aOriginAttributes);
+  if (!contentParent->ValidatePrincipal(principal)) {
+    return ContentProcessCookieAccess::eNone;
+  }
+  return nsMixedContentBlocker::IsPotentiallyTrustworthyOrigin(aCookieURI)
+             ? ContentProcessCookieAccess::eAll
+             : ContentProcessCookieAccess::eNonSecureOnly;
+}
+
+// A process with no cookie service never receives cookie-changed, so it must
+// not be asked to wait for it.
+bool ContentProcessCanBeNotified(ThreadsafeContentParentHandle* aParent) {
+  AssertIsOnMainThread();
+
   if (!aParent) {
     return true;
   }
 
   RefPtr<ContentParent> contentParent = aParent->GetContentParent();
-  if (!contentParent) {
-    return true;
+  return contentParent && GetCookieServiceParent(contentParent);
+}
+
+bool SubscriptionPrincipalMatchesScope(nsIPrincipal* aPrincipal,
+                                       const nsACString& aScopeURL) {
+  nsCOMPtr<nsIURI> scopeURI;
+  if (NS_WARN_IF(NS_FAILED(NS_NewURI(getter_AddRefs(scopeURI), aScopeURL)))) {
+    return false;
   }
 
-  PNeckoParent* neckoParent =
-      LoneManagedOrNullAsserts(contentParent->ManagedPNeckoParent());
-  if (!neckoParent) {
-    return true;
-  }
-
-  PCookieServiceParent* csParent =
-      LoneManagedOrNullAsserts(neckoParent->ManagedPCookieServiceParent());
-  if (!csParent) {
-    return true;
-  }
-
-  auto* cs = static_cast<CookieServiceParent*>(csParent);
-
-  return cs->ContentProcessHasCookie(aDomain, aOriginAttributes);
+  return aPrincipal->IsSameOrigin(scopeURI);
 }
 
 }  // namespace
@@ -70,7 +109,6 @@ bool CheckContentProcessSecurity(ThreadsafeContentParentHandle* aParent,
 CookieStoreParent::CookieStoreParent() { AssertIsOnBackgroundThread(); }
 
 CookieStoreParent::~CookieStoreParent() {
-  AssertIsOnBackgroundThread();
   CookieStoreNotificationWatcher::ReleaseOnMainThread(
       mNotificationWatcherOnMainThread.forget());
 }
@@ -85,20 +123,24 @@ mozilla::ipc::IPCResult CookieStoreParent::RecvGetRequest(
     const bool& aOnlyFirstMatch, GetRequestResolver&& aResolver) {
   AssertIsOnBackgroundThread();
 
-  InvokeAsync(GetMainThreadSerialEventTarget(), __func__,
-              [self = RefPtr(this), uri = aCookieURI.get(), aOriginAttributes,
-               aPartitionedOriginAttributes, aThirdPartyContext,
-               aPartitionForeign, aUsingStorageAccess, aIsOn3PCBExceptionList,
-               aMatchName, aName, aPath, aOnlyFirstMatch]() {
-                CopyableTArray<CookieStruct> results;
-                self->GetRequestOnMainThread(
-                    uri, aOriginAttributes, aPartitionedOriginAttributes,
-                    aThirdPartyContext, aPartitionForeign, aUsingStorageAccess,
-                    aIsOn3PCBExceptionList, aMatchName, aName, aPath,
-                    aOnlyFirstMatch, results);
-                return GetRequestPromise::CreateAndResolve(std::move(results),
-                                                           __func__);
-              })
+  RefPtr<ThreadsafeContentParentHandle> parent =
+      BackgroundParent::GetContentParentHandle(Manager());
+
+  InvokeAsync(
+      GetMainThreadSerialEventTarget(), __func__,
+      [self = RefPtr(this), parent = RefPtr(parent), uri = aCookieURI.get(),
+       aOriginAttributes, aPartitionedOriginAttributes, aThirdPartyContext,
+       aPartitionForeign, aUsingStorageAccess, aIsOn3PCBExceptionList,
+       aMatchName, aName, aPath, aOnlyFirstMatch]() {
+        CopyableTArray<CookieStoreGetItem> results;
+        self->GetRequestOnMainThread(
+            parent, uri, aOriginAttributes, aPartitionedOriginAttributes,
+            aThirdPartyContext, aPartitionForeign, aUsingStorageAccess,
+            aIsOn3PCBExceptionList, aMatchName, aName, aPath, aOnlyFirstMatch,
+            results);
+        return GetRequestPromise::CreateAndResolve(std::move(results),
+                                                   __func__);
+      })
       ->Then(GetCurrentSerialEventTarget(), __func__,
              [aResolver = std::move(aResolver)](
                  const GetRequestPromise::ResolveOrRejectValue& aResult) {
@@ -202,6 +244,22 @@ mozilla::ipc::IPCResult CookieStoreParent::RecvGetSubscriptionsRequest(
     GetSubscriptionsRequestResolver&& aResolver) {
   AssertIsOnBackgroundThread();
 
+  auto principalOrErr = PrincipalInfoToPrincipal(aPrincipalInfo);
+  if (principalOrErr.isErr()) {
+    return IPC_FAIL(this, "invalid PrincipalInfo");
+  }
+  nsCOMPtr<nsIPrincipal> principal = principalOrErr.unwrap();
+
+  RefPtr<ThreadsafeContentParentHandle> parent =
+      BackgroundParent::GetContentParentHandle(Manager());
+  if (parent && !parent->ValidatePrincipal(principal)) {
+    return IPC_FAIL(this, "principal not allowed for remote type");
+  }
+
+  if (!SubscriptionPrincipalMatchesScope(principal, aScopeURL)) {
+    return IPC_FAIL(this, "principal not same-origin with scope");
+  }
+
   InvokeAsync(GetMainThreadSerialEventTarget(), __func__,
               [self = RefPtr(this), aPrincipalInfo, aScopeURL]() {
                 CookieStoreSubscriptionService* service =
@@ -239,6 +297,22 @@ mozilla::ipc::IPCResult CookieStoreParent::RecvSubscribeOrUnsubscribeRequest(
     bool aSubscription, SubscribeOrUnsubscribeRequestResolver&& aResolver) {
   AssertIsOnBackgroundThread();
 
+  auto principalOrErr = PrincipalInfoToPrincipal(aPrincipalInfo);
+  if (principalOrErr.isErr()) {
+    return IPC_FAIL(this, "invalid PrincipalInfo");
+  }
+  nsCOMPtr<nsIPrincipal> principal = principalOrErr.unwrap();
+
+  RefPtr<ThreadsafeContentParentHandle> parent =
+      BackgroundParent::GetContentParentHandle(Manager());
+  if (parent && !parent->ValidatePrincipal(principal)) {
+    return IPC_FAIL(this, "principal not allowed for remote type");
+  }
+
+  if (!SubscriptionPrincipalMatchesScope(principal, aScopeURL)) {
+    return IPC_FAIL(this, "principal not same-origin with scope");
+  }
+
   InvokeAsync(GetMainThreadSerialEventTarget(), __func__,
               [self = RefPtr(this), aPrincipalInfo, aScopeURL, aSubscriptions,
                aSubscription]() {
@@ -271,17 +345,18 @@ mozilla::ipc::IPCResult CookieStoreParent::RecvSubscribeOrUnsubscribeRequest(
 mozilla::ipc::IPCResult CookieStoreParent::RecvClose() {
   AssertIsOnBackgroundThread();
 
-  Unused << Send__delete__(this);
+  (void)Send__delete__(this);
   return IPC_OK();
 }
 
 void CookieStoreParent::GetRequestOnMainThread(
-    const RefPtr<nsIURI> aCookieURI, const OriginAttributes& aOriginAttributes,
+    ThreadsafeContentParentHandle* aParent, const RefPtr<nsIURI> aCookieURI,
+    const OriginAttributes& aOriginAttributes,
     const Maybe<OriginAttributes>& aPartitionedOriginAttributes,
     bool aThirdPartyContext, bool aPartitionForeign, bool aUsingStorageAccess,
     bool aIsOn3PCBExceptionList, bool aMatchName, const nsAString& aName,
     const nsACString& aPath, bool aOnlyFirstMatch,
-    nsTArray<CookieStruct>& aResults) {
+    nsTArray<CookieStoreGetItem>& aResults) {
   nsresult rv;
   MOZ_ASSERT(NS_IsMainThread());
 
@@ -300,6 +375,12 @@ void CookieStoreParent::GetRequestOnMainThread(
     return;
   }
 
+  ContentProcessCookieAccess access = CheckContentProcessSecurity(
+      aParent, baseDomain, aCookieURI, aOriginAttributes);
+  if (access == ContentProcessCookieAccess::eNone) {
+    return;
+  }
+
   nsAutoCString hostName;
   rv = nsContentUtils::GetHostOrIPv6WithBrackets(aCookieURI, hostName);
   if (NS_FAILED(rv)) {
@@ -315,11 +396,17 @@ void CookieStoreParent::GetRequestOnMainThread(
     attrsList.AppendElement(aPartitionedOriginAttributes.value());
   }
 
-  nsTArray<CookieStruct> list;
+  nsTArray<CookieStoreGetItem> list;
+
+  bool hasBothPartitionedAndUnpartitioned =
+      aPartitionedOriginAttributes.isSome();
+
+  [[maybe_unused]] int64_t currentTimeInMSec = PR_Now() / PR_USEC_PER_MSEC;
 
   for (const OriginAttributes& attrs : attrsList) {
     nsTArray<RefPtr<Cookie>> cookies;
     service->GetCookiesFromHost(baseDomain, attrs, cookies);
+    list.SetCapacity(list.Length() + cookies.Length());
 
     for (Cookie* cookie : cookies) {
       if (!CookieCommons::DomainMatches(cookie, hostName)) {
@@ -328,6 +415,10 @@ void CookieStoreParent::GetRequestOnMainThread(
       if (cookie->IsHttpOnly()) {
         continue;
       }
+      if (cookie->IsSecure() && access != ContentProcessCookieAccess::eAll) {
+        continue;
+      }
+      MOZ_DIAGNOSTIC_ASSERT(!cookie->IsExpired(currentTimeInMSec));
 
       if (aThirdPartyContext &&
           !CookieCommons::ShouldIncludeCrossSiteCookie(
@@ -344,7 +435,15 @@ void CookieStoreParent::GetRequestOnMainThread(
         continue;
       }
 
-      list.AppendElement(cookie->ToIPC());
+      // Skipping sending TCP cookies when the page has StorageAccess if
+      // configured so that CHIPS doesn't affect TCP.
+      if (!StaticPrefs::network_cookie_CHIPS_affectsTCP() &&
+          hasBothPartitionedAndUnpartitioned &&
+          !attrs.mPartitionKey.IsEmpty() && !cookie->RawIsPartitioned()) {
+        continue;
+      }
+
+      list.AppendElement(CookieStoreGetItem(cookie->Name(), cookie->Value()));
 
       if (aOnlyFirstMatch) {
         break;
@@ -373,7 +472,7 @@ CookieStoreParent::SetReturnType CookieStoreParent::SetRequestOnMainThread(
   // By default, no notification should be expected.
   aWaitForNotification = false;
 
-  NS_ConvertUTF16toUTF8 domain(aDomain);
+  nsAutoCString domain = NS_ConvertUTF16toUTF8(aDomain);
   nsAutoCString domainWithDot;
 
   if (CookiePrefixes::Has(CookiePrefixes::eHttp, aName) ||
@@ -387,22 +486,37 @@ CookieStoreParent::SetReturnType CookieStoreParent::SetRequestOnMainThread(
     return eSilentFailure;
   }
 
-  // If aDomain is `domain.com` then domainWithDot will be `.domain.com`
-  // Otherwise, when aDomain is empty, domain and domainWithDot will both
-  // be the host of aCookieURI
-  if (!domain.IsEmpty()) {
-    MOZ_ASSERT(!domain.IsEmpty());
-    domainWithDot.Insert('.', 0);
-  } else {
-    domain.Truncate();
+  // Determine whether aCookieURI is hosted on something that requires an
+  // exact host match (IP literal, single-label host such as `localhost`, or
+  // a public suffix). The cookie service cannot store a domain cookie for
+  // those, so we must not prepend a leading dot.
+  nsCOMPtr<nsIEffectiveTLDService> etld =
+      mozilla::components::EffectiveTLD::Service();
+  nsAutoCString baseDomain;
+  bool requireHostMatch = false;
+  rv = CookieCommons::GetBaseDomain(etld, aCookieURI, baseDomain,
+                                    requireHostMatch);
+  if (NS_FAILED(rv)) {
+    return eSilentFailure;
+  }
+
+  // If aDomain is `domain.com` then domainWithDot will be `.domain.com`.
+  // When aDomain is empty, domain and domainWithDot both fall back to the
+  // host of aCookieURI (a host-only cookie).
+  if (domain.IsEmpty()) {
     rv = nsContentUtils::GetHostOrIPv6WithBrackets(aCookieURI, domain);
     if (NS_FAILED(rv)) {
       return eSilentFailure;
     }
+  } else if (!requireHostMatch) {
+    domainWithDot.Insert('.', 0);
   }
   domainWithDot.Append(domain);
 
-  if (!CheckContentProcessSecurity(aParent, domain, aOriginAttributes)) {
+  // CookieStore only creates Secure cookies.
+  ContentProcessCookieAccess access = CheckContentProcessSecurity(
+      aParent, domain, aCookieURI, aOriginAttributes);
+  if (access != ContentProcessCookieAccess::eAll) {
     return eSilentFailure;
   }
 
@@ -456,7 +570,7 @@ CookieStoreParent::SetReturnType CookieStoreParent::SetRequestOnMainThread(
     return eSilentFailure;
   }
 
-  aWaitForNotification = notified;
+  aWaitForNotification = notified && ContentProcessCanBeNotified(aParent);
   return eSuccess;
 }
 
@@ -481,15 +595,20 @@ bool CookieStoreParent::DeleteRequestOnMainThread(
   nsAutoCString hostName;
   nsContentUtils::GetHostOrIPv6WithBrackets(aCookieURI, hostName);
 
+  // A cookie set without a domain attribute is host-only; one set with a domain
+  // attribute never is, even when the attribute equals the host.
+  const bool hostOnly = aDomain.IsEmpty();
+
   nsAutoCString cookiesForDomain;
-  if (aDomain.IsEmpty()) {
-    cookiesForDomain = hostName;
+  if (hostOnly) {
+    cookiesForDomain = std::move(hostName);
   } else {
     cookiesForDomain = NS_ConvertUTF16toUTF8(aDomain);
   }
 
-  if (!CheckContentProcessSecurity(aParent, cookiesForDomain,
-                                   aOriginAttributes)) {
+  ContentProcessCookieAccess access = CheckContentProcessSecurity(
+      aParent, cookiesForDomain, aCookieURI, aOriginAttributes);
+  if (access == ContentProcessCookieAccess::eNone) {
     return false;
   }
 
@@ -503,16 +622,24 @@ bool CookieStoreParent::DeleteRequestOnMainThread(
   NS_ConvertUTF16toUTF8 matchName(aName);
   NS_ConvertUTF16toUTF8 matchPath(aPath);
 
+  [[maybe_unused]] int64_t currentTimeInMSec = PR_Now() / PR_USEC_PER_MSEC;
+
   nsTArray<RefPtr<Cookie>> cookies;
   OriginAttributes attrs(aOriginAttributes);
   service->GetCookiesFromHost(baseDomain, attrs, cookies);
 
   for (Cookie* cookie : cookies) {
     MOZ_ASSERT(cookie);
+    MOZ_DIAGNOSTIC_ASSERT(!cookie->IsExpired(currentTimeInMSec));
     if (!matchName.Equals(cookie->Name())) {
       continue;
     }
-    if (!CookieCommons::DomainMatches(cookie, cookiesForDomain)) {
+    // "Delete a cookie" is defined as "set a cookie" with a max-age of 0, so
+    // the target is the single cookie the storage model identifies by name,
+    // domain, host-only-flag and path.
+    const bool cookieIsHostOnly = !cookie->IsDomain();
+    if (cookieIsHostOnly != hostOnly ||
+        !cookie->RawHost().Equals(cookiesForDomain)) {
       continue;
     }
 
@@ -521,6 +648,10 @@ bool CookieStoreParent::DeleteRequestOnMainThread(
     }
 
     if (cookie->IsPartitioned() != aPartitioned) continue;
+
+    if (cookie->IsSecure() && access != ContentProcessCookieAccess::eAll) {
+      return false;
+    }
 
     if (aThirdPartyContext) {
       int32_t sameSiteAttr = cookie->SameSite();
@@ -555,7 +686,7 @@ bool CookieStoreParent::DeleteRequestOnMainThread(
       return false;
     }
 
-    return notified;
+    return notified && ContentProcessCanBeNotified(aParent);
   }
 
   return false;

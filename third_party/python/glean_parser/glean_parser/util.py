@@ -5,6 +5,8 @@
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 import datetime
+import time
+import os
 import functools
 import json
 from pathlib import Path
@@ -14,11 +16,9 @@ import textwrap
 from typing import Any, Callable, Iterable, Sequence, Tuple, Union, Optional
 import urllib.request
 
-import diskcache  # type: ignore
 import jinja2
 import jsonschema  # type: ignore
 from jsonschema import _utils  # type: ignore
-import platformdirs  # type: ignore
 import yaml
 
 try:
@@ -281,32 +281,17 @@ def get_null_resolver(schema):
     return NullResolver.from_schema(schema)
 
 
-def fetch_remote_url(url: str, cache: bool = True):
+def fetch_remote_url(url: str):
     """
-    Fetches the contents from an HTTP url or local file path, and optionally
-    caches it to disk.
+    Fetches the contents from an HTTP url or local file path.
     """
-    # Include the Python version in the cache key, since caches aren't
-    # sharable across Python versions.
-    key = (url, str(sys.version_info))
-
     is_http = url.startswith("http")
 
     if not is_http:
         with open(url, "r", encoding="utf-8") as fd:
             return fd.read()
 
-    if cache:
-        cache_dir = platformdirs.user_cache_dir("glean_parser", "mozilla")
-        with diskcache.Cache(cache_dir) as dc:
-            if key in dc:
-                return dc[key]
-
-    contents: str = urllib.request.urlopen(url).read()
-
-    if cache:
-        with diskcache.Cache(cache_dir) as dc:
-            dc[key] = contents
+    contents = urllib.request.urlopen(url).read().decode("utf-8")
 
     return contents
 
@@ -412,6 +397,15 @@ def parse_expiration_version(expires: str) -> int:
         )
 
 
+def now_epoch():
+    try:
+        epoch_ts = int(os.environ.get("SOURCE_DATE_EPOCH", time.time()))
+    except ValueError:
+        raise ValueError("Invalid SOURCE_DATE_EPOCH")
+
+    return datetime.datetime.fromtimestamp(epoch_ts, tz=datetime.timezone.utc)
+
+
 def is_expired(expires: str, major_version: Optional[int] = None) -> bool:
     """
     Parses the `expires` field in a metric or ping and returns whether
@@ -425,7 +419,7 @@ def is_expired(expires: str, major_version: Optional[int] = None) -> bool:
         return parse_expiration_version(expires) <= major_version
     else:
         date = parse_expiration_date(expires)
-        return date <= datetime.datetime.now(datetime.timezone.utc).date()
+        return date <= now_epoch().date()
 
 
 def validate_expires(expires: str, major_version: Optional[int] = None) -> None:
@@ -515,6 +509,7 @@ common_metric_args = [
     "send_in_pings",
     "lifetime",
     "disabled",
+    "in_session",
 ]
 
 

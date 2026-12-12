@@ -2,37 +2,44 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#ifndef CacheFileIOManager__h__
-#define CacheFileIOManager__h__
+#ifndef CacheFileIOManager_h_
+#define CacheFileIOManager_h_
 
+#include "CacheHashUtils.h"
 #include "CacheIOThread.h"
 #include "CacheStorageService.h"
-#include "CacheHashUtils.h"
+#include "Dictionary.h"
+#include "mozilla/Atomics.h"
+#include "mozilla/SHA1.h"
+#include "mozilla/StaticMutex.h"
+#include "mozilla/StaticPtr.h"
+#include "mozilla/TimeStamp.h"
+#include "nsCOMPtr.h"
 #include "nsIEventTarget.h"
 #include "nsINamed.h"
 #include "nsITimer.h"
-#include "nsCOMPtr.h"
-#include "mozilla/Atomics.h"
-#include "mozilla/SHA1.h"
-#include "mozilla/StaticPtr.h"
-#include "mozilla/TimeStamp.h"
-#include "nsTArray.h"
 #include "nsString.h"
+#include "nsTArray.h"
 #include "nsTHashtable.h"
 #include "prio.h"
 
 // #define DEBUG_HANDLES 1
+#if !defined(MOZ_WIDGET_ANDROID)
+#  define MOZ_CACHE_ASYNC_IO 1
+#endif
 
 class nsIFile;
 class nsITimer;
 class nsIDirectoryEnumerator;
 class nsILoadContextInfo;
+class nsIRunnable;
 
 namespace mozilla {
 namespace net {
 
 class CacheFile;
 class CacheFileIOListener;
+class PendingItemComparator;
 
 #ifdef DEBUG_HANDLES
 class CacheFileHandlesEntry;
@@ -73,10 +80,19 @@ class CacheFileHandle final : public nsISupports {
   size_t SizeOfExcludingThis(mozilla::MallocSizeOf mallocSizeOf) const;
   size_t SizeOfIncludingThis(mozilla::MallocSizeOf mallocSizeOf) const;
 
+#if defined(MOZ_CACHE_ASYNC_IO)
+  void StartAsyncOperation();
+  void EndAsyncOperation();
+  bool IsAsyncOperationRunning() const { return mAsyncRunning > 0; }
+
+  bool WaitForAsyncCompletion(nsIRunnable* aEvent, uint32_t aLevel);
+#endif
+
  private:
   friend class CacheFileIOManager;
   friend class CacheFileHandles;
   friend class ReleaseNSPRHandleEvent;
+  friend class PendingItemComparator;
 
   virtual ~CacheFileHandle();
 
@@ -113,6 +129,10 @@ class CacheFileHandle final : public nsISupports {
   // already open files quickly as possible (only that renders them actually
   // usable by the cache.)
   bool mKilled : 1;
+#if defined(MOZ_CACHE_ASYNC_IO)
+  // There is a async operation running on this handle.
+  uint32_t mAsyncRunning{0};
+#endif
   // For existing files this is always pre-set to UNKNOWN.  The status is
   // udpated accordingly after the matadata has been parsed. For new files the
   // flag is set according to which storage kind is opening the cache entry and
@@ -123,8 +143,16 @@ class CacheFileHandle final : public nsISupports {
 
   nsCOMPtr<nsIFile> mFile;
   Atomic<int64_t, Relaxed> mFileSize;
+  // Offset of the invalid trailer written past mFileSize while the entry's
+  // data is being written, or -1.  Only accessed on the IO thread.
+  int64_t mInvalidTrailerOffset{-1};
   PRFileDesc* mFD;  // if null then the file doesn't exists on the disk
   nsCString mKey;
+#if defined(MOZ_CACHE_ASYNC_IO)
+  using PendingItem = std::pair<RefPtr<nsIRunnable>, uint32_t>;
+  // Events that are being blocked by an async operation running on this handle.
+  nsTArray<PendingItem> mPendingEvents;
+#endif
 };
 
 class CacheFileHandles {
@@ -157,7 +185,7 @@ class CacheFileHandles {
 
     explicit HandleHashKey(KeyTypePointer aKey) {
       MOZ_COUNT_CTOR(HandleHashKey);
-      mHash = MakeUnique<uint8_t[]>(SHA1Sum::kHashSize);
+      mHash = std::make_unique<uint8_t[]>(SHA1Sum::kHashSize);
       memcpy(mHash.get(), aKey, sizeof(SHA1Sum::Hash));
     }
     HandleHashKey(const HandleHashKey& aOther) {
@@ -330,8 +358,8 @@ class CacheFileIOManager final : public nsITimerCallback, public nsINamed {
   static nsresult UpdateIndexEntry(CacheFileHandle* aHandle,
                                    const uint32_t* aFrecency,
                                    const bool* aHasAltData,
-                                   const uint16_t* aOnStartTime,
-                                   const uint16_t* aOnStopTime,
+                                   const uint32_t* aLastFetched,
+                                   const uint32_t* aFetchCount,
                                    const uint8_t* aContentType);
 
   static nsresult UpdateIndexEntry();
@@ -384,13 +412,14 @@ class CacheFileIOManager final : public nsITimerCallback, public nsINamed {
                                    CacheFileHandle** _retval);
   void CloseHandleInternal(CacheFileHandle* aHandle);
   nsresult ReadInternal(CacheFileHandle* aHandle, int64_t aOffset, char* aBuf,
-                        int32_t aCount);
+                        int32_t aCount, ReadEvent* aReadEvent);
   nsresult WriteInternal(CacheFileHandle* aHandle, int64_t aOffset,
                          const char* aBuf, int32_t aCount, bool aValidate,
                          bool aTruncate);
   nsresult DoomFileInternal(
       CacheFileHandle* aHandle,
-      PinningDoomRestriction aPinningDoomRestriction = NO_RESTRICTION);
+      PinningDoomRestriction aPinningDoomRestriction = NO_RESTRICTION,
+      bool aClearDirectory = true);
   nsresult DoomFileByKeyInternal(const SHA1Sum::Hash* aHash);
   nsresult MaybeReleaseNSPRHandleInternal(CacheFileHandle* aHandle,
                                           bool aIgnoreShutdownLag = false);
@@ -443,6 +472,10 @@ class CacheFileIOManager final : public nsITimerCallback, public nsINamed {
                              const nsCString& aSecondsToWait,
                              const nsCString& aPurgeExtension);
 
+#if defined(MOZ_CACHE_ASYNC_IO)
+  void DispatchPendingEvents();
+#endif
+
   // Smart size calculation. UpdateSmartCacheSize() must be called on IO thread.
   // It is called in EvictIfOverLimitInternal() just before we decide whether to
   // start overlimit eviction or not and also in OverLimitEvictionInternal()
@@ -452,12 +485,22 @@ class CacheFileIOManager final : public nsITimerCallback, public nsINamed {
   // Memory reporting (private part)
   size_t SizeOfExcludingThisInternal(mozilla::MallocSizeOf mallocSizeOf) const;
 
+  // Returns a strong reference to gInstance; safe to call on any thread.
+  static already_AddRefed<CacheFileIOManager> GetInstance();
+
+  // gInstance is only assigned on the main thread, under sInstanceLock.  Off
+  // the main thread it must be read through GetInstance(), except on the IO
+  // thread, which is joined before gInstance is cleared.
   static StaticRefPtr<CacheFileIOManager> gInstance;
+  static StaticMutex sInstanceLock;
+
+  // Pointer to DictionaryCache singleton
+  RefPtr<DictionaryCache> mDictionaryCache;
 
   TimeStamp mStartTime;
   // Set true on the IO thread, CLOSE level as part of the internal shutdown
   // procedure.
-  bool mShuttingDown{false};
+  Atomic<bool, ReleaseAcquire> mShuttingDown{false};
   RefPtr<CacheIOThread> mIOThread;
   nsCOMPtr<nsIFile> mCacheDirectory;
 #if defined(MOZ_WIDGET_ANDROID)
@@ -474,6 +517,7 @@ class CacheFileIOManager final : public nsITimerCallback, public nsINamed {
   nsTArray<CacheFileHandle*> mSpecialHandles;
   nsTArray<RefPtr<CacheFile> > mScheduledMetadataWrites;
   nsCOMPtr<nsITimer> mMetadataWritesTimer;
+  bool mMetadataWritesShutdown{false};
   bool mOverLimitEvicting{false};
   // When overlimit eviction is too slow and cache size reaches 105% of the
   // limit, this flag is set and no other content is cached to prevent
@@ -486,6 +530,14 @@ class CacheFileIOManager final : public nsITimerCallback, public nsINamed {
   nsTArray<nsCString> mFailedTrashDirs;
   RefPtr<CacheFileContextEvictor> mContextEvictor;
   TimeStamp mLastSmartSizeTime;
+#if defined(MOZ_CACHE_ASYNC_IO)
+  using PendingItem = std::pair<RefPtr<nsIRunnable>, uint32_t>;
+  nsTArray<PendingItem> mPendingEvents;
+  // This is used to track how many async operations are running.  It
+  // is used to prevent the IO thread from shutting down while there
+  // are still some async operations running.
+  uint32_t mAsyncRunning{0};
+#endif
 };
 
 }  // namespace net

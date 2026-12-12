@@ -39,13 +39,13 @@ class Parser:
         if missing_attrs:
             raise LinterParseError(
                 relpath,
-                "Missing required attribute(s): " "{}".format(",".join(missing_attrs)),
+                "Missing required attribute(s): {}".format(",".join(missing_attrs)),
             )
 
         if linter["type"] not in supported_types:
             raise LinterParseError(relpath, "Invalid type '{}'".format(linter["type"]))
 
-        for attr in ("include", "exclude", "support-files"):
+        for attr in ("include", "exclude", "support-files", "split-ignore-files"):
             if attr not in linter:
                 continue
 
@@ -54,7 +54,7 @@ class Parser:
             ):
                 raise LinterParseError(
                     relpath,
-                    f"The {attr} directive must be a " "list of strings!",
+                    f"The {attr} directive must be a list of strings!",
                 )
             invalid_paths = set()
             for path in linter[attr]:
@@ -89,6 +89,21 @@ class Parser:
                     relpath,
                     "The setup attribute '{!r}' must have the "
                     "form 'module:object'".format(linter["setup"]),
+                )
+
+        if "split-dirs" in linter:
+            depth = linter["split-dirs"]
+            if depth != "auto" and (
+                isinstance(depth, bool) or not isinstance(depth, int) or depth < 1
+            ):
+                raise LinterParseError(
+                    relpath,
+                    "The split-dirs directive must be a positive integer or 'auto', "
+                    f"not {depth!r}!",
+                )
+            if linter["type"] == "global":
+                raise LinterParseError(
+                    relpath, "A global linter can't have a split-dirs directive!"
                 )
 
         if "extensions" in linter and "exclude_extensions" in linter:

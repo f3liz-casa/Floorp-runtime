@@ -4,18 +4,18 @@
 #include "opentelemetry/sdk/common/env_variables.h"
 
 #ifdef _MSC_VER
-#  include <string.h>
+#  include <cstring>
 #  define strcasecmp _stricmp
 #else
 #  include <strings.h>
 #endif
 
-#include <cctype>
 #include <cerrno>
 #include <cstdlib>
 #include <limits>
 #include <ostream>
 
+#include "opentelemetry/common/detail/ascii.h"
 #include "opentelemetry/nostd/string_view.h"
 #include "opentelemetry/sdk/common/global_log_handler.h"
 #include "opentelemetry/version.h"
@@ -26,7 +26,7 @@ namespace sdk
 namespace common
 {
 
-bool GetRawEnvironmentVariable(const char *env_var_name, std::string &value)
+static bool GetRawEnvironmentVariable(const char *env_var_name, std::string &value)
 {
 #if !defined(NO_GETENV)
   const char *endpoint_from_env = nullptr;
@@ -92,12 +92,19 @@ static bool GetTimeoutFromString(const char *input, std::chrono::system_clock::d
   std::chrono::system_clock::duration::rep result = 0;
 
   // Skip spaces
-  for (; *input && std::isspace(*input); ++input)
+  for (; *input && opentelemetry::common::detail::IsAsciiSpace(*input); ++input)
     ;
 
-  for (; *input && std::isdigit(*input); ++input)
+  for (; *input && opentelemetry::common::detail::IsAsciiDigit(*input); ++input)
   {
-    result = result * 10 + (*input - '0');
+    auto digit = (*input - '0');
+
+    if (result > (std::numeric_limits<decltype(result)>::max() - digit) / 10)
+    {
+      // Rejecting overflow as invalid.
+      return false;
+    }
+    result = result * 10 + digit;
   }
 
   if (result == 0)
@@ -152,11 +159,11 @@ static bool GetTimeoutFromString(const char *input, std::chrono::system_clock::d
 
   if (unit == "")
   {
-    // TODO: The spec says milliseconds, but opentelemetry-cpp implemented
-    // seconds by default. Fixing this is a breaking change.
+    // The spec says milliseconds, but opentelemetry-cpp implemented
+    // seconds by default, up to opentelemetry-cpp 1.26.0.
 
     value = std::chrono::duration_cast<std::chrono::system_clock::duration>(
-        std::chrono::seconds{result});
+        std::chrono::milliseconds{result});
     return true;
   }
 

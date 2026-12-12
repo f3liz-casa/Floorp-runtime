@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -9,6 +7,7 @@
 
 #include "mozilla/Assertions.h"
 #include "mozilla/Attributes.h"
+#include "mozilla/CheckedArithmetic.h"
 #include "mozilla/FloatingPoint.h"
 #include "mozilla/Types.h"
 #include <algorithm>  // for std::min, std::max
@@ -21,22 +20,19 @@ template <typename T>
 struct ParamTraits;
 }  // namespace IPC
 
-#ifdef XP_WIN
-// defines TimeStampValue as a complex value keeping both
-// GetTickCount and QueryPerformanceCounter values
-#  include "TimeStamp_windows.h"
-
-#  include "mozilla/Maybe.h"  // For TimeStamp::RawQueryPerformanceCounterValue
-#endif
-
 namespace mozilla {
 
-#ifndef XP_WIN
-typedef uint64_t TimeStampValue;
-#endif
+using TimeStampValue = uint64_t;
 
 class TimeStamp;
 class TimeStampTests;
+
+// Whether the platform's tick rate is only known at run time. Must agree with
+// the implementation picked by mozglue/misc/timestamp.mozbuild, which each
+// TimeStamp_*.cpp checks.
+#if defined(XP_WIN) || defined(XP_DARWIN)
+#  define MOZ_TIMESTAMP_TICK_RATE_IS_DYNAMIC 1
+#endif
 
 /**
  * Platform-specific implementation details of BaseTimeDuration.
@@ -44,20 +40,105 @@ class TimeStampTests;
 class BaseTimeDurationPlatformUtils {
  public:
   static MFBT_API double ToSeconds(int64_t aTicks);
-  static MFBT_API double ToSecondsSigDigits(int64_t aTicks);
   static MFBT_API int64_t TicksFromMilliseconds(double aMilliseconds);
-  static MFBT_API int64_t ResolutionInTicks();
+  // Convert a platform tick count to an integer count of aRate ticks, rounded
+  // to the nearest tick, using integer/rational arithmetic (no floating point).
+  static MFBT_API int64_t ToTicksAtRate(int64_t aTicks, uint32_t aRate);
 };
+
+namespace detail {
+
+/**
+ * Converting an integer count of units to a tick count. How that is done
+ * depends on whether the platform's tick rate is a compile-time constant.
+ *
+ * Where the tick rate is dynamic, nothing about it appears here: the conversion
+ * lives in TimeStamp.cpp, behind one entry point per unit so that a call site
+ * passes nothing but the count. That costs a call, but keeps the tick rate, and
+ * the shape of the data describing it, entirely out of mozglue's ABI, and makes
+ * a call site smaller than the floating-point call it replaces.
+ */
+#ifdef MOZ_TIMESTAMP_TICK_RATE_IS_DYNAMIC
+
+MFBT_API int64_t TicksFromSecondCount(int64_t aCount);
+MFBT_API int64_t TicksFromMillisecondCount(int64_t aCount);
+MFBT_API int64_t TicksFromMicrosecondCount(int64_t aCount);
+MFBT_API int64_t TicksFromNanosecondCount(int64_t aCount);
+
+/**
+ * Work out the tick counts the entry points above need, from a platform tick
+ * rate of aTickRateNum / aTickRateDen ticks per second. Called by the
+ * TimeStamp_*.cpp backend from TimeStamp::Startup(). Internal to mozglue, so
+ * deliberately not MFBT_API.
+ */
+void InitTickScales(uint64_t aTickRateNum, uint64_t aTickRateDen);
+
+#else
+
+/**
+ * The tick is always a nanosecond here, which divides every unit evenly, so
+ * these are constexpr versions of the out-of-line entry points above, under the
+ * same names: each is at most one multiply, and a duration built from an
+ * integer constant folds away entirely.
+ */
+constexpr int64_t SaturatingTicks(int64_t aCount, int64_t aTicksPerUnit) {
+  int64_t ticks;
+  if (MOZ_LIKELY(SafeMul(aCount, aTicksPerUnit, &ticks))) {
+    return ticks;
+  }
+  return aCount < 0 ? INT64_MIN : INT64_MAX;
+}
+constexpr int64_t TicksFromSecondCount(int64_t aCount) {
+  return SaturatingTicks(aCount, 1000000000);
+}
+constexpr int64_t TicksFromMillisecondCount(int64_t aCount) {
+  return SaturatingTicks(aCount, 1000000);
+}
+constexpr int64_t TicksFromMicrosecondCount(int64_t aCount) {
+  return SaturatingTicks(aCount, 1000);
+}
+constexpr int64_t TicksFromNanosecondCount(int64_t aCount) { return aCount; }
+
+#endif
+
+// Integral types that spell a character rather than a count. A duration built
+// from one of these is almost always a typo, so the integer BaseTimeDuration
+// factories reject them. signed char and unsigned char are deliberately absent
+// since they are how int8_t and uint8_t are spelled.
+template <typename T>
+inline constexpr bool IsCharacterType =
+    std::is_same_v<T, char> || std::is_same_v<T, char8_t> ||
+    std::is_same_v<T, char16_t> || std::is_same_v<T, char32_t> ||
+    std::is_same_v<T, wchar_t>;
+
+}  // namespace detail
+
+/**
+ * Convert a tick count held in a double to the integer tick count used
+ * internally by BaseTimeDuration, saturating at the ends of the int64_t range.
+ * Converting an out-of-range double to int64_t is undefined behavior, so the
+ * range must be checked before the conversion rather than after.
+ */
+inline int64_t SaturatingTicksFromDouble(double aTicks) {
+  // NOTE: this MUST be a >= test, because int64_t(double(INT64_MAX))
+  // overflows and gives INT64_MIN.
+  if (aTicks >= double(INT64_MAX)) {
+    return INT64_MAX;
+  }
+
+  // This MUST be a <= test.
+  if (aTicks <= double(INT64_MIN)) {
+    return INT64_MIN;
+  }
+
+  return int64_t(aTicks);
+}
 
 /**
  * Instances of this class represent the length of an interval of time.
  * Negative durations are allowed, meaning the end is before the start.
  *
- * Internally the duration is stored as a int64_t in units of
- * PR_TicksPerSecond() when building with NSPR interval timers, or a
- * system-dependent unit when building with system clocks.  The
- * system-dependent unit must be constant, otherwise the semantics of
- * this class would be broken.
+ * Internally the duration is stored as a system-dependent unit.
  *
  * The ValueCalculator template parameter determines how arithmetic
  * operations are performed on the integer count of ticks (mValue).
@@ -86,6 +167,17 @@ class BaseTimeDuration {
     return *this;
   }
 
+  // Block double multiplier (slower, imprecise if long duration) - Bug 853398.
+  // If required, use MultDouble explicitly and with care.
+  BaseTimeDuration operator*(const double aMultiplier) const = delete;
+
+  // Block double divisor (for the same reason, and because dividing by
+  // fractional values would otherwise invoke the int64_t variant, and rounding
+  // the passed argument can then cause divide-by-zero) - Bug 1147491.
+  BaseTimeDuration operator/(const double aDivisor) const = delete;
+
+  // ToSeconds returns the (fractional) number of seconds of the duration
+  // with the maximum representable precision.
   double ToSeconds() const {
     if (mValue == INT64_MAX) {
       return PositiveInfinity<double>();
@@ -95,20 +187,28 @@ class BaseTimeDuration {
     }
     return BaseTimeDurationPlatformUtils::ToSeconds(mValue);
   }
-  // Return a duration value that includes digits of time we think to
-  // be significant.  This method should be used when displaying a
-  // time to humans.
-  double ToSecondsSigDigits() const {
+  // ToMilliseconds returns the (fractional) number of milliseconds of the
+  // duration with the maximum representable precision.
+  double ToMilliseconds() const { return ToSeconds() * 1000.0; }
+  // ToMicroseconds returns the (fractional) number of microseconds of the
+  // duration with the maximum representable precision.
+  double ToMicroseconds() const { return ToMilliseconds() * 1000.0; }
+
+  // ToTicksAtRate returns the duration as an integer count of aRate ticks,
+  // rounded to the nearest tick. The conversion is done with integer/rational
+  // arithmetic directly from the platform tick count to avoid floating-point
+  // representation error. Saturated to INT64_MAX/INT64_MIN if result does not
+  // fit in int64_t.
+  int64_t ToTicksAtRate(uint32_t aRate) const {
+    MOZ_ASSERT(aRate > 0, "aRate must be a positive tick rate");
     if (mValue == INT64_MAX) {
-      return PositiveInfinity<double>();
+      return INT64_MAX;
     }
     if (mValue == INT64_MIN) {
-      return NegativeInfinity<double>();
+      return INT64_MIN;
     }
-    return BaseTimeDurationPlatformUtils::ToSecondsSigDigits(mValue);
+    return BaseTimeDurationPlatformUtils::ToTicksAtRate(mValue, aRate);
   }
-  double ToMilliseconds() const { return ToSeconds() * 1000.0; }
-  double ToMicroseconds() const { return ToMilliseconds() * 1000.0; }
 
   // Using a double here is safe enough; with 53 bits we can represent
   // durations up to over 280,000 years exactly.  If the units of
@@ -130,6 +230,41 @@ class BaseTimeDuration {
   }
   static inline BaseTimeDuration FromMicroseconds(double aMicroseconds) {
     return FromMilliseconds(aMicroseconds / 1000.0);
+  }
+  static inline BaseTimeDuration FromNanoseconds(double aNanoseconds) {
+    return FromMilliseconds(aNanoseconds / 1000000.0);
+  }
+
+  // Integer overloads, preferred by overload resolution over the double ones
+  // above for any integral argument. These need neither floating-point
+  // arithmetic nor the range and infinity checks the double versions do, and
+  // are exact wherever the tick rate divides the unit. Pass an integer whenever
+  // the duration is a whole number of units.
+  //
+  // Durations too long to represent saturate to Forever() or its negation, the
+  // same values the double versions saturate to.
+  template <typename T>
+    requires(std::is_integral_v<T>)
+  static BaseTimeDuration FromSeconds(T aSeconds) {
+    return FromIntegerUnits<1>(aSeconds);
+  }
+  template <typename T>
+    requires(std::is_integral_v<T>)
+  static BaseTimeDuration FromMilliseconds(T aMilliseconds) {
+    return FromIntegerUnits<1000>(aMilliseconds);
+  }
+  template <typename T>
+    requires(std::is_integral_v<T>)
+  static BaseTimeDuration FromMicroseconds(T aMicroseconds) {
+    return FromIntegerUnits<1000000>(aMicroseconds);
+  }
+  // Nanoseconds are the finest unit the tick count can represent, and only then
+  // on platforms whose tick is a nanosecond; elsewhere this rounds to the
+  // nearest tick (100ns on a 10 MHz clock, ~41.7ns on Apple silicon).
+  template <typename T>
+    requires(std::is_integral_v<T>)
+  static BaseTimeDuration FromNanoseconds(T aNanoseconds) {
+    return FromIntegerUnits<1000000000>(aNanoseconds);
   }
 
   static constexpr BaseTimeDuration Zero() { return BaseTimeDuration(); }
@@ -172,20 +307,6 @@ class BaseTimeDuration {
                               const BaseTimeDuration& aB) {
     return FromTicks(std::min(aA.mValue, aB.mValue));
   }
-
-#if defined(DEBUG)
-  int64_t GetValue() const { return mValue; }
-#endif
-
- private:
-  // Block double multiplier (slower, imprecise if long duration) - Bug 853398.
-  // If required, use MultDouble explicitly and with care.
-  BaseTimeDuration operator*(const double aMultiplier) const = delete;
-
-  // Block double divisor (for the same reason, and because dividing by
-  // fractional values would otherwise invoke the int64_t variant, and rounding
-  // the passed argument can then cause divide-by-zero) - Bug 1147491.
-  BaseTimeDuration operator/(const double aDivisor) const = delete;
 
  public:
   BaseTimeDuration MultDouble(double aMultiplier) const {
@@ -251,14 +372,6 @@ class BaseTimeDuration {
     return aStream << aDuration.ToMilliseconds() << " ms";
   }
 
-  // Return a best guess at the system's current timing resolution,
-  // which might be variable.  BaseTimeDurations below this order of
-  // magnitude are meaningless, and those at the same order of
-  // magnitude or just above are suspect.
-  static BaseTimeDuration Resolution() {
-    return FromTicks(BaseTimeDurationPlatformUtils::ResolutionInTicks());
-  }
-
   // We could define additional operators here:
   // -- convert to/from other time units
   // -- scale duration by a float
@@ -279,18 +392,37 @@ class BaseTimeDuration {
   }
 
   static BaseTimeDuration FromTicks(double aTicks) {
-    // NOTE: this MUST be a >= test, because int64_t(double(INT64_MAX))
-    // overflows and gives INT64_MIN.
-    if (aTicks >= double(INT64_MAX)) {
-      return FromTicks(INT64_MAX);
+    return FromTicks(SaturatingTicksFromDouble(aTicks));
+  }
+
+  template <uint32_t UnitsPerSecond, typename T>
+  static BaseTimeDuration FromIntegerUnits(T aCount) {
+    static_assert(!std::is_same_v<T, bool>,
+                  "Building a duration out of a bool is almost certainly a "
+                  "mistake; pass an integer count of units");
+    static_assert(!detail::IsCharacterType<T>,
+                  "Building a duration out of a character type is almost "
+                  "certainly a mistake; pass an integer count of units");
+
+    int64_t count;
+    if constexpr (std::is_unsigned_v<T> && sizeof(T) >= sizeof(int64_t)) {
+      // A count that doesn't fit int64_t is longer than any representable
+      // duration, so saturate it here and let the scaling below clamp it.
+      count = aCount > uint64_t(INT64_MAX) ? INT64_MAX : int64_t(aCount);
+    } else {
+      count = int64_t(aCount);
     }
 
-    // This MUST be a <= test.
-    if (aTicks <= double(INT64_MIN)) {
-      return FromTicks(INT64_MIN);
+    if constexpr (UnitsPerSecond == 1) {
+      return FromTicks(detail::TicksFromSecondCount(count));
+    } else if constexpr (UnitsPerSecond == 1000) {
+      return FromTicks(detail::TicksFromMillisecondCount(count));
+    } else if constexpr (UnitsPerSecond == 1000000) {
+      return FromTicks(detail::TicksFromMicrosecondCount(count));
+    } else {
+      static_assert(UnitsPerSecond == 1000000000, "No such unit");
+      return FromTicks(detail::TicksFromNanosecondCount(count));
     }
-
-    return FromTicks(int64_t(aTicks));
   }
 
   // Duration, result is implementation-specific difference of two TimeStamps
@@ -324,7 +456,7 @@ class TimeDurationValueCalculator {
 template <>
 inline int64_t TimeDurationValueCalculator::Multiply<double>(int64_t aA,
                                                              double aB) {
-  return static_cast<int64_t>(aA * aB);
+  return SaturatingTicksFromDouble(static_cast<double>(aA) * aB);
 }
 
 /**
@@ -355,11 +487,8 @@ typedef BaseTimeDuration<TimeDurationValueCalculator> TimeDuration;
  * to a TimeStamp to get a new TimeStamp. You can't do something
  * meaningless like add two TimeStamps.
  *
- * Internally this is implemented as either a wrapper around
- *   - high-resolution, monotonic, system clocks if they exist on this
- *     platform
- *   - PRIntervalTime otherwise.  We detect wraparounds of
- *     PRIntervalTime and work around them.
+ * Internally this is implemented as a wrapper around high-resolution,
+ * monotonic, platform-dependent system clocks.
  *
  * This class is similar to C++11's time_point, however it is
  * explicitly nullable and provides an IsNull() method. time_point
@@ -370,20 +499,6 @@ typedef BaseTimeDuration<TimeDurationValueCalculator> TimeDuration;
  *
  * Note that, since TimeStamp objects are small, prefer to pass them by value
  * unless there is a specific reason not to do so.
- */
-#if defined(XP_WIN)
-// If this static_assert fails then possibly the warning comment below is no
-// longer valid and should be removed.
-static_assert(sizeof(TimeStampValue) > 8);
-#endif
-/*
- * WARNING: On Windows, each TimeStamp is represented internally by two
- * different raw values (one from GTC and one from QPC) and which value gets
- * used for a given operation depends on whether both operands have QPC values
- * or not. This duality of values can lead to some surprising results when
- * mixing TimeStamps with and without QPC values, such as comparisons being
- * non-transitive (ie, a > b > c might not imply a > c). See bug 1829983 for
- * more details/an example.
  */
 class TimeStamp {
  public:
@@ -433,13 +548,21 @@ class TimeStamp {
    *
    * Now() is trying to ensure the best possible precision on each platform,
    * at least one millisecond.
-   *
-   * NowLoRes() has been introduced to workaround performance problems of
-   * QueryPerformanceCounter on the Windows platform.  NowLoRes() is giving
-   * lower precision, usually 15.6 ms, but with very good performance benefit.
-   * Use it for measurements of longer times, like >200ms timeouts.
    */
   static TimeStamp Now() { return Now(true); }
+
+  /**
+   * Return a (coarse) timestamp reflecting the current elapsed system time.
+   * NowLoRes() behaves different depending on the OS:
+   *
+   * Windows: NowLoRes() == Now(), uses always QueryPerformanceCounter.
+   * MacOS:   NowLoRes() == Now(), uses always mach_absolute_time.
+   * Posix:   If the kernel supports CLOCK_MONOTONIC_COARSE use that,
+   *          CLOCK_MONOTONIC otherwise.
+   *
+   * Used to promise better performance, which might still be true only for
+   * Posix.
+   */
   static TimeStamp NowLoRes() { return Now(false); }
 
   /**
@@ -481,10 +604,8 @@ class TimeStamp {
 #endif
 
 #ifdef XP_WIN
-  Maybe<uint64_t> RawQueryPerformanceCounterValue() const {
-    // mQPC is stored in `mt` i.e. QueryPerformanceCounter * 1000
-    // so divide out the 1000
-    return mValue.mHasQPC ? Some(mValue.mQPC / 1000ULL) : Nothing();
+  uint64_t RawQueryPerformanceCounterValue() const {
+    return static_cast<uint64_t>(mValue);
   }
 #endif
 

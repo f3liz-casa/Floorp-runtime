@@ -7,17 +7,16 @@ package org.mozilla.fenix.theme
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
-import android.content.res.Configuration
-import android.graphics.Color
-import android.os.Build
-import android.os.Build.VERSION.SDK_INT
 import android.util.TypedValue
 import android.view.Window
 import androidx.annotation.AnyRes
 import androidx.annotation.StyleRes
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.colorResource
+import com.google.android.material.R as materialR
+import mozilla.components.compose.base.theme.Theme
 import mozilla.components.support.ktx.android.content.getColorFromAttr
 import mozilla.components.support.ktx.android.content.getStatusBarColor
 import mozilla.components.support.ktx.android.view.createWindowInsetsController
@@ -30,49 +29,40 @@ import org.mozilla.fenix.customtabs.ExternalAppBrowserActivity
 
 abstract class ThemeManager {
 
-    abstract var currentTheme: BrowsingMode
+    abstract var currentTheme: Theme
 
-    /**
-     * Returns the style resource corresponding to the [currentTheme].
-     */
+    /** Whether the [currentTheme] is [Theme.Private]. */
+    val isPrivate: Boolean
+        get() = currentTheme == Theme.Private
+
+    /** Returns the style resource corresponding to the [currentTheme]. */
     @get:StyleRes
-    val currentThemeResource get() = when (currentTheme) {
-        BrowsingMode.Normal -> R.style.NormalTheme
-        BrowsingMode.Private -> R.style.PrivateTheme
-    }
+    val currentThemeResource
+        get() =
+            when (currentTheme) {
+                Theme.Private -> R.style.PrivateTheme
+                Theme.Oled -> R.style.OledTheme
+                Theme.Light,
+                Theme.Dark -> R.style.NormalTheme
+            }
 
     /**
      * Handles status bar theme change since the window does not dynamically recreate
      *
      * @param activity The activity to apply the status bar theme to.
-     * @param overrideThemeStatusBarColor Whether to override the theme's status bar color.
      */
-    fun applyStatusBarTheme(activity: Activity, overrideThemeStatusBarColor: Boolean = false) =
-        applyStatusBarTheme(activity.window, activity, overrideThemeStatusBarColor)
+    fun applyStatusBarTheme(activity: Activity) = applyStatusBarTheme(activity.window, activity)
 
-    private fun applyStatusBarTheme(
-        window: Window,
-        context: Context,
-        overrideThemeStatusBarColor: Boolean,
-    ) {
+    private fun applyStatusBarTheme(window: Window, context: Context) {
         when (currentTheme) {
-            BrowsingMode.Normal -> {
-                when (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) {
-                    Configuration.UI_MODE_NIGHT_UNDEFINED, // We assume light here per Android doc's recommendation
-                    Configuration.UI_MODE_NIGHT_NO,
-                    -> {
-                        updateLightSystemBars(window, context, overrideThemeStatusBarColor)
-                    }
-                    Configuration.UI_MODE_NIGHT_YES -> {
-                        clearLightSystemBars(window)
-                        setStatusBarColor(window, context, overrideThemeStatusBarColor)
-                        updateNavigationBar(window, context)
-                    }
-                }
+            Theme.Light -> {
+                updateLightSystemBars(window, context)
             }
-            BrowsingMode.Private -> {
+            Theme.Dark,
+            Theme.Oled,
+            Theme.Private -> {
                 clearLightSystemBars(window)
-                setStatusBarColor(window, context, overrideThemeStatusBarColor)
+                setStatusBarColor(window, context)
                 updateNavigationBar(window, context)
             }
         }
@@ -99,62 +89,51 @@ abstract class ThemeManager {
             return typedValue.resourceId
         }
 
+        /**
+         * Resolves the attribute to a color.
+         *
+         * @param attribute The attribute to resolve.
+         * @return The [Color] of the resolved attribute.
+         */
         @Composable
-        fun resolveAttributeColor(attribute: Int): androidx.compose.ui.graphics.Color {
+        fun resolveAttributeColor(attribute: Int): Color {
             val resourceId = resolveAttribute(attribute, LocalContext.current)
             return colorResource(resourceId)
         }
 
-        private fun updateLightSystemBars(window: Window, context: Context, overrideThemeStatusBarColor: Boolean) {
-            if (SDK_INT >= Build.VERSION_CODES.M) {
-                setStatusBarColor(window, context, overrideThemeStatusBarColor)
-                window.createWindowInsetsController().isAppearanceLightStatusBars = true
-            } else {
-                window.setStatusBarColorCompat(Color.BLACK)
-            }
+        private fun updateLightSystemBars(window: Window, context: Context) {
+            setStatusBarColor(window, context)
+            window.createWindowInsetsController().isAppearanceLightStatusBars = true
 
-            if (SDK_INT >= Build.VERSION_CODES.O) {
-                // API level can display handle light navigation bar color
-                window.createWindowInsetsController().isAppearanceLightNavigationBars = true
+            // display handle light navigation bar color
+            window.createWindowInsetsController().isAppearanceLightNavigationBars = true
 
-                updateNavigationBar(window, context)
-            }
+            updateNavigationBar(window, context)
         }
 
         private fun clearLightSystemBars(window: Window) {
-            if (SDK_INT >= Build.VERSION_CODES.M) {
-                window.createWindowInsetsController().isAppearanceLightStatusBars = false
-            }
+            window.createWindowInsetsController().isAppearanceLightStatusBars = false
 
-            if (SDK_INT >= Build.VERSION_CODES.O) {
-                // API level can display handle light navigation bar color
-                window.createWindowInsetsController().isAppearanceLightNavigationBars = false
-            }
+            // display handle light navigation bar color
+            window.createWindowInsetsController().isAppearanceLightNavigationBars = false
         }
 
         private fun updateNavigationBar(window: Window, context: Context) {
-            window.setNavigationBarColorCompat(context.getColorFromAttr(R.attr.layer1))
+            window.setNavigationBarColorCompat(context.getColorFromAttr(materialR.attr.colorSurface))
         }
 
-        private fun setStatusBarColor(
-            window: Window,
-            context: Context,
-            overrideThemeStatusBarColor: Boolean,
-        ) {
-            if (overrideThemeStatusBarColor) {
-                window.setStatusBarColorCompat(context.getColorFromAttr(R.attr.layer3))
-            } else {
-                context.getStatusBarColor()?.let { window.setStatusBarColorCompat(it) }
-            }
+        private fun setStatusBarColor(window: Window, context: Context) {
+            context.getStatusBarColor()?.let { window.setStatusBarColorCompat(it) }
         }
     }
 }
 
 class DefaultThemeManager(
-    currentTheme: BrowsingMode,
+    currentTheme: Theme,
     private val activity: Activity,
 ) : ThemeManager() {
-    override var currentTheme: BrowsingMode = currentTheme
+
+    override var currentTheme: Theme = currentTheme
         set(value) {
             if (currentTheme != value) {
                 // ExternalAppBrowserActivity doesn't need to switch between private and non-private.
@@ -165,9 +144,24 @@ class DefaultThemeManager(
                 field = value
 
                 val intent = activity.intent ?: Intent().also { activity.intent = it }
-                intent.putExtra(HomeActivity.PRIVATE_BROWSING_MODE, value == BrowsingMode.Private)
+                intent.putExtra(HomeActivity.PRIVATE_BROWSING_MODE, value == Theme.Private)
 
                 activity.recreate()
             }
         }
 }
+
+/**
+ * Returns the [Theme] to apply for the given [browsingMode].
+ *
+ * @param browsingMode The current [BrowsingMode].
+ * @param isSystemInDarkTheme Whether the device is in dark mode.
+ * @param shouldUseOledTheme Whether the OLED theme is selected.
+ */
+fun getTheme(browsingMode: BrowsingMode, isSystemInDarkTheme: Boolean, shouldUseOledTheme: Boolean): Theme =
+    when {
+        browsingMode.isPrivate -> Theme.Private
+        !isSystemInDarkTheme -> Theme.Light
+        shouldUseOledTheme -> Theme.Oled
+        else -> Theme.Dark
+    }
