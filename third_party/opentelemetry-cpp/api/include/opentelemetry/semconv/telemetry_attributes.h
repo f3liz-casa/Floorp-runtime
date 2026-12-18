@@ -20,6 +20,20 @@ namespace telemetry
 {
 
 /**
+  The name of the auto instrumentation agent or distribution, if used.
+  <p>
+  Official auto instrumentation agents and distributions SHOULD set the @code telemetry.distro.name
+  @endcode attribute to a string starting with @code opentelemetry- @endcode, e.g. @code
+  opentelemetry-java-instrumentation @endcode.
+ */
+static constexpr const char *kTelemetryDistroName = "telemetry.distro.name";
+
+/**
+  The version string of the auto instrumentation agent or distribution, if used.
+ */
+static constexpr const char *kTelemetryDistroVersion = "telemetry.distro.version";
+
+/**
   The language of the telemetry SDK.
  */
 static constexpr const char *kTelemetrySdkLanguage = "telemetry.sdk.language";
@@ -45,62 +59,67 @@ static constexpr const char *kTelemetrySdkVersion = "telemetry.sdk.version";
 namespace TelemetrySdkLanguageValues
 {
 /**
-  none
+  <a href="https://opentelemetry.io/docs/languages/cpp/">C++</a>
  */
 static constexpr const char *kCpp = "cpp";
 
 /**
-  none
+  <a href="https://opentelemetry.io/docs/languages/dotnet/">.NET</a>
  */
 static constexpr const char *kDotnet = "dotnet";
 
 /**
-  none
+  <a href="https://opentelemetry.io/docs/languages/erlang/">Erlang/Elixir</a>
  */
 static constexpr const char *kErlang = "erlang";
 
 /**
-  none
+  <a href="https://opentelemetry.io/docs/languages/go/">Go</a>
  */
 static constexpr const char *kGo = "go";
 
 /**
-  none
+  <a href="https://opentelemetry.io/docs/languages/java/">Java</a>
  */
 static constexpr const char *kJava = "java";
 
 /**
-  none
+  <a href="https://opentelemetry.io/docs/languages/kotlin/">Kotlin</a>
+ */
+static constexpr const char *kKotlin = "kotlin";
+
+/**
+  <a href="https://opentelemetry.io/docs/languages/js/">Node.js</a>
  */
 static constexpr const char *kNodejs = "nodejs";
 
 /**
-  none
+  <a href="https://opentelemetry.io/docs/languages/php/">PHP</a>
  */
 static constexpr const char *kPhp = "php";
 
 /**
-  none
+  <a href="https://opentelemetry.io/docs/languages/python/">Python</a>
  */
 static constexpr const char *kPython = "python";
 
 /**
-  none
+  <a href="https://opentelemetry.io/docs/languages/ruby/">Ruby</a>
  */
 static constexpr const char *kRuby = "ruby";
 
 /**
-  none
+  <a href="https://opentelemetry.io/docs/languages/rust/">Rust</a>
  */
 static constexpr const char *kRust = "rust";
 
 /**
-  none
+  <a href="https://opentelemetry.io/docs/languages/swift/">Swift</a>
  */
 static constexpr const char *kSwift = "swift";
 
 /**
-  none
+  <a href="https://opentelemetry.io/docs/languages/js/">Browser</a>
  */
 static constexpr const char *kWebjs = "webjs";
 

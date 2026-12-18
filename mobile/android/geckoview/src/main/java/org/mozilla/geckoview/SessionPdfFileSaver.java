@@ -1,5 +1,4 @@
-/* -*- Mode: Java; c-basic-offset: 4; tab-width: 20; indent-tabs-mode: nil; -*-
- * This Source Code Form is subject to the terms of the Mozilla Public
+/* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
@@ -9,6 +8,7 @@ import android.util.Log;
 import androidx.annotation.AnyThread;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+import org.mozilla.gecko.util.GeckoBundle;
 
 /**
  * {@code PdfFileSaver} instances returned by {@link GeckoSession#getPdfFileSaver()} performs save
@@ -31,20 +31,45 @@ public final class SessionPdfFileSaver {
    */
   @NonNull
   public GeckoResult<WebResponse> save() {
+    return save(false);
+  }
+
+  /**
+   * Save the current PDF.
+   *
+   * @param flatten Whether to flatten the layers, usually for preparation for printing. For
+   *     example, to combine annotation layers with the base PDF. Form fields are flattened too, so
+   *     the saved PDF can no longer be filled in.
+   * @return Result of the save operation as a {@link GeckoResult} object.
+   */
+  @NonNull
+  public GeckoResult<WebResponse> save(final boolean flatten) {
+    final GeckoBundle data = new GeckoBundle(1);
+    data.putBoolean("flatten", flatten);
     final GeckoResult<WebResponse> geckoResult = new GeckoResult<>();
     mSession
         .getEventDispatcher()
-        .queryBundle("GeckoView:PDFSave", null)
+        .queryBundle("GeckoView:PDFSave", data)
         .map(
             response -> {
-              geckoResult.completeFrom(
+              final GeckoResult<WebResponse> pdfResponse =
                   SessionPdfFileSaver.createResponse(
                       mSession,
                       response.getString("url"),
                       response.getString("filename"),
                       response.getString("originalUrl"),
                       true,
-                      false));
+                      false);
+              if (pdfResponse == null) {
+                geckoResult.completeExceptionally(
+                    new IllegalStateException("Could not get a PDF response."));
+              } else {
+                geckoResult.completeFrom(pdfResponse);
+              }
+              return null;
+            },
+            exception -> {
+              geckoResult.completeExceptionally(exception);
               return null;
             });
     return geckoResult;

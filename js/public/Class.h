@@ -1,6 +1,4 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*-
- * vim: set ts=8 sts=2 et sw=2 tw=80:
- * This Source Code Form is subject to the terms of the Mozilla Public
+/* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
@@ -33,9 +31,9 @@ namespace js {
 
 class PropertyResult;
 
-// These are equal to js::FunctionClass / js::ExtendedFunctionClass.
-extern JS_PUBLIC_DATA const JSClass* const FunctionClassPtr;
-extern JS_PUBLIC_DATA const JSClass* const FunctionExtendedClassPtr;
+// JSFunctions can have one of two classes.
+extern JS_PUBLIC_DATA const JSClass FunctionClass;
+extern JS_PUBLIC_DATA const JSClass ExtendedFunctionClass;
 
 }  // namespace js
 
@@ -693,7 +691,7 @@ struct alignas(js::gc::JSClassAlignBytes) JSClass {
   bool emulatesUndefined() const { return flags & JSCLASS_EMULATES_UNDEFINED; }
 
   bool isJSFunction() const {
-    return this == js::FunctionClassPtr || this == js::FunctionExtendedClassPtr;
+    return this == &js::FunctionClass || this == &js::ExtendedFunctionClass;
   }
 
   bool nonProxyCallable() const {

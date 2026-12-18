@@ -16,12 +16,14 @@ impl TypeTracer<'_> {
             Ti::Scalar { .. }
             | Ti::Vector { .. }
             | Ti::Matrix { .. }
+            | Ti::CooperativeMatrix { .. }
             | Ti::Atomic { .. }
             | Ti::ValuePointer { .. }
             | Ti::Image { .. }
             | Ti::Sampler { .. }
             | Ti::AccelerationStructure { .. }
-            | Ti::RayQuery { .. } => {}
+            | Ti::RayQuery { .. }
+            | Ti::HitObject => {}
 
             // Types that do contain handles.
             Ti::Array {
@@ -66,12 +68,14 @@ impl ModuleMap {
             Ti::Scalar(_)
             | Ti::Vector { .. }
             | Ti::Matrix { .. }
+            | Ti::CooperativeMatrix { .. }
             | Ti::Atomic(_)
             | Ti::ValuePointer { .. }
             | Ti::Image { .. }
             | Ti::Sampler { .. }
             | Ti::AccelerationStructure { .. }
-            | Ti::RayQuery { .. } => {}
+            | Ti::RayQuery { .. }
+            | Ti::HitObject => {}
 
             // Types that do contain handles.
             Ti::Pointer {

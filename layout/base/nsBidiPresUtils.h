@@ -1,11 +1,9 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#ifndef nsBidiPresUtils_h___
-#define nsBidiPresUtils_h___
+#ifndef nsBidiPresUtils_h_
+#define nsBidiPresUtils_h_
 
 #include "gfxContext.h"
 #include "mozilla/intl/BidiClass.h"
@@ -324,6 +322,17 @@ class nsBidiPresUtils {
       const nsIFrame* aFrame);
 
   /**
+   * Get the bidi base level (i.e. paragraph level) to use for the line that
+   * starts with aFirstFrameOnLine, based on the first frame that will actually
+   * have content on the line. Unlike GetFrameBaseLevel, this is safe to call
+   * from line layout before the line's frames have been reflowed: it skips
+   * empty text frames and looks at children that are about to be moved into
+   * inline continuations.
+   */
+  static mozilla::intl::BidiEmbeddingLevel GetLineBaseLevel(
+      const nsIFrame* aFirstFrameOnLine);
+
+  /**
    * Get a mozilla::intl::BidiDirection representing the direction implied by
    * the bidi base level of the frame.
    * @return mozilla::intl::BidiDirection
@@ -586,4 +595,4 @@ class nsBidiPresUtils {
   static void StripBidiControlCharacters(char16_t* aText, int32_t& aTextLength);
 };
 
-#endif /* nsBidiPresUtils_h___ */
+#endif /* nsBidiPresUtils_h_ */

@@ -1,6 +1,4 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*-
- * vim: set ts=8 sts=2 et sw=2 tw=80:
- * This Source Code Form is subject to the terms of the Mozilla Public
+/* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
@@ -33,7 +31,7 @@
  *
  * Portions of this code taken from V8, whose copyright notice is as follows:
  *
- *   Copyright 2017 the V8 project authors. All rights reserved.
+ *   Copyright 2017,2021 the V8 project authors. All rights reserved.
  *   Redistribution and use in source and binary forms, with or without
  *   modification, are permitted provided that the following conditions are
  *   met:
@@ -79,6 +77,7 @@
 #include "vm/BigIntType.h"
 
 #include "mozilla/Casting.h"
+#include "mozilla/CheckedArithmetic.h"
 #include "mozilla/CheckedInt.h"
 #include "mozilla/FloatingPoint.h"
 #include "mozilla/HashFunctions.h"
@@ -92,21 +91,22 @@
 #include "mozilla/Try.h"
 #include "mozilla/WrappingOperations.h"
 
+#include <bit>
 #include <charconv>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <type_traits>  // std::is_same_v
 
-#include "jsnum.h"
-
+#include "builtin/Number.h"
 #include "gc/GCEnum.h"
+#include "js/AllocPolicy.h"
 #include "js/BigInt.h"
 #include "js/friend/ErrorMessages.h"  // js::GetErrorMessage, JSMSG_*
 #include "js/Printer.h"               // js::GenericPrinter
 #include "js/StableStringChars.h"
 #include "js/Utility.h"
-#include "util/CheckedArithmetic.h"
+#include "js/Vector.h"
 #include "util/DifferentialTesting.h"
 #include "vm/JSONPrinter.h"  // js::JSONPrinter
 #include "vm/StaticStrings.h"
@@ -131,14 +131,10 @@ using mozilla::RangedPtr;
 using mozilla::Some;
 using mozilla::WrapToSigned;
 
-static inline unsigned DigitLeadingZeroes(BigInt::Digit x) {
-  return sizeof(x) == 4 ? mozilla::CountLeadingZeroes32(x)
-                        : mozilla::CountLeadingZeroes64(x);
-}
-
 #ifdef DEBUG
 static bool HasLeadingZeroes(const BigInt* bi) {
-  return bi->digitLength() > 0 && bi->digit(bi->digitLength() - 1) == 0;
+  return bi->digitLength() > 0 &&
+         bi->individualDigit(bi->digitLength() - 1) == 0;
 }
 #endif
 
@@ -183,12 +179,11 @@ js::HashNumber BigInt::hash() const {
   return mozilla::AddToHash(h, isNegative());
 }
 
-size_t BigInt::sizeOfExcludingThis(mozilla::MallocSizeOf mallocSizeOf) const {
+size_t BigInt::sizeOfExcludingThis() const {
   return hasInlineDigits() ? 0 : gc::GetAllocSize(zone(), heapDigits_);
 }
 
-size_t BigInt::sizeOfExcludingThisInNursery(
-    mozilla::MallocSizeOf mallocSizeOf) const {
+size_t BigInt::sizeOfExcludingThisInNursery() const {
   MOZ_ASSERT(!isTenured());
 
   if (hasInlineDigits()) {
@@ -215,8 +210,42 @@ BigInt* BigInt::createFromDigit(JSContext* cx, Digit d, bool isNegative,
   if (!res) {
     return nullptr;
   }
-  res->setDigit(0, d);
+  res->setIndividualDigit(0, d);
   return res;
+}
+
+BigInt* BigInt::createFromPowerOfTwo(JSContext* cx, size_t n, bool isNegative,
+                                     gc::Heap heap) {
+  size_t digitLength = n / DigitBits + 1;
+  BigInt* res = createUninitialized(cx, digitLength, isNegative, heap);
+  if (!res) {
+    return nullptr;
+  }
+  Digits digits = res->unguardedDigits();
+  digits[digitLength - 1] = Digit(1) << (n % DigitBits);
+  zeroDigits(digits.First(digitLength - 1));
+  return res;
+}
+
+template <size_t N, class AllocPolicy>
+BigInt* BigInt::createFromDigitVector(
+    JSContext* cx, const Vector<Digit, N, AllocPolicy>& digits,
+    bool isNegative) {
+  ConstDigits src = digits;
+  size_t length = src.size();
+  while (length && !src[length - 1]) {
+    length--;
+  }
+  if (!length) {
+    return zero(cx);
+  }
+
+  BigInt* result = createUninitialized(cx, length, isNegative);
+  if (!result) {
+    return nullptr;
+  }
+  copyDigits(src.First(length), result->unguardedDigits());
+  return result;
 }
 
 BigInt* BigInt::one(JSContext* cx) { return createFromDigit(cx, 1, false); }
@@ -238,9 +267,9 @@ BigInt* BigInt::createFromNonZeroRawUint64(JSContext* cx, uint64_t n,
   if (!result) {
     return nullptr;
   }
-  result->setDigit(0, n);
+  result->setIndividualDigit(0, n);
   if (DigitBits == 32 && resultLength > 1) {
-    result->setDigit(1, n >> 32);
+    result->setIndividualDigit(1, n >> 32);
   }
 
   MOZ_ASSERT(!HasLeadingZeroes(result));
@@ -267,6 +296,36 @@ using TwoDigit = uint64_t;
 #  define HAVE_TWO_DIGIT 1
 using TwoDigit = __uint128_t;
 #endif
+
+inline BigInt::Digit BigInt::digitAdd3(Digit a, Digit b, Digit c,
+                                       Digit* carry) {
+#if defined(HAVE_TWO_DIGIT)
+  TwoDigit result = static_cast<TwoDigit>(a) + b + c;
+  *carry = result >> DigitBits;
+  return static_cast<Digit>(result);
+#else
+  Digit result = a + b;
+  *carry = result < a;
+  result += c;
+  *carry += result < c;
+  return result;
+#endif
+}
+
+inline BigInt::Digit BigInt::digitSub3(Digit a, Digit b, Digit c,
+                                       Digit* borrow) {
+#if defined(HAVE_TWO_DIGIT)
+  TwoDigit result = static_cast<TwoDigit>(a) - b - c;
+  *borrow = -static_cast<Digit>(result >> DigitBits);
+  return static_cast<Digit>(result);
+#else
+  Digit result = a - b;
+  *borrow = result > a;
+  Digit difference = result - c;
+  *borrow += difference > result;
+  return difference;
+#endif
+}
 
 inline BigInt::Digit BigInt::digitMul(Digit a, Digit b, Digit* high) {
 #if defined(HAVE_TWO_DIGIT)
@@ -295,12 +354,28 @@ inline BigInt::Digit BigInt::digitMul(Digit a, Digit b, Digit* high) {
   Digit rMid2 = aHigh * bLow;
   Digit rHigh = aHigh * bHigh;
 
-  Digit carry = 0;
-  Digit low = digitAdd(rLow, rMid1 << HalfDigitBits, &carry);
-  low = digitAdd(low, rMid2 << HalfDigitBits, &carry);
+  Digit carry;
+  Digit low =
+      digitAdd3(rLow, rMid1 << HalfDigitBits, rMid2 << HalfDigitBits, &carry);
 
   *high = (rMid1 >> HalfDigitBits) + (rMid2 >> HalfDigitBits) + rHigh + carry;
 
+  return low;
+#endif
+}
+
+inline BigInt::Digit BigInt::digitMulAdd(Digit a, Digit b, Digit c, Digit d,
+                                         Digit* high) {
+  // The result can't overflow: (B - 1)^2 + 2 * (B - 1) = B^2 - 1.
+#if defined(HAVE_TWO_DIGIT)
+  TwoDigit result = static_cast<TwoDigit>(a) * b + c + d;
+  *high = result >> DigitBits;
+  return static_cast<Digit>(result);
+#else
+  Digit carry;
+  Digit low = digitMul(a, b, high);
+  low = digitAdd3(low, c, d, &carry);
+  *high += carry;
   return low;
 #endif
 }
@@ -333,7 +408,7 @@ BigInt::Digit BigInt::digitDiv(Digit high, Digit low, Digit divisor,
 #else
   static constexpr Digit HalfDigitBase = 1ull << HalfDigitBits;
   // Adapted from Warren, Hacker's Delight, p. 152.
-  unsigned s = DigitLeadingZeroes(divisor);
+  unsigned s = std::countl_zero(divisor);
   // If `s` is DigitBits here, it causes an undefined behavior.
   // But `s` is never DigitBits since `divisor` is never zero here.
   MOZ_ASSERT(s != DigitBits);
@@ -403,32 +478,32 @@ void BigInt::internalMultiplyAdd(const BigInt* source, Digit factor,
   MOZ_ASSERT(source->digitLength() >= n);
   MOZ_ASSERT(result->digitLength() >= n);
 
+  auto sourceDigits = source->digits();
+  auto resultDigits = result->digits();
+
   Digit carry = summand;
   Digit high = 0;
   for (unsigned i = 0; i < n; i++) {
-    Digit current = source->digit(i);
-    Digit newCarry = 0;
+    Digit current = sourceDigits[i];
 
     // Compute this round's multiplication.
     Digit newHigh = 0;
     current = digitMul(current, factor, &newHigh);
 
     // Add last round's carryovers.
-    current = digitAdd(current, high, &newCarry);
-    current = digitAdd(current, carry, &newCarry);
+    current = digitAdd3(current, high, carry, &carry);
 
     // Store result and prepare for next round.
-    result->setDigit(i, current);
-    carry = newCarry;
+    resultDigits[i] = current;
     high = newHigh;
   }
 
-  if (result->digitLength() > n) {
-    result->setDigit(n++, carry + high);
+  if (resultDigits.size() > n) {
+    resultDigits[n++] = carry + high;
 
     // Current callers don't pass in such large results, but let's be robust.
-    while (n < result->digitLength()) {
-      result->setDigit(n++, 0);
+    while (n < resultDigits.size()) {
+      resultDigits[n++] = 0;
     }
   } else {
     MOZ_ASSERT(!(carry + high));
@@ -440,51 +515,14 @@ void BigInt::inplaceMultiplyAdd(Digit factor, Digit summand) {
   internalMultiplyAdd(this, factor, summand, digitLength(), this);
 }
 
-// Multiplies `multiplicand` with `multiplier` and adds the result to
-// `accumulator`, starting at `accumulatorIndex` for the least-significant
-// digit.  Callers must ensure that `accumulator`'s digitLength and
-// corresponding digit storage is long enough to hold the result.
-void BigInt::multiplyAccumulate(const BigInt* multiplicand, Digit multiplier,
-                                BigInt* accumulator,
-                                unsigned accumulatorIndex) {
-  MOZ_ASSERT(accumulator->digitLength() >
-             multiplicand->digitLength() + accumulatorIndex);
-  if (!multiplier) {
-    return;
+inline int8_t BigInt::absoluteCompare(ConstDigits x, ConstDigits y) {
+  MOZ_RELEASE_ASSERT(x.size() == y.size());
+  for (size_t i = x.size(); i > 0; i--) {
+    if (x[i - 1] != y[i - 1]) {
+      return x[i - 1] > y[i - 1] ? 1 : -1;
+    }
   }
-
-  Digit carry = 0;
-  Digit high = 0;
-  for (unsigned i = 0; i < multiplicand->digitLength();
-       i++, accumulatorIndex++) {
-    Digit acc = accumulator->digit(accumulatorIndex);
-    Digit newCarry = 0;
-
-    // Add last round's carryovers.
-    acc = digitAdd(acc, high, &newCarry);
-    acc = digitAdd(acc, carry, &newCarry);
-
-    // Compute this round's multiplication.
-    Digit multiplicandDigit = multiplicand->digit(i);
-    Digit low = digitMul(multiplier, multiplicandDigit, &high);
-    acc = digitAdd(acc, low, &newCarry);
-
-    // Store result and prepare for next round.
-    accumulator->setDigit(accumulatorIndex, acc);
-    carry = newCarry;
-  }
-
-  while (carry || high) {
-    MOZ_ASSERT(accumulatorIndex < accumulator->digitLength());
-    Digit acc = accumulator->digit(accumulatorIndex);
-    Digit newCarry = 0;
-    acc = digitAdd(acc, high, &newCarry);
-    high = 0;
-    acc = digitAdd(acc, carry, &newCarry);
-    accumulator->setDigit(accumulatorIndex, acc);
-    carry = newCarry;
-    accumulatorIndex++;
-  }
+  return 0;
 }
 
 inline int8_t BigInt::absoluteCompare(const BigInt* x, const BigInt* y) {
@@ -500,16 +538,7 @@ inline int8_t BigInt::absoluteCompare(const BigInt* x, const BigInt* y) {
     return diff < 0 ? -1 : 1;
   }
 
-  int i = x->digitLength() - 1;
-  while (i >= 0 && x->digit(i) == y->digit(i)) {
-    i--;
-  }
-
-  if (i < 0) {
-    return 0;
-  }
-
-  return x->digit(i) > y->digit(i) ? 1 : -1;
+  return absoluteCompare(x->unguardedDigits(), y->unguardedDigits());
 }
 
 BigInt* BigInt::absoluteAdd(JSContext* cx, HandleBigInt x, HandleBigInt y,
@@ -555,13 +584,13 @@ BigInt* BigInt::absoluteAdd(JSContext* cx, HandleBigInt x, HandleBigInt y,
     if (!result) {
       return nullptr;
     }
-    result->setDigit(0, res);
+    result->setIndividualDigit(0, res);
     if (DigitBits == 32 && resultLength > 1) {
-      result->setDigit(1, res >> 32);
+      result->setIndividualDigit(1, res >> 32);
     }
     if (overflow) {
       constexpr size_t overflowIndex = DigitBits == 32 ? 2 : 1;
-      result->setDigit(overflowIndex, 1);
+      result->setIndividualDigit(overflowIndex, 1);
     }
 
     MOZ_ASSERT(!HasLeadingZeroes(result));
@@ -573,24 +602,11 @@ BigInt* BigInt::absoluteAdd(JSContext* cx, HandleBigInt x, HandleBigInt y,
   if (!result) {
     return nullptr;
   }
-  Digit carry = 0;
-  unsigned i = 0;
-  for (; i < right->digitLength(); i++) {
-    Digit newCarry = 0;
-    Digit sum = digitAdd(left->digit(i), right->digit(i), &newCarry);
-    sum = digitAdd(sum, carry, &newCarry);
-    result->setDigit(i, sum);
-    carry = newCarry;
+  {
+    Digits r = result->unguardedDigits();
+    r[left->digitLength()] =
+        addDigits(left->unguardedDigits(), right->unguardedDigits(), r);
   }
-
-  for (; i < left->digitLength(); i++) {
-    Digit newCarry = 0;
-    Digit sum = digitAdd(left->digit(i), carry, &newCarry);
-    result->setDigit(i, sum);
-    carry = newCarry;
-  }
-
-  result->setDigit(i, carry);
 
   return destructivelyTrimHighZeroDigits(cx, result);
 }
@@ -623,25 +639,89 @@ BigInt* BigInt::absoluteSub(JSContext* cx, HandleBigInt x, HandleBigInt y,
   if (!result) {
     return nullptr;
   }
-  Digit borrow = 0;
-  unsigned i = 0;
-  for (; i < y->digitLength(); i++) {
-    Digit newBorrow = 0;
-    Digit difference = digitSub(x->digit(i), y->digit(i), &newBorrow);
-    difference = digitSub(difference, borrow, &newBorrow);
-    result->setDigit(i, difference);
-    borrow = newBorrow;
-  }
-
-  for (; i < x->digitLength(); i++) {
-    Digit newBorrow = 0;
-    Digit difference = digitSub(x->digit(i), borrow, &newBorrow);
-    result->setDigit(i, difference);
-    borrow = newBorrow;
-  }
-
-  MOZ_ASSERT(!borrow);
+  MOZ_ALWAYS_FALSE(subDigits(x->unguardedDigits(), y->unguardedDigits(),
+                             result->unguardedDigits()));
   return destructivelyTrimHighZeroDigits(cx, result);
+}
+
+// For a single-digit divisor, hardware double-word division is faster than
+// division by multiplication for short dividends.
+#if defined(__x86_64__) || defined(__i386__)
+static constexpr size_t LargeDividendLength = 6;
+#else
+static constexpr size_t LargeDividendLength = 2;
+#endif
+
+MOZ_ALWAYS_INLINE BigInt::Digit BigInt::modDigitsByDigit(ConstDigits u,
+                                                         Digit m) {
+  return u.size() < LargeDividendLength ? modSmallDigitsByDigit(u, m)
+                                        : modLargeDigitsByDigit(u, m);
+}
+
+MOZ_ALWAYS_INLINE BigInt::Digit BigInt::modSmallDigitsByDigit(ConstDigits u,
+                                                              Digit m) {
+  Digit remainder = 0;
+  for (size_t i = u.size(); i-- > 0;) {
+    digitDiv(remainder, u[i], m, &remainder);
+  }
+  return remainder;
+}
+
+BigInt::Digit BigInt::modLargeDigitsByDigit(ConstDigits u, Digit m) {
+  MOZ_RELEASE_ASSERT(u.size() >= LargeDividendLength);
+  unsigned shift = std::countl_zero(m);
+  Digit divisor = m << shift;
+  Digit inverse = normalizedDigitInverse(divisor);
+  size_t i = u.size();
+  Digit remainder = shift ? u[i - 1] >> (DigitBits - shift) : 0;
+  while (i-- > 0) {
+    Digit low = u[i] << shift;
+    if (shift && i > 0) {
+      low |= u[i - 1] >> (DigitBits - shift);
+    }
+    digitDivByMultiplication(remainder, low, divisor, inverse, &remainder);
+  }
+  return remainder >> shift;
+}
+
+// These div helpers are just like the mod helpers, only they write the
+// multi-digit quotient into the storage provided.  All things being equal, it
+// would be nice to unify the implementations behind a template, but the
+// template would be so gross we are leaving things as-is.
+MOZ_ALWAYS_INLINE BigInt::Digit BigInt::divDigitsByDigit(ConstDigits u, Digit m,
+                                                         Digits q) {
+  return u.size() < LargeDividendLength ? divSmallDigitsByDigit(u, m, q)
+                                        : divLargeDigitsByDigit(u, m, q);
+}
+
+MOZ_ALWAYS_INLINE BigInt::Digit BigInt::divSmallDigitsByDigit(ConstDigits u,
+                                                              Digit m,
+                                                              Digits q) {
+  q = q.First(u.size());
+  Digit remainder = 0;
+  for (size_t i = u.size(); i-- > 0;) {
+    q[i] = digitDiv(remainder, u[i], m, &remainder);
+  }
+  return remainder;
+}
+
+BigInt::Digit BigInt::divLargeDigitsByDigit(ConstDigits u, Digit m, Digits q) {
+  MOZ_RELEASE_ASSERT(u.size() >= LargeDividendLength);
+  q = q.First(u.size());
+  unsigned shift = std::countl_zero(m);
+  Digit divisor = m << shift;
+  Digit inverse = normalizedDigitInverse(divisor);
+  size_t i = u.size();
+  Digit remainder = shift ? u[i - 1] >> (DigitBits - shift) : 0;
+  while (i-- > 0) {
+    Digit low = u[i] << shift;
+    if (shift && i > 0) {
+      low |= u[i - 1] >> (DigitBits - shift);
+    }
+    q[i] =
+        digitDivByMultiplication(remainder, low, divisor, inverse, &remainder);
+  }
+  return remainder >> shift;
 }
 
 // Divides `x` by `divisor`, returning the result in `quotient` and `remainder`.
@@ -651,101 +731,45 @@ BigInt* BigInt::absoluteSub(JSContext* cx, HandleBigInt x, HandleBigInt y,
 //
 // If `quotient` is an empty handle, an appropriately sized BigInt will be
 // allocated for it; otherwise the caller must ensure that it is big enough.
-// `quotient` can be the same as `x` for an in-place division. `quotient` can
-// also be `Nothing()` if the caller is only interested in the remainder.
+// `quotient` can be the same as `x` for an in-place division.
 //
 // This function returns false if `quotient` is an empty handle, but allocating
 // the quotient failed.  Otherwise it returns true, indicating success.
-bool BigInt::absoluteDivWithDigitDivisor(
-    JSContext* cx, HandleBigInt x, Digit divisor,
-    const Maybe<MutableHandleBigInt>& quotient, Digit* remainder,
-    bool quotientNegative) {
+bool BigInt::absoluteDivWithDigitDivisor(JSContext* cx, HandleBigInt x,
+                                         Digit divisor,
+                                         MutableHandleBigInt quotient,
+                                         Digit* remainder,
+                                         bool quotientNegative) {
   MOZ_ASSERT(divisor);
 
   MOZ_ASSERT(!x->isZero());
   *remainder = 0;
   if (divisor == 1) {
-    if (quotient) {
-      BigInt* q;
-      if (x->isNegative() == quotientNegative) {
-        q = x;
-      } else {
-        q = neg(cx, x);
-        if (!q) {
-          return false;
-        }
+    BigInt* q;
+    if (x->isNegative() == quotientNegative) {
+      q = x;
+    } else {
+      q = neg(cx, x);
+      if (!q) {
+        return false;
       }
-      quotient.value().set(q);
     }
+    quotient.set(q);
     return true;
   }
 
   unsigned length = x->digitLength();
-  if (quotient) {
-    if (!quotient.value()) {
-      BigInt* q = createUninitialized(cx, length, quotientNegative);
-      if (!q) {
-        return false;
-      }
-      quotient.value().set(q);
+  if (!quotient) {
+    BigInt* q = createUninitialized(cx, length, quotientNegative);
+    if (!q) {
+      return false;
     }
-
-    for (int i = length - 1; i >= 0; i--) {
-      Digit q = digitDiv(*remainder, x->digit(i), divisor, remainder);
-      quotient.value()->setDigit(i, q);
-    }
-  } else {
-    for (int i = length - 1; i >= 0; i--) {
-      digitDiv(*remainder, x->digit(i), divisor, remainder);
-    }
+    quotient.set(q);
   }
 
+  *remainder = divDigitsByDigit(x->unguardedDigits(), divisor,
+                                quotient->unguardedDigits());
   return true;
-}
-
-// Adds `summand` onto `this`, starting with `summand`'s 0th digit
-// at `this`'s `startIndex`'th digit. Returns the "carry" (0 or 1).
-BigInt::Digit BigInt::absoluteInplaceAdd(const BigInt* summand,
-                                         unsigned startIndex) {
-  Digit carry = 0;
-  unsigned n = summand->digitLength();
-  MOZ_ASSERT(digitLength() > startIndex,
-             "must start adding at an in-range digit");
-  MOZ_ASSERT(digitLength() - startIndex >= n,
-             "digits being added to must not extend above the digits in "
-             "this (except for the returned carry digit)");
-  for (unsigned i = 0; i < n; i++) {
-    Digit newCarry = 0;
-    Digit sum = digitAdd(digit(startIndex + i), summand->digit(i), &newCarry);
-    sum = digitAdd(sum, carry, &newCarry);
-    setDigit(startIndex + i, sum);
-    carry = newCarry;
-  }
-
-  return carry;
-}
-
-// Subtracts `subtrahend` from this, starting with `subtrahend`'s 0th digit
-// at `this`'s `startIndex`-th digit. Returns the "borrow" (0 or 1).
-BigInt::Digit BigInt::absoluteInplaceSub(const BigInt* subtrahend,
-                                         unsigned startIndex) {
-  Digit borrow = 0;
-  unsigned n = subtrahend->digitLength();
-  MOZ_ASSERT(digitLength() > startIndex,
-             "must start subtracting from an in-range digit");
-  MOZ_ASSERT(digitLength() - startIndex >= n,
-             "digits being subtracted from must not extend above the "
-             "digits in this (except for the returned borrow digit)");
-  for (unsigned i = 0; i < n; i++) {
-    Digit newBorrow = 0;
-    Digit difference =
-        digitSub(digit(startIndex + i), subtrahend->digit(i), &newBorrow);
-    difference = digitSub(difference, borrow, &newBorrow);
-    setDigit(startIndex + i, difference);
-    borrow = newBorrow;
-  }
-
-  return borrow;
 }
 
 // Returns whether (factor1 * factor2) > (high << kDigitBits) + low.
@@ -756,167 +780,279 @@ inline bool BigInt::productGreaterThan(Digit factor1, Digit factor2, Digit high,
   return resultHigh > high || (resultHigh == high && resultLow > low);
 }
 
-void BigInt::inplaceRightShiftLowZeroBits(unsigned shift) {
-  MOZ_ASSERT(shift < DigitBits);
-  MOZ_ASSERT(!(digit(0) & ((static_cast<Digit>(1) << shift) - 1)),
-             "should only be shifting away zeroes");
-
-  if (!shift) {
-    return;
-  }
-
-  Digit carry = digit(0) >> shift;
-  unsigned last = digitLength() - 1;
-  for (unsigned i = 0; i < last; i++) {
-    Digit d = digit(i + 1);
-    setDigit(i, (d << (DigitBits - shift)) | carry);
-    carry = d >> shift;
-  }
-  setDigit(last, carry);
+// The schoolbook division algorithm computes an estimate of the quotient
+// (q-hat) by dividing each pair of digits in the dividend by the top digit of
+// the divisor. This two-by-one division is fine on architectures with a wide
+// hardware division instruction, but AArch64 is not one of those; there it is
+// much faster to divide by multiplying against an inverse, and since each
+// operation has the same divisor, we can compute the inverse once. As it turns
+// out, it's just as fast to do things this way on x86/x86-64, so we just take
+// the same path everywhere.
+//
+// Note that this relies on the divisor being "normalized" (left-shifted such
+// that its most significant bit is set); this normalization is stripped off in
+// the end as part of the schoolbook algorithm.
+//
+// This routine was derived from V8's MultiplicativeDigitDiv.
+BigInt::Digit BigInt::normalizedDigitInverse(Digit divisor) {
+  MOZ_ASSERT(divisor & (Digit(1) << (DigitBits - 1)));
+  Digit high = ~divisor;
+  Digit low = Digit(-1);
+  Digit remainder;
+  return digitDiv(high, low, divisor, &remainder);
 }
 
-// Always copies the input, even when `shift` == 0.
-BigInt* BigInt::absoluteLeftShiftAlwaysCopy(JSContext* cx, HandleBigInt x,
-                                            unsigned shift,
-                                            LeftShiftMode mode) {
-  MOZ_ASSERT(shift < DigitBits);
-  MOZ_ASSERT(!x->isZero());
-
-  unsigned n = x->digitLength();
-  unsigned resultLength = mode == LeftShiftMode::AlwaysAddOneDigit ? n + 1 : n;
-  BigInt* result = createUninitialized(cx, resultLength, x->isNegative());
-  if (!result) {
-    return nullptr;
+// This routine was derived from V8's MultiplicativeDigitDiv.
+BigInt::Digit BigInt::digitDivByMultiplication(Digit high, Digit low,
+                                               Digit divisor, Digit inverse,
+                                               Digit* remainder) {
+  MOZ_ASSERT(divisor & (Digit(1) << (DigitBits - 1)));
+  MOZ_ASSERT(high < divisor);
+  MOZ_ASSERT(inverse == normalizedDigitInverse(divisor));
+  // https://gmplib.org/~tege/division-paper.pdf, "Algorithm 4".
+  // Paper: u1 = high, u0 = low, d = divisor, v = inverse,
+  // "mod β" means "truncate to Digit width".
+  // 1. <q1, q0> ← v*u1
+  Digit q1;
+  Digit q0 = digitMul(high, inverse, &q1);
+  // 2. <q1, q0> ← <q1, q0> + <u1, u0>
+  Digit carry;
+  q0 = digitAdd(q0, low, &carry);
+  q1 = digitAdd3(q1, high, carry, &carry);
+  MOZ_ASSERT(carry == 0);
+  // 3. q1 ← (q1 + 1) mod β
+  q1++;
+  // 4. r ← (u0 − q1*d) mod β
+  Digit r = low - q1 * divisor;
+  // 5. if r > q0:  // Unpredictable condition
+  if (r > q0) {
+    // 6. q1 ← (q1 − 1) mod β
+    q1--;
+    // 7. r ← (r + d) mod β
+    r += divisor;
   }
-
-  if (!shift) {
-    for (unsigned i = 0; i < n; i++) {
-      result->setDigit(i, x->digit(i));
-    }
-    if (mode == LeftShiftMode::AlwaysAddOneDigit) {
-      result->setDigit(n, 0);
-    }
-
-    return result;
+  // 8 if r >= d:  // Unlikely condition
+  if (MOZ_UNLIKELY(r >= divisor)) {
+    // 9. q1 ← q1 + 1
+    q1++;
+    // 10. r ← r − d
+    r -= divisor;
   }
+  // 11. return q1, r
+  *remainder = r;
 
+#ifdef DEBUG
+  {
+    Digit q, r;
+    q = digitDiv(high, low, divisor, &r);
+    MOZ_ASSERT(q == q1);
+    MOZ_ASSERT(r == *remainder);
+  }
+#endif
+
+  return q1;
+}
+
+BigInt::Digit BigInt::multiplyDigits(ConstDigits src, Digit multiplier,
+                                     Digits dest) {
+  dest = dest.First(src.size());
   Digit carry = 0;
-  for (unsigned i = 0; i < n; i++) {
-    Digit d = x->digit(i);
-    result->setDigit(i, (d << shift) | carry);
-    carry = d >> (DigitBits - shift);
+  for (size_t i = 0; i < src.size(); i++) {
+    dest[i] = digitMulAdd(src[i], multiplier, 0, carry, &carry);
   }
-
-  if (mode == LeftShiftMode::AlwaysAddOneDigit) {
-    result->setDigit(n, carry);
-  } else {
-    MOZ_ASSERT(mode == LeftShiftMode::SameSizeResult);
-    MOZ_ASSERT(!carry);
-  }
-
-  return result;
+  return carry;
 }
 
-// Divides `dividend` by `divisor`, returning the result in `quotient` and
-// `remainder`. Mathematically, the contract is:
-//
-//   quotient = (dividend - remainder) / divisor, with 0 <= remainder < divisor.
-//
-// Both `quotient` and `remainder` are optional, for callers that are only
-// interested in one of them.  See Knuth, Volume 2, section 4.3.1, Algorithm D.
-// Also see the overview of the algorithm by Jan Marthedal Rasmussen over at
+BigInt::Digit BigInt::multiplyAccumulateDigits(ConstDigits src,
+                                               Digit multiplier, Digits acc) {
+  acc = acc.First(src.size());
+  Digit carry = 0;
+  for (size_t i = 0; i < src.size(); i++) {
+    acc[i] = digitMulAdd(src[i], multiplier, acc[i], carry, &carry);
+  }
+  return carry;
+}
+
+void BigInt::schoolbookMultiplyDigits(ConstDigits a, ConstDigits b,
+                                      Digits result) {
+  // Given a choice, it's best to do fewer outer loops over longer digit
+  // spans. Commute the arguments to ensure that `|a| >= |b|`, if needed.
+  if (a.size() < b.size()) {
+    std::swap(b, a);
+  }
+  MOZ_RELEASE_ASSERT(!b.empty());
+  MOZ_RELEASE_ASSERT(result.size() == a.size() + b.size());
+  result[a.size()] = multiplyDigits(a, b[0], result);
+  for (size_t i = 1; i < b.size(); i++) {
+    result[i + a.size()] =
+        b[i] ? multiplyAccumulateDigits(a, b[i], result.From(i)) : 0;
+  }
+}
+
+// Both inplaceSubDigits and inplaceAddDigits check the bounds once, by taking
+// a subspan of `x` of the same length as `y`.
+BigInt::Digit BigInt::inplaceSubDigits(Digits x, ConstDigits y) {
+  Digits xs = x.First(y.size());
+  Digit borrow = 0;
+  for (size_t i = 0; i < y.size(); i++) {
+    xs[i] = digitSub3(xs[i], y[i], borrow, &borrow);
+  }
+  return borrow;
+}
+
+BigInt::Digit BigInt::inplaceAddDigits(Digits x, ConstDigits y) {
+  Digits xs = x.First(y.size());
+  Digit carry = 0;
+  for (size_t i = 0; i < y.size(); i++) {
+    xs[i] = digitAdd3(xs[i], y[i], carry, &carry);
+  }
+  return carry;
+}
+
+BigInt::Digit BigInt::inplaceDecrementDigits(Digits x) {
+  for (size_t i = 0; i < x.size(); i++) {
+    if (x[i]--) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+BigInt::Digit BigInt::inplaceIncrementDigits(Digits x) {
+  for (size_t i = 0; i < x.size(); i++) {
+    if (++x[i]) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+BigInt::Digit BigInt::addDigits(ConstDigits x, ConstDigits y, Digits r) {
+  MOZ_RELEASE_ASSERT(y.size() <= x.size());
+  Digits out = r.First(x.size());
+  Digit carry = 0;
+  size_t i = 0;
+  for (; i < y.size(); i++) {
+    out[i] = digitAdd3(x[i], y[i], carry, &carry);
+  }
+  for (; i < x.size(); i++) {
+    out[i] = digitAdd(x[i], carry, &carry);
+  }
+  return carry;
+}
+
+BigInt::Digit BigInt::subDigits(ConstDigits x, ConstDigits y, Digits r) {
+  MOZ_RELEASE_ASSERT(y.size() <= x.size());
+  Digits out = r.First(x.size());
+  Digit borrow = 0;
+  size_t i = 0;
+  for (; i < y.size(); i++) {
+    out[i] = digitSub3(x[i], y[i], borrow, &borrow);
+  }
+  for (; i < x.size(); i++) {
+    out[i] = digitSub(x[i], borrow, &borrow);
+  }
+  return borrow;
+}
+
+void BigInt::copyDigits(ConstDigits src, Digits dest) {
+  MOZ_RELEASE_ASSERT(dest.size() == src.size());
+  std::copy_n(src.data(), src.size(), dest.data());
+}
+
+void BigInt::zeroDigits(Digits dest) {
+  std::fill_n(dest.data(), dest.size(), 0);
+}
+
+BigInt::Digit BigInt::leftShiftDigits(ConstDigits src, unsigned shift,
+                                      Digits dest) {
+  MOZ_ASSERT(shift > 0 && shift < DigitBits);
+  MOZ_RELEASE_ASSERT(!src.empty());
+  const size_t n = src.size();
+  dest = dest.First(n);
+  Digit carry = src[n - 1] >> (DigitBits - shift);
+  for (size_t i = n - 1; i > 0; i--) {
+    dest[i] = (src[i] << shift) | (src[i - 1] >> (DigitBits - shift));
+  }
+  // We could have a "Digit low" parameter for symmetry with rightShiftDigits,
+  // but no caller actually needs it.
+  dest[0] = src[0] << shift;
+  return carry;
+}
+
+BigInt::Digit BigInt::rightShiftDigits(ConstDigits src, unsigned shift,
+                                       Digit high, Digits dest) {
+  MOZ_ASSERT(shift > 0 && shift < DigitBits);
+  MOZ_RELEASE_ASSERT(!src.empty());
+  const size_t n = src.size();
+  dest = dest.First(n);
+  Digit shiftedOut = src[0] & ((Digit(1) << shift) - 1);
+  for (size_t i = 0; i + 1 < n; i++) {
+    dest[i] = (src[i] >> shift) | (src[i + 1] << (DigitBits - shift));
+  }
+  dest[n - 1] = (src[n - 1] >> shift) | (high << (DigitBits - shift));
+  return shiftedOut;
+}
+
+// See Knuth, Volume 2, section 4.3.1, Algorithm D.  Also see the overview of
+// the algorithm by Jan Marthedal Rasmussen over at
 // https://janmr.com/blog/2014/04/basic-multiple-precision-long-division/.
-bool BigInt::absoluteDivWithBigIntDivisor(
-    JSContext* cx, HandleBigInt dividend, HandleBigInt divisor,
-    const Maybe<MutableHandleBigInt>& quotient,
-    const Maybe<MutableHandleBigInt>& remainder, bool isNegative) {
-  MOZ_ASSERT(divisor->digitLength() >= 2);
-  MOZ_ASSERT(dividend->digitLength() >= divisor->digitLength());
-
-  // Any early error return is detectable by checking the quotient and/or
-  // remainder output values.
-  MOZ_ASSERT(!quotient || !quotient.value());
-  MOZ_ASSERT(!remainder || !remainder.value());
-
+//
+// On return the low `v.size()` digits of `u` hold the remainder.
+void BigInt::divideDigitsInPlace(Digits u, ConstDigits v, Digits q,
+                                 Digits qhatv) {
   // The unusual variable names inside this function are consistent with
   // Knuth's book, as well as with Go's implementation of this algorithm.
   // Maintaining this consistency is probably more useful than trying to
   // come up with more descriptive names for them.
-  const unsigned n = divisor->digitLength();
-  const unsigned m = dividend->digitLength() - n;
 
-  RootedTuple<BigInt*, BigInt*, BigInt*, BigInt*> roots(cx);
+  // First, check preconditions. Use release asserts on sizes, so that the
+  // compiler can remove bounds checks on Digits::operator[] access.
+  const size_t n = v.size();
+  // `v` must have at least two digits with the high bit of its top digit set.
+  MOZ_RELEASE_ASSERT(n >= 2);
+  MOZ_ASSERT(v[n - 1] >> (DigitBits - 1));
 
-  // The quotient to be computed.
-  RootedField<BigInt*, 0> q(roots);
-  if (quotient) {
-    q = createUninitialized(cx, m + 1, isNegative);
-    if (!q) {
-      return false;
-    }
-  }
-
-  // In each iteration, `qhatv` holds `divisor` * `current quotient digit`.
-  // "v" is the book's name for `divisor`, `qhat` the current quotient digit.
-  RootedField<BigInt*, 1> qhatv(roots,
-                                createUninitialized(cx, n + 1, isNegative));
-  if (!qhatv) {
-    return false;
-  }
-
-  // D1.
-  // Left-shift inputs so that the divisor's MSB is set. This is necessary to
-  // prevent the digit-wise divisions (see digitDiv call below) from
-  // overflowing (they take a two digits wide input, and return a one digit
-  // result).
-  Digit lastDigit = divisor->digit(n - 1);
-  unsigned shift = DigitLeadingZeroes(lastDigit);
-
-  RootedField<BigInt*, 2> shiftedDivisor(roots);
-  if (shift > 0) {
-    shiftedDivisor = absoluteLeftShiftAlwaysCopy(cx, divisor, shift,
-                                                 LeftShiftMode::SameSizeResult);
-    if (!shiftedDivisor) {
-      return false;
-    }
-  } else {
-    shiftedDivisor = divisor;
-  }
-
-  // Holds the (continuously updated) remaining part of the dividend, which
-  // eventually becomes the remainder.
-  RootedField<BigInt*, 3> u(
-      roots, absoluteLeftShiftAlwaysCopy(cx, dividend, shift,
-                                         LeftShiftMode::AlwaysAddOneDigit));
-  if (!u) {
-    return false;
-  }
+  // `u` must have more digits than `v`, with the top `v.size()` digits of `u`
+  // less than `v`.
+  MOZ_RELEASE_ASSERT(u.size() > n);
+  MOZ_ASSERT(absoluteCompare(u.From(u.size() - n), v) < 0);
+  // If `q` is non-empty it must have `u.size() - v.size()` digits and receives
+  // the quotient.
+  MOZ_RELEASE_ASSERT(q.empty() || q.size() == u.size() - n);
+  // `qhatv` must have `v.size() + 1` digits.
+  MOZ_RELEASE_ASSERT(qhatv.size() == n + 1);
+  const size_t m = u.size() - n - 1;
 
   // D2.
   // Iterate over the dividend's digit (like the "grade school" algorithm).
   // `vn1` is the divisor's most significant digit.
-  Digit vn1 = shiftedDivisor->digit(n - 1);
-  for (int j = m; j >= 0; j--) {
+  Digit vn1 = v[n - 1];
+  Digit vn2 = v[n - 2];
+  Digit vn1Inverse = normalizedDigitInverse(vn1);
+  for (size_t j = m + 1; j-- > 0;) {
+    // The digits of `u` that this iteration works on.
+    Digits uj = u.From(j).First(n + 1);
+
     // D3.
-    // Estimate the current iteration's quotient digit (see Knuth for details).
-    // `qhat` is the current quotient digit.
+    // Estimate the current iteration's quotient digit (see Knuth for
+    // details). `qhat` is the current quotient digit.
     Digit qhat = std::numeric_limits<Digit>::max();
 
     // `ujn` is the dividend's most significant remaining digit.
-    Digit ujn = u->digit(j + n);
+    Digit ujn = uj[n];
     if (ujn != vn1) {
       // `rhat` is the current iteration's remainder.
       Digit rhat = 0;
       // Estimate the current quotient digit by dividing the most significant
       // digits of dividend and divisor. The result will not be too small,
       // but could be a bit too large.
-      qhat = digitDiv(ujn, u->digit(j + n - 1), vn1, &rhat);
+      qhat = digitDivByMultiplication(ujn, uj[n - 1], vn1, vn1Inverse, &rhat);
 
       // Decrement the quotient estimate as needed by looking at the next
       // digit, i.e. by testing whether
       // qhat * v_{n-2} > (rhat << DigitBits) + u_{j+n-2}.
-      Digit vn2 = shiftedDivisor->digit(n - 2);
-      Digit ujn2 = u->digit(j + n - 2);
+      Digit ujn2 = uj[n - 2];
       while (productGreaterThan(qhat, vn2, rhat, ujn2)) {
         qhat--;
         Digit prevRhat = rhat;
@@ -933,142 +1069,200 @@ bool BigInt::absoluteDivWithBigIntDivisor(
     // it from the dividend. If there was "borrow", then the quotient digit
     // was one too high, so we must correct it and undo one subtraction of
     // the (shifted) divisor.
-    internalMultiplyAdd(shiftedDivisor, qhat, 0, n, qhatv);
-    Digit c = u->absoluteInplaceSub(qhatv, j);
+    qhatv[n] = multiplyDigits(v, qhat, qhatv);
+    Digit c = inplaceSubDigits(uj, qhatv);
     if (c) {
-      c = u->absoluteInplaceAdd(shiftedDivisor, j);
-      u->setDigit(j + n, u->digit(j + n) + c);
+      c = inplaceAddDigits(uj, v);
+      uj[n] = uj[n] + c;
       qhat--;
     }
 
-    if (quotient) {
-      q->setDigit(j, qhat);
+    if (!q.empty()) {
+      q[j] = qhat;
+    }
+  }
+}
+
+// Divides `dividend` by `divisor`, returning the result in `quotient` and
+// `remainder`. Mathematically, the contract is:
+//
+//   quotient = (dividend - remainder) / divisor, with 0 <= remainder < divisor.
+//
+// `remainder` is optional, for callers that are only interested in the
+// quotient.
+bool BigInt::absoluteDivWithBigIntDivisor(
+    JSContext* cx, HandleBigInt dividend, HandleBigInt divisor,
+    MutableHandleBigInt quotient, const Maybe<MutableHandleBigInt>& remainder,
+    bool isNegative) {
+  MOZ_ASSERT(divisor->digitLength() >= 2);
+  MOZ_ASSERT(dividend->digitLength() >= divisor->digitLength());
+
+  // Any early error return is detectable by checking the quotient and/or
+  // remainder output values.
+  MOZ_ASSERT(!quotient);
+  MOZ_ASSERT(!remainder || !remainder.value());
+
+  const size_t n = divisor->digitLength();
+  const size_t m = dividend->digitLength() - n;
+  const size_t uLength = dividend->digitLength() + 1;
+
+  // These are the names used by Knuth: `v` is the shifted divisor; `u` is the
+  // shifted dividend, which is continuously updated and eventually holds the
+  // remainder; `q` is the quotient; and `qhatv` holds `v` times the current
+  // quotient digit in each iteration.
+  Vector<Digit, 16, SystemAllocPolicy> v;
+  Vector<Digit, 16, SystemAllocPolicy> q;
+  Vector<Digit, 16, SystemAllocPolicy> qhatv;
+  Vector<Digit, 16, SystemAllocPolicy> u;
+  if (!v.resizeUninitialized(n) || !q.resizeUninitialized(m + 1) ||
+      !qhatv.resizeUninitialized(n + 1) || !u.resizeUninitialized(uLength)) {
+    ReportOutOfMemory(cx);
+    return false;
+  }
+
+  // D1.
+  // Normalize by left-shifting inputs so that the divisor's MSB is set.
+  unsigned shift;
+  {
+    ConstDigits divisorDigits = divisor->unguardedDigits();
+    ConstDigits dividendDigits = dividend->unguardedDigits();
+    shift = std::countl_zero(divisorDigits[n - 1]);
+    if (shift) {
+      MOZ_ALWAYS_FALSE(leftShiftDigits(divisorDigits, shift, v));
+      u[uLength - 1] = leftShiftDigits(dividendDigits, shift, u);
+    } else {
+      copyDigits(divisorDigits, v);
+      copyDigits(dividendDigits, Digits(u).First(uLength - 1));
+      u[uLength - 1] = 0;
     }
   }
 
-  if (quotient) {
-    BigInt* bi = destructivelyTrimHighZeroDigits(cx, q);
-    if (!bi) {
-      return false;
-    }
-    quotient.value().set(q);
-  }
+  divideDigitsInPlace(u, v, q, qhatv);
+
+  // Normalization introduced low zero bits; they should be zero after division.
+  MOZ_ASSERT((u[0] & ((Digit(1) << shift) - 1)) == 0);
 
   if (remainder) {
-    u->inplaceRightShiftLowZeroBits(shift);
-    remainder.value().set(u);
+    // The remainder is less than `v`, so only its low `n` digits are non-zero.
+    size_t length = n;
+    while (length && !u[length - 1]) {
+      length--;
+    }
+
+    if (length == 0) {
+      BigInt* result = zero(cx);
+      if (!result) {
+        return false;
+      }
+      remainder.value().set(result);
+    } else if (shift == 0) {
+      u.shrinkTo(length);
+      bool rNegative = dividend->isNegative();
+      BigInt* result = createFromDigitVector(cx, u, rNegative);
+      if (!result) {
+        return false;
+      }
+      remainder.value().set(result);
+    } else {
+      Digit rHigh = u[length - 1];
+      // Shifting the remainder back down may clear its top digit.
+      size_t rLength = ((rHigh >> shift) == 0) ? length - 1 : length;
+      bool rNegative = dividend->isNegative();
+      BigInt* result = createUninitialized(cx, rLength, rNegative);
+      if (!result) {
+        return false;
+      }
+      auto src = ConstDigits(u).First(rLength);
+      auto dest = result->unguardedDigits();
+      Digit high = rLength < length ? rHigh : 0;
+      MOZ_ALWAYS_FALSE(rightShiftDigits(src, shift, high, dest));
+      remainder.value().set(result);
+    }
   }
 
+  BigInt* result = createFromDigitVector(cx, q, isNegative);
+  if (!result) {
+    return false;
+  }
+  quotient.set(result);
   return true;
 }
 
-// Helper for Absolute{And,AndNot,Or,Xor}.
-// Performs the given binary `op` on digit pairs of `x` and `y`; when the
-// end of the shorter of the two is reached, `kind` configures how
-// remaining digits are handled.
-// Example:
-//       y:             [ y2 ][ y1 ][ y0 ]
-//       x:       [ x3 ][ x2 ][ x1 ][ x0 ]
-//                   |     |     |     |
-//                (Fill)  (op)  (op)  (op)
-//                   |     |     |     |
-//                   v     v     v     v
-//  result: [  0 ][ x3 ][ r2 ][ r1 ][ r0 ]
-template <BigInt::BitwiseOpKind kind, typename BitwiseOp>
-inline BigInt* BigInt::absoluteBitwiseOp(JSContext* cx, HandleBigInt x,
-                                         HandleBigInt y, BitwiseOp&& op) {
-  unsigned xLength = x->digitLength();
-  unsigned yLength = y->digitLength();
-  unsigned numPairs = std::min(xLength, yLength);
-  unsigned resultLength;
-  if (kind == BitwiseOpKind::SymmetricTrim) {
-    resultLength = numPairs;
-  } else if (kind == BitwiseOpKind::SymmetricFill) {
-    resultLength = std::max(xLength, yLength);
-  } else {
-    MOZ_ASSERT(kind == BitwiseOpKind::AsymmetricFill);
-    resultLength = xLength;
+// Store `op(x, y)` into `dest`, digit by digit.  All three have the same
+// length.
+template <typename Op>
+static MOZ_ALWAYS_INLINE void BitwiseDigits(BigInt::ConstDigits x,
+                                            BigInt::ConstDigits y,
+                                            BigInt::Digits dest, Op op) {
+  MOZ_RELEASE_ASSERT(x.size() == y.size());
+  MOZ_RELEASE_ASSERT(x.size() == dest.size());
+  for (size_t i = 0; i < x.size(); i++) {
+    dest[i] = op(x[i], y[i]);
   }
-  bool resultNegative = false;
-
-  BigInt* result = createUninitialized(cx, resultLength, resultNegative);
-  if (!result) {
-    return nullptr;
-  }
-
-  unsigned i = 0;
-  for (; i < numPairs; i++) {
-    result->setDigit(i, op(x->digit(i), y->digit(i)));
-  }
-
-  if (kind != BitwiseOpKind::SymmetricTrim) {
-    BigInt* source = kind == BitwiseOpKind::AsymmetricFill ? x
-                     : xLength == i                        ? y
-                                                           : x;
-    for (; i < resultLength; i++) {
-      result->setDigit(i, source->digit(i));
-    }
-  }
-
-  MOZ_ASSERT(i == resultLength);
-
-  return destructivelyTrimHighZeroDigits(cx, result);
 }
 
-BigInt* BigInt::absoluteAnd(JSContext* cx, HandleBigInt x, HandleBigInt y) {
-  return absoluteBitwiseOp<BitwiseOpKind::SymmetricTrim>(cx, x, y,
-                                                         std::bit_and<Digit>());
+static void AndDigits(BigInt::ConstDigits x, BigInt::ConstDigits y,
+                      BigInt::Digits dest) {
+  BitwiseDigits(x, y, dest, std::bit_and<>());
 }
 
-BigInt* BigInt::absoluteOr(JSContext* cx, HandleBigInt x, HandleBigInt y) {
-  return absoluteBitwiseOp<BitwiseOpKind::SymmetricFill>(cx, x, y,
-                                                         std::bit_or<Digit>());
+static void OrDigits(BigInt::ConstDigits x, BigInt::ConstDigits y,
+                     BigInt::Digits dest) {
+  BitwiseDigits(x, y, dest, std::bit_or<>());
 }
 
-BigInt* BigInt::absoluteAndNot(JSContext* cx, HandleBigInt x, HandleBigInt y) {
-  auto digitOperation = [](Digit a, Digit b) { return a & ~b; };
-  return absoluteBitwiseOp<BitwiseOpKind::AsymmetricFill>(cx, x, y,
-                                                          digitOperation);
+static void AndNotDigits(BigInt::ConstDigits x, BigInt::ConstDigits y,
+                         BigInt::Digits dest) {
+  BitwiseDigits(x, y, dest,
+                [](BigInt::Digit a, BigInt::Digit b) { return a & ~b; });
 }
 
-BigInt* BigInt::absoluteXor(JSContext* cx, HandleBigInt x, HandleBigInt y) {
-  return absoluteBitwiseOp<BitwiseOpKind::SymmetricFill>(cx, x, y,
-                                                         std::bit_xor<Digit>());
+static void XorDigits(BigInt::ConstDigits x, BigInt::ConstDigits y,
+                      BigInt::Digits dest) {
+  BitwiseDigits(x, y, dest, std::bit_xor<>());
+}
+
+// Set the low `b.size()` digits of `r` to `op(r, b - 1)`, for nonzero `b`.  The
+// digits of `b - 1` are all ones below the lowest nonzero digit of `b`, then
+// that digit minus one, then the remaining digits of `b`.
+template <typename Op>
+static void BitwiseAccumulateDecrementedDigits(BigInt::Digits r,
+                                               BigInt::ConstDigits b, Op op) {
+  r = r.First(b.size());
+  size_t j = 0;
+  for (; !b[j]; j++) {
+    r[j] = op(r[j], ~BigInt::Digit(0));
+  }
+  r[j] = op(r[j], b[j] - 1);
+  BitwiseDigits(r.From(j + 1), b.From(j + 1), r.From(j + 1), op);
 }
 
 BigInt* BigInt::absoluteAddOne(JSContext* cx, HandleBigInt x,
                                bool resultNegative) {
-  unsigned inputLength = x->digitLength();
-  // The addition will overflow into a new digit if all existing digits are
-  // at maximum.
-  bool willOverflow = true;
-  for (unsigned i = 0; i < inputLength; i++) {
-    if (std::numeric_limits<Digit>::max() != x->digit(i)) {
-      willOverflow = false;
-      break;
-    }
+  unsigned length = x->digitLength();
+
+  if (length == 0) {
+    return createFromDigit(cx, 1, resultNegative);
   }
 
-  unsigned resultLength = inputLength + willOverflow;
-  BigInt* result = createUninitialized(cx, resultLength, resultNegative);
+  if (length == 1) {
+    Digit d = x->individualDigit(0);
+    if (d == Digit(-1)) {
+      return createFromPowerOfTwo(cx, DigitBits, resultNegative);
+    }
+    return createFromDigit(cx, d + 1, resultNegative);
+  }
+
+  BigInt* result = createUninitialized(cx, length, resultNegative);
   if (!result) {
     return nullptr;
   }
-
-  Digit carry = 1;
-  for (unsigned i = 0; i < inputLength; i++) {
-    Digit newCarry = 0;
-    result->setDigit(i, digitAdd(x->digit(i), carry, &newCarry));
-    carry = newCarry;
+  Digits resultDigits = result->unguardedDigits();
+  copyDigits(x->unguardedDigits(), resultDigits);
+  if (inplaceIncrementDigits(resultDigits)) {
+    return createFromPowerOfTwo(cx, length * DigitBits, resultNegative);
   }
-  if (resultLength > inputLength) {
-    MOZ_ASSERT(carry == 1);
-    result->setDigit(inputLength, 1);
-  } else {
-    MOZ_ASSERT(!carry);
-  }
-
-  return destructivelyTrimHighZeroDigits(cx, result);
+  return result;
 }
 
 BigInt* BigInt::absoluteSubOne(JSContext* cx, HandleBigInt x,
@@ -1078,7 +1272,7 @@ BigInt* BigInt::absoluteSubOne(JSContext* cx, HandleBigInt x,
   unsigned length = x->digitLength();
 
   if (length == 1) {
-    Digit d = x->digit(0);
+    Digit d = x->individualDigit(0);
     if (d == 1) {
       // Ignore resultNegative.
       return zero(cx);
@@ -1090,15 +1284,9 @@ BigInt* BigInt::absoluteSubOne(JSContext* cx, HandleBigInt x,
   if (!result) {
     return nullptr;
   }
-
-  Digit borrow = 1;
-  for (unsigned i = 0; i < length; i++) {
-    Digit newBorrow = 0;
-    result->setDigit(i, digitSub(x->digit(i), borrow, &newBorrow));
-    borrow = newBorrow;
-  }
-  MOZ_ASSERT(!borrow);
-
+  Digits resultDigits = result->unguardedDigits();
+  copyDigits(x->unguardedDigits(), resultDigits);
+  MOZ_ALWAYS_FALSE(inplaceDecrementDigits(resultDigits));
   return destructivelyTrimHighZeroDigits(cx, result);
 }
 
@@ -1183,9 +1371,10 @@ size_t BigInt::calculateMaximumCharactersRequired(HandleBigInt x,
   MOZ_ASSERT(!x->isZero());
   MOZ_ASSERT(radix >= 2 && radix <= 36);
 
-  size_t length = x->digitLength();
-  Digit lastDigit = x->digit(length - 1);
-  size_t bitLength = length * DigitBits - DigitLeadingZeroes(lastDigit);
+  auto xDigits = x->digits();
+  size_t length = xDigits.size();
+  Digit lastDigit = xDigits[length - 1];
+  size_t bitLength = length * DigitBits - std::countl_zero(lastDigit);
 
   uint8_t maxBitsPerChar = maxBitsPerCharTable[radix];
   uint64_t maximumCharactersRequired =
@@ -1199,20 +1388,20 @@ size_t BigInt::calculateMaximumCharactersRequired(HandleBigInt x,
 template <AllowGC allowGC>
 JSLinearString* BigInt::toStringBasePowerOfTwo(JSContext* cx, HandleBigInt x,
                                                unsigned radix) {
-  MOZ_ASSERT(mozilla::IsPowerOfTwo(radix));
+  MOZ_ASSERT(std::has_single_bit(radix));
   MOZ_ASSERT(radix >= 2 && radix <= 32);
   MOZ_ASSERT(!x->isZero());
   MOZ_ASSERT(x->digitLength() > 1);
 
   const unsigned length = x->digitLength();
   const bool sign = x->isNegative();
-  const unsigned bitsPerChar = mozilla::CountTrailingZeroes32(radix);
+  const unsigned bitsPerChar = std::countr_zero(radix);
   const unsigned charMask = radix - 1;
   // Compute the length of the resulting string: divide the bit length of the
   // BigInt by the number of bits representable per character (rounding up).
-  const Digit msd = x->digit(length - 1);
+  const Digit msd = x->individualDigit(length - 1);
 
-  const size_t bitLength = length * DigitBits - DigitLeadingZeroes(msd);
+  const size_t bitLength = length * DigitBits - std::countl_zero(msd);
   const size_t charsRequired = CeilDiv(bitLength, bitsPerChar) + sign;
 
   static_assert(MaxBitLength + 1 <= JSString::MAX_LENGTH,
@@ -1232,13 +1421,14 @@ JSLinearString* BigInt::toStringBasePowerOfTwo(JSContext* cx, HandleBigInt x,
   {
     JS::AutoCheckCannotGC nogc;
     auto* resultChars = stringChars.data(nogc);
+    const auto xDigits = x->digits();
 
     Digit digit = 0;
     // Keeps track of how many unprocessed bits there are in |digit|.
     unsigned availableBits = 0;
     size_t pos = charsRequired;
     for (unsigned i = 0; i < length - 1; i++) {
-      Digit newDigit = x->digit(i);
+      Digit newDigit = xDigits[i];
       // Take any leftover bits from the last iteration into account.
       unsigned current = (digit | (newDigit << availableBits)) & charMask;
       MOZ_ASSERT(pos);
@@ -1363,7 +1553,7 @@ JSLinearString* BigInt::toStringGeneric(JSContext* cx, HandleBigInt x,
   MOZ_ASSERT(radix >= 2 && radix <= 36);
   MOZ_ASSERT(!x->isZero());
   MOZ_ASSERT(x->digitLength() > 1);
-  MOZ_ASSERT(!mozilla::IsPowerOfTwo(radix));
+  MOZ_ASSERT(!std::has_single_bit(radix));
 
   size_t maximumCharactersRequired =
       calculateMaximumCharactersRequired(x, radix);
@@ -1384,28 +1574,26 @@ JSLinearString* BigInt::toStringGeneric(JSContext* cx, HandleBigInt x,
 
   unsigned length = x->digitLength();
   unsigned nonZeroDigit = length - 1;
-  MOZ_ASSERT(x->digit(nonZeroDigit) != 0);
+  MOZ_ASSERT(x->digits()[nonZeroDigit] != 0);
 
   // `rest` holds the part of the BigInt that we haven't looked at yet.
   // Not to be confused with "remainder"!
   RootedBigInt rest(cx);
 
   // In the first round, divide the input, allocating a new BigInt for
-  // the result == rest; from then on divide the rest in-place.
-  //
-  // FIXME: absoluteDivWithDigitDivisor doesn't
-  // destructivelyTrimHighZeroDigits for in-place divisions, leading to
-  // worse constant factors.  See
-  // https://bugzilla.mozilla.org/show_bug.cgi?id=1510213.
-  RootedBigInt dividend(cx, x);
+  // the result == rest; from then on divide the significant digits of the rest
+  // in place.
   do {
     Digit chunk;
-    if (!absoluteDivWithDigitDivisor(cx, dividend, chunkDivisor, Some(&rest),
-                                     &chunk, dividend->isNegative())) {
-      return nullptr;
+    if (!rest) {
+      if (!absoluteDivWithDigitDivisor(cx, x, chunkDivisor, &rest, &chunk,
+                                       x->isNegative())) {
+        return nullptr;
+      }
+    } else {
+      Digits restDigits = rest->unguardedDigits().First(nonZeroDigit + 1);
+      chunk = divDigitsByDigit(restDigits, chunkDivisor, restDigits);
     }
-
-    dividend = rest;
     for (unsigned i = 0; i < chunkChars; i++) {
       MOZ_ASSERT(writePos > 0);
       resultString[--writePos] = radixDigits[chunk % radix];
@@ -1413,16 +1601,16 @@ JSLinearString* BigInt::toStringGeneric(JSContext* cx, HandleBigInt x,
     }
     MOZ_ASSERT(!chunk);
 
-    if (!rest->digit(nonZeroDigit)) {
+    if (!rest->individualDigit(nonZeroDigit)) {
       nonZeroDigit--;
     }
 
-    MOZ_ASSERT(rest->digit(nonZeroDigit) != 0,
+    MOZ_ASSERT(rest->individualDigit(nonZeroDigit) != 0,
                "division by a single digit can't remove more than one "
                "digit from a number");
   } while (nonZeroDigit > 0);
 
-  Digit lastDigit = rest->digit(0);
+  Digit lastDigit = rest->individualDigit(0);
   do {
     MOZ_ASSERT(writePos > 0);
     resultString[--writePos] = radixDigits[lastDigit % radix];
@@ -1456,8 +1644,9 @@ BigInt* BigInt::destructivelyTrimHighZeroDigits(JSContext* cx, BigInt* x) {
   }
   MOZ_ASSERT(x->digitLength());
 
-  int nonZeroIndex = x->digitLength() - 1;
-  while (nonZeroIndex >= 0 && x->digit(nonZeroIndex) == 0) {
+  auto xDigits = x->unguardedDigits();
+  int nonZeroIndex = xDigits.size() - 1;
+  while (nonZeroIndex >= 0 && xDigits[nonZeroIndex] == 0) {
     nonZeroIndex--;
   }
 
@@ -1587,6 +1776,7 @@ BigInt* BigInt::parseLiteralDigits(JSContext* cx, Range<const CharT> chars,
       "excessively instantiating this template");
 
   MOZ_ASSERT(chars.length());
+  MOZ_ASSERT(2 <= radix && radix <= 36);
 
   RangedPtr<const CharT> start = chars.begin();
   RangedPtr<const CharT> end = chars.end();
@@ -1608,7 +1798,7 @@ BigInt* BigInt::parseLiteralDigits(JSContext* cx, Range<const CharT> chars,
   // Fast path for the single digit case.
   if (length == 1) {
     BigInt::Digit digit = 0;
-    if (!ParseLiteralDigit(chars, radix, &digit)) {
+    if (!ParseLiteralDigit(Range{start, end}, radix, &digit)) {
       *haveParseError = true;
       return nullptr;
     }
@@ -1625,8 +1815,8 @@ BigInt* BigInt::parseLiteralDigits(JSContext* cx, Range<const CharT> chars,
 
   // Numbers in radix 2, 4, and 16 can be directly stored into the result when
   // parsing from right to left.
-  uint8_t log2 = mozilla::FloorLog2(radix);
-  if (mozilla::IsPowerOfTwo(log2)) {
+  if (radix == 2 || radix == 4 || radix == 16) {
+    uint8_t log2 = mozilla::FloorLog2(radix);
     size_t chunkChars = BigInt::DigitBits >> mozilla::FloorLog2(log2);
 
     size_t i = 0;
@@ -1640,11 +1830,11 @@ BigInt* BigInt::parseLiteralDigits(JSContext* cx, Range<const CharT> chars,
         return nullptr;
       }
 
-      result->setDigit(i++, chunk);
+      result->digits()[i++] = chunk;
       to = from;
     }
     MOZ_ASSERT(i == length, "unexpected over allocation");
-    MOZ_ASSERT(result->digit(length - 1) > 0, "unexpected leading zero");
+    MOZ_ASSERT(result->digits()[length - 1] > 0, "unexpected leading zero");
 
     return result;
   }
@@ -1755,7 +1945,8 @@ BigInt* BigInt::createFromDouble(JSContext* cx, double d) {
     mantissa = 0;
   }
   MOZ_ASSERT(digit != 0, "most significant digit should not be zero");
-  result->setDigit(--length, digit);
+  auto resultDigits = result->digits();
+  resultDigits[--length] = digit;
 
   // Fill in digits containing mantissa contributions.
   while (mantissa) {
@@ -1764,19 +1955,19 @@ BigInt* BigInt::createFromDouble(JSContext* cx, double d) {
                "digits present to hold them");
 
     if (DigitBits == 64) {
-      result->setDigit(--length, mantissa);
+      resultDigits[--length] = mantissa;
       break;
     }
 
     MOZ_ASSERT(DigitBits == 32);
     Digit current = mantissa >> 32;
     mantissa = mantissa << 32;
-    result->setDigit(--length, current);
+    resultDigits[--length] = current;
   }
 
   // Fill in low-order zeroes.
   for (int i = length - 1; i >= 0; i--) {
-    result->setDigit(i, 0);
+    resultDigits[i] = 0;
   }
 
   return result;
@@ -1798,9 +1989,9 @@ BigInt* BigInt::createFromUint64(JSContext* cx, uint64_t n, gc::Heap heap) {
     if (!res) {
       return nullptr;
     }
-    res->setDigit(0, low);
+    res->setIndividualDigit(0, low);
     if (high) {
-      res->setDigit(1, high);
+      res->setIndividualDigit(1, high);
     }
     return res;
   }
@@ -1859,9 +2050,7 @@ BigInt* BigInt::copy(JSContext* cx, HandleBigInt x, gc::Heap heap) {
   if (!result) {
     return nullptr;
   }
-  for (size_t i = 0; i < x->digitLength(); i++) {
-    result->setDigit(i, x->digit(i));
-  }
+  copyDigits(x->unguardedDigits(), result->unguardedDigits());
   return result;
 }
 
@@ -1929,30 +2118,19 @@ BigInt* BigInt::mul(JSContext* cx, HandleBigInt x, HandleBigInt y) {
     uint64_t rhs = y->uint64FromAbsNonZero();
 
     uint64_t res;
-    if (js::SafeMul(lhs, rhs, &res)) {
+    if (mozilla::SafeMul(lhs, rhs, &res)) {
       MOZ_ASSERT(res != 0);
       return createFromNonZeroRawUint64(cx, res, resultNegative);
     }
   }
 
-  unsigned resultLength = x->digitLength() + y->digitLength();
+  size_t resultLength = x->digitLength() + y->digitLength();
   BigInt* result = createUninitialized(cx, resultLength, resultNegative);
   if (!result) {
     return nullptr;
   }
-  result->initializeDigitsToZero();
-
-  // Reorder operands to minimize calls to multiplyAccumulate.
-  BigInt* left = x;
-  BigInt* right = y;
-  if (left->digitLength() < right->digitLength()) {
-    std::swap(left, right);
-  }
-
-  for (size_t i = 0; i < right->digitLength(); i++) {
-    multiplyAccumulate(left, right->digit(i), result, i);
-  }
-
+  schoolbookMultiplyDigits(x->unguardedDigits(), y->unguardedDigits(),
+                           result->unguardedDigits());
   return destructivelyTrimHighZeroDigits(cx, result);
 }
 
@@ -1979,18 +2157,18 @@ BigInt* BigInt::div(JSContext* cx, HandleBigInt x, HandleBigInt y) {
   RootedBigInt quotient(cx);
   bool resultNegative = x->isNegative() != y->isNegative();
   if (y->digitLength() == 1) {
-    Digit divisor = y->digit(0);
+    Digit divisor = y->individualDigit(0);
     if (divisor == 1) {
       return resultNegative == x->isNegative() ? x : neg(cx, x);
     }
 
     Digit remainder;
-    if (!absoluteDivWithDigitDivisor(cx, x, divisor, Some(&quotient),
-                                     &remainder, resultNegative)) {
+    if (!absoluteDivWithDigitDivisor(cx, x, divisor, &quotient, &remainder,
+                                     resultNegative)) {
       return nullptr;
     }
   } else {
-    if (!absoluteDivWithBigIntDivisor(cx, x, y, Some(&quotient), Nothing(),
+    if (!absoluteDivWithBigIntDivisor(cx, x, y, &quotient, Nothing(),
                                       resultNegative)) {
       return nullptr;
     }
@@ -2021,33 +2199,196 @@ BigInt* BigInt::mod(JSContext* cx, HandleBigInt x, HandleBigInt y) {
     return x;
   }
 
-  if (y->digitLength() == 1) {
-    Digit divisor = y->digit(0);
-    if (divisor == 1) {
-      return zero(cx);
-    }
+  size_t n = y->digitLength();
 
-    Digit remainderDigit;
-    bool unusedQuotientNegative = false;
-    if (!absoluteDivWithDigitDivisor(cx, x, divisor, Nothing(), &remainderDigit,
-                                     unusedQuotientNegative)) {
-      MOZ_CRASH("BigInt div by digit failed unexpectedly");
-    }
-
-    if (!remainderDigit) {
-      return zero(cx);
-    }
-
-    return createFromDigit(cx, remainderDigit, x->isNegative());
-  } else {
-    RootedBigInt remainder(cx);
-    if (!absoluteDivWithBigIntDivisor(cx, x, y, Nothing(), Some(&remainder),
-                                      x->isNegative())) {
-      return nullptr;
-    }
-    MOZ_ASSERT(remainder);
-    return destructivelyTrimHighZeroDigits(cx, remainder);
+  // A one-digit divisor needs no copy of the dividend: fold its digits into the
+  // remainder directly.
+  if (n == 1) {
+    Digit mod = modDigitsByDigit(x->unguardedDigits(), y->individualDigit(0));
+    return mod ? createFromDigit(cx, mod, x->isNegative()) : zero(cx);
   }
+
+  size_t length = x->digitLength();
+  Vector<Digit, 16, SystemAllocPolicy> u;
+  // The fallback is to modulo by schoolbook division, which needs a zero digit
+  // above the dividend.
+  if (!u.resizeUninitialized(length + 1)) {
+    ReportOutOfMemory(cx);
+    return nullptr;
+  }
+  copyDigits(x->unguardedDigits(), Digits(u).First(length));
+  u[length] = 0;
+  if (!modDigitsInPlace(u, y->unguardedDigits())) {
+    ReportOutOfMemory(cx);
+    return nullptr;
+  }
+  u.shrinkTo(n);
+  return createFromDigitVector(cx, u, x->isNegative());
+}
+
+bool BigInt::shouldModuloByCrandallReduction(ConstDigits m, uint32_t* k,
+                                             Digit* c) {
+  // `m` is `2^k - c` for a single-digit `c` if all of its bits above the low
+  // digit are set and the low digit is non-zero.
+  size_t n = m.size();
+  if (n < 2) {
+    return false;
+  }
+
+  // High digit is all ones followed by zeroes in the high bits.
+  Digit top = m[n - 1];
+  if (top & (top + 1)) {
+    return false;
+  }
+
+  // Middle digits are all ones.
+  for (size_t i = 1; i < n - 1; i++) {
+    if (m[i] != Digit(-1)) {
+      return false;
+    }
+  }
+
+  // Low digit is non-zero.
+  if (!m[0]) {
+    return false;
+  }
+
+  unsigned topBits = DigitBits - std::countl_zero(top);
+  Digit cValue = -m[0];
+  uint32_t kValue = (n - 1) * DigitBits + topBits;
+
+  // Crandall reduction is always possible if the preceding conditions hold.
+  // But for some one- and two-digit divisors, it's not profitable.
+  unsigned cBits = DigitBits - std::countl_zero(cValue);
+  if (2 * cBits > kValue) {
+    return false;
+  }
+
+  *k = kValue;
+  *c = cValue;
+  return true;
+}
+
+// See "Handbook of Applied Cryptography" by A. Menezes, P. van Oorschot and
+// S. Vanstone, §14.3.4. `r` is an in-out parameter: it starts as the dividend
+// and is incrementally mutated into the modulo.
+void BigInt::modDigitsInPlaceByCrandallReduction(Digits r, uint32_t k,
+                                                 Digit c) {
+  // For single-digit `c`, the divisor has three parts: a bottom digit whose
+  // value is `-c`, a string of all-ones middle digits, and a high digit with a
+  // string of `kHighDigitBits` ones. The bottom and middle digits are together
+  // the low digits.
+  const size_t kLowDigitCount = k / DigitBits;
+  const unsigned kHighDigitBits = k % DigitBits;
+  const Digit kHighDigitMask = (Digit(1) << kHighDigitBits) - 1;
+  MOZ_RELEASE_ASSERT(kLowDigitCount > 0);
+  // If r is smaller, it is already reduced, and the caller should just return
+  // it without copying.
+  MOZ_RELEASE_ASSERT(r.size() >= kLowDigitCount);
+
+  // Consider that `(x + y) mod z = ((x mod z) + y) mod z`. This congruence
+  // holds also for multiplication. We can replace any part of the dividend with
+  // a smaller value that is congruent to it modulo `2^k - c`, without changing
+  // the result.
+  //
+  // Consider also that `2^k mod (2^k - c) = c`. Therefore, if the bits of a
+  // digit at or above bit `k` have value `d` and start at bit `k + s`, they
+  // contribute `d * 2^(k + s)` to the dividend, which is congruent to `d * c *
+  // 2^s`. We clear those bits and add `d * c` at bit `s` instead.
+  //
+  // We do this from the top digit down. Each fold decreases the dividend, so it
+  // never carries above the digit being cleared, but it may carry into that
+  // digit, which is then folded again. Once all bits at or above bit `k` are
+  // clear, the dividend is less than `2^k`, so at most one subtraction of `2^k
+  // - c` remains.
+  for (size_t j = r.size(); j-- > kLowDigitCount;) {
+    const unsigned shift = j == kLowDigitCount ? kHighDigitBits : 0;
+    while (Digit d = r[j] >> shift) {
+      r[j] &= (Digit(1) << shift) - 1;
+      const size_t s = j * DigitBits + shift - k;
+      const unsigned sb = s % DigitBits;
+      // `d * c`...
+      Digit high;
+      Digit low = digitMul(d, c, &high);
+      // ...at bit `s`.
+      Digit t0 = low << sb;
+      Digit t1 = sb ? (high << sb) | (low >> (DigitBits - sb)) : high;
+      Digit t2 = sb ? high >> (DigitBits - sb) : 0;
+      size_t i = s / DigitBits;
+      // Finally, add `d * c * 2^s` back into dividend.
+      Digit carry;
+      r[i] = digitAdd(r[i], t0, &carry);
+      i++;
+      r[i] = digitAdd3(r[i], t1, carry, &carry);
+      i++;
+      if (i < r.size()) {
+        r[i] = digitAdd3(r[i], t2, carry, &carry);
+        for (i++; carry; i++) {
+          r[i] = digitAdd(r[i], carry, &carry);
+        }
+      } else {
+        MOZ_ASSERT(!t2 && !carry);
+      }
+    }
+  }
+
+  // Now `r < 2^k`, so at most one subtraction of `2^k - c` is needed, which is
+  // the case if `r + c >= 2^k`.
+  Digit carry = c;
+  for (size_t i = 0; carry && i < kLowDigitCount; i++) {
+    r[i] = digitAdd(r[i], carry, &carry);
+  }
+  if (kLowDigitCount < r.size()) {
+    Digit top = r[kLowDigitCount] + carry;
+    r[kLowDigitCount] = top & kHighDigitMask;
+    carry = top >> kHighDigitBits;
+  }
+  if (carry) {
+    return;
+  }
+  Digit borrow = c;
+  for (size_t i = 0; borrow; i++) {
+    r[i] = digitSub(r[i], borrow, &borrow);
+  }
+}
+
+bool BigInt::modDigitsInPlace(Digits u, ConstDigits m) {
+  const size_t n = m.size();
+  MOZ_RELEASE_ASSERT(n > 0 && u.size() > n);
+  MOZ_ASSERT(!u[u.size() - 1]);
+
+  if (n == 1) {
+    u[0] = modDigitsByDigit(u, m[0]);
+    return true;
+  }
+
+  uint32_t k;
+  Digit c;
+  if (shouldModuloByCrandallReduction(m, &k, &c)) {
+    modDigitsInPlaceByCrandallReduction(u, k, c);
+    return true;
+  }
+
+  // Schoolbook division needs the divisor's most significant bit to be set.  If
+  // it isn't, normalize by left-shifting, divide, and shift the remainder back.
+  Vector<Digit, 16, SystemAllocPolicy> qhatv;
+  if (!qhatv.resizeUninitialized(n + 1)) {
+    return false;
+  }
+  unsigned shift = std::countl_zero(m[n - 1]);
+  if (!shift) {
+    divideDigitsInPlace(u, m, Digits(), qhatv);
+    return true;
+  }
+  Vector<Digit, 16, SystemAllocPolicy> v;
+  if (!v.resizeUninitialized(n)) {
+    return false;
+  }
+  MOZ_ALWAYS_FALSE(leftShiftDigits(m, shift, v));
+  MOZ_ALWAYS_FALSE(leftShiftDigits(u, shift, u));
+  divideDigitsInPlace(u, v, Digits(), qhatv);
+  MOZ_ALWAYS_FALSE(rightShiftDigits(u.First(n), shift, 0, u));
+  return true;
 }
 
 bool BigInt::divmod(JSContext* cx, Handle<BigInt*> x, Handle<BigInt*> y,
@@ -2086,7 +2427,7 @@ bool BigInt::divmod(JSContext* cx, Handle<BigInt*> x, Handle<BigInt*> y,
   bool resultNegative = x->isNegative() != y->isNegative();
 
   if (y->digitLength() == 1) {
-    Digit divisor = y->digit(0);
+    Digit divisor = y->individualDigit(0);
     if (divisor == 1) {
       quotient.set(resultNegative == x->isNegative() ? x : neg(cx, x));
       if (!quotient) {
@@ -2100,8 +2441,8 @@ bool BigInt::divmod(JSContext* cx, Handle<BigInt*> x, Handle<BigInt*> y,
     } else {
       Rooted<BigInt*> quot(cx);
       Digit remainderDigit;
-      if (!absoluteDivWithDigitDivisor(cx, x, divisor, Some(&quot),
-                                       &remainderDigit, resultNegative)) {
+      if (!absoluteDivWithDigitDivisor(cx, x, divisor, &quot, &remainderDigit,
+                                       resultNegative)) {
         return false;
       }
 
@@ -2122,20 +2463,13 @@ bool BigInt::divmod(JSContext* cx, Handle<BigInt*> x, Handle<BigInt*> y,
   } else {
     RootedBigInt quot(cx);
     RootedBigInt rem(cx);
-    if (!absoluteDivWithBigIntDivisor(cx, x, y, Some(&quot), Some(&rem),
+    if (!absoluteDivWithBigIntDivisor(cx, x, y, &quot, Some(&rem),
                                       resultNegative)) {
       return false;
     }
 
-    quotient.set(destructivelyTrimHighZeroDigits(cx, quot));
-    if (!quotient) {
-      return false;
-    }
-
-    remainder.set(destructivelyTrimHighZeroDigits(cx, rem));
-    if (!remainder) {
-      return false;
-    }
+    quotient.set(quot);
+    remainder.set(rem);
   }
 
   MOZ_ASSERT(quotient && remainder,
@@ -2170,9 +2504,9 @@ BigInt* BigInt::pow(JSContext* cx, HandleBigInt x, HandleBigInt y) {
 
   // 3. Return a BigInt representing the mathematical value of base raised
   //    to the power exponent.
-  if (x->digitLength() == 1 && x->digit(0) == 1) {
+  if (x->digitLength() == 1 && x->individualDigit(0) == 1) {
     // (-1) ** even_number == 1.
-    if (x->isNegative() && (y->digit(0) & 1) == 0) {
+    if (x->isNegative() && (y->individualDigit(0) & 1) == 0) {
       return neg(cx, x);
     }
     // (-1) ** odd_number == -1; 1 ** anything == 1.
@@ -2187,7 +2521,7 @@ BigInt* BigInt::pow(JSContext* cx, HandleBigInt x, HandleBigInt y) {
     ReportOversizedAllocation(cx, JSMSG_BIGINT_TOO_LARGE);
     return nullptr;
   }
-  Digit exponent = y->digit(0);
+  Digit exponent = y->individualDigit(0);
   if (exponent == 1) {
     return x;
   }
@@ -2202,27 +2536,20 @@ BigInt* BigInt::pow(JSContext* cx, HandleBigInt x, HandleBigInt y) {
   int n = static_cast<int>(exponent);
   bool isOddPower = n & 1;
 
-  if (x->digitLength() == 1 && mozilla::IsPowerOfTwo(x->digit(0))) {
+  if (x->digitLength() == 1 && std::has_single_bit(x->individualDigit(0))) {
     // Fast path for (2^m)^n.
 
     // Result is negative for odd powers.
     bool resultNegative = x->isNegative() && isOddPower;
 
-    unsigned m = mozilla::FloorLog2(x->digit(0));
+    unsigned m = mozilla::FloorLog2(x->individualDigit(0));
     MOZ_ASSERT(m < DigitBits);
 
     static_assert(MaxBitLength * DigitBits > MaxBitLength,
                   "n * m can't overflow");
     n *= int(m);
 
-    int length = 1 + (n / DigitBits);
-    BigInt* result = createUninitialized(cx, length, resultNegative);
-    if (!result) {
-      return nullptr;
-    }
-    result->initializeDigitsToZero();
-    result->setDigit(length - 1, static_cast<Digit>(1) << (n % DigitBits));
-    return result;
+    return createFromPowerOfTwo(cx, n, resultNegative);
   }
 
   RootedBigInt runningSquare(cx, x);
@@ -2238,13 +2565,13 @@ BigInt* BigInt::pow(JSContext* cx, HandleBigInt x, HandleBigInt y) {
     while (true) {
       uint64_t runningSquareStart = runningSquareInt;
       uint64_t r;
-      if (!js::SafeMul(runningSquareInt, runningSquareInt, &r)) {
+      if (!mozilla::SafeMul(runningSquareInt, runningSquareInt, &r)) {
         break;
       }
       runningSquareInt = r;
 
       if (n & 1) {
-        if (!js::SafeMul(resultInt, runningSquareInt, &r)) {
+        if (!mozilla::SafeMul(resultInt, runningSquareInt, &r)) {
           // Recover |runningSquare| before we restart the loop.
           runningSquareInt = runningSquareStart;
           break;
@@ -2342,42 +2669,35 @@ BigInt* BigInt::lshByAbsolute(JSContext* cx, HandleBigInt x, HandleBigInt y) {
     return x;
   }
 
-  if (y->digitLength() > 1 || y->digit(0) > MaxBitLength) {
+  if (y->digitLength() > 1 || y->individualDigit(0) > MaxBitLength) {
     ReportOversizedAllocation(cx, JSMSG_BIGINT_TOO_LARGE);
     if (js::SupportDifferentialTesting()) {
       fprintf(stderr, "ReportOutOfMemory called\n");
     }
     return nullptr;
   }
-  Digit shift = y->digit(0);
-  int digitShift = static_cast<int>(shift / DigitBits);
-  int bitsShift = static_cast<int>(shift % DigitBits);
-  int length = x->digitLength();
-  bool grow = bitsShift && (x->digit(length - 1) >> (DigitBits - bitsShift));
+  Digit shift = y->individualDigit(0);
+  size_t length = x->digitLength();
+  size_t digitShift = shift / DigitBits;
+  unsigned bitsShift = shift % DigitBits;
+  bool grow =
+      bitsShift && (x->individualDigit(length - 1) >> (DigitBits - bitsShift));
   int resultLength = length + digitShift + grow;
   BigInt* result = createUninitialized(cx, resultLength, x->isNegative());
   if (!result) {
     return nullptr;
   }
 
-  int i = 0;
-  for (; i < digitShift; i++) {
-    result->setDigit(i, 0);
-  }
-
+  ConstDigits xDigits = x->unguardedDigits();
+  Digits resultDigits = result->unguardedDigits();
+  zeroDigits(resultDigits.First(digitShift));
+  Digits shifted = resultDigits.From(digitShift);
   if (bitsShift == 0) {
-    for (int j = 0; i < resultLength; i++, j++) {
-      result->setDigit(i, x->digit(j));
-    }
+    copyDigits(xDigits, shifted.First(length));
   } else {
-    Digit carry = 0;
-    for (int j = 0; j < length; i++, j++) {
-      Digit d = x->digit(j);
-      result->setDigit(i, (d << bitsShift) | carry);
-      carry = d >> (DigitBits - bitsShift);
-    }
+    Digit carry = leftShiftDigits(xDigits, bitsShift, shifted);
     if (grow) {
-      result->setDigit(i, carry);
+      shifted[length] = carry;
     } else {
       MOZ_ASSERT(!carry);
     }
@@ -2394,76 +2714,59 @@ BigInt* BigInt::rshByAbsolute(JSContext* cx, HandleBigInt x, HandleBigInt y) {
     return x;
   }
 
-  if (y->digitLength() > 1 || y->digit(0) >= MaxBitLength) {
+  if (MOZ_UNLIKELY(y->digitLength() > 1 ||
+                   y->individualDigit(0) >= MaxBitLength)) {
     return rshByMaximum(cx, x->isNegative());
   }
-  Digit shift = y->digit(0);
-  int length = x->digitLength();
-  int digitShift = static_cast<int>(shift / DigitBits);
-  int bitsShift = static_cast<int>(shift % DigitBits);
-  int resultLength = length - digitShift;
-  if (resultLength <= 0) {
+  Digit shift = y->individualDigit(0);
+  size_t length = x->digitLength();
+  size_t digitShift = shift / DigitBits;
+  unsigned bitsShift = shift % DigitBits;
+  size_t resultLength = 0;
+  if (digitShift < length) {
+    resultLength = length - digitShift;
+    if (bitsShift && !(x->individualDigit(length - 1) >> bitsShift)) {
+      resultLength--;
+    }
+  }
+  if (MOZ_UNLIKELY(resultLength == 0)) {
     return rshByMaximum(cx, x->isNegative());
-  }
-  // For negative numbers, round down if any bit was shifted out (so that e.g.
-  // -5n >> 1n == -3n and not -2n). Check now whether this will happen and
-  // whether it can cause overflow into a new digit. If we allocate the result
-  // large enough up front, it avoids having to do a second allocation later.
-  bool mustRoundDown = false;
-  if (x->isNegative()) {
-    const Digit mask = (static_cast<Digit>(1) << bitsShift) - 1;
-    if ((x->digit(digitShift) & mask)) {
-      mustRoundDown = true;
-    } else {
-      for (int i = 0; i < digitShift; i++) {
-        if (x->digit(i)) {
-          mustRoundDown = true;
-          break;
-        }
-      }
-    }
-  }
-  // If bits_shift is non-zero, it frees up bits, preventing overflow.
-  if (mustRoundDown && bitsShift == 0) {
-    // Overflow cannot happen if the most significant digit has unset bits.
-    Digit msd = x->digit(length - 1);
-    bool roundingCanOverflow = msd == std::numeric_limits<Digit>::max();
-    if (roundingCanOverflow) {
-      resultLength++;
-    }
   }
 
-  MOZ_ASSERT(resultLength <= length);
-  RootedBigInt result(cx,
-                      createUninitialized(cx, resultLength, x->isNegative()));
+  BigInt* result = createUninitialized(cx, resultLength, x->isNegative());
   if (!result) {
     return nullptr;
   }
+  ConstDigits from = x->unguardedDigits().From(digitShift);
+  Digits resultDigits = result->unguardedDigits();
+  Digit shiftedOut = 0;
   if (!bitsShift) {
-    // If roundingCanOverflow, manually initialize the overflow digit.
-    result->setDigit(resultLength - 1, 0);
-    for (int i = digitShift; i < length; i++) {
-      result->setDigit(i - digitShift, x->digit(i));
-    }
+    copyDigits(from, resultDigits.First(resultLength));
   } else {
-    Digit carry = x->digit(digitShift) >> bitsShift;
-    int last = length - digitShift - 1;
-    for (int i = 0; i < last; i++) {
-      Digit d = x->digit(i + digitShift + 1);
-      result->setDigit(i, (d << (DigitBits - bitsShift)) | carry);
-      carry = d >> bitsShift;
-    }
-    result->setDigit(last, carry);
+    Digit high = from.size() > resultLength ? from[resultLength] : 0;
+    ConstDigits src = from.First(resultLength);
+    shiftedOut = rightShiftDigits(src, bitsShift, high, resultDigits);
   }
 
-  if (mustRoundDown) {
-    MOZ_ASSERT(x->isNegative());
-    // Since the result is negative, rounding down means adding one to
-    // its absolute value. This cannot overflow.  TODO: modify the result in
-    // place.
-    return absoluteAddOne(cx, result, x->isNegative());
+  if (!x->isNegative()) {
+    return result;
   }
-  return destructivelyTrimHighZeroDigits(cx, result);
+
+  // If we shift out any bits, we round down. This is trivial for positive
+  // numbers, as truncating rounds to zero. For negative numbers, we round down
+  // by incrementing magnitude of the result, which may overflow into another
+  // digit.
+  bool mustRoundDown = shiftedOut != 0;
+  ConstDigits dropped = x->unguardedDigits().First(digitShift);
+  for (size_t i = 0; !mustRoundDown && i < dropped.size(); i++) {
+    mustRoundDown = dropped[i] != 0;
+  }
+  if (!mustRoundDown || MOZ_LIKELY(inplaceIncrementDigits(resultDigits) == 0)) {
+    return result;
+  }
+
+  // Incrementing overflowed: the result is -2**(DigitBits * resultLength).
+  return createFromPowerOfTwo(cx, DigitBits * resultLength, true);
 }
 
 // BigInt proposal section 1.1.9. BigInt::leftShift ( x, y )
@@ -2492,40 +2795,71 @@ BigInt* BigInt::bitAnd(JSContext* cx, HandleBigInt x, HandleBigInt y) {
     return y;
   }
 
-  if (!x->isNegative() && !y->isNegative()) {
-    return absoluteAnd(cx, x, y);
-  }
-
-  if (x->isNegative() && y->isNegative()) {
-    // (-x) & (-y) == ~(x-1) & ~(y-1) == ~((x-1) | (y-1))
-    // == -(((x-1) | (y-1)) + 1)
-    RootedBigInt x1(cx, absoluteSubOne(cx, x));
-    if (!x1) {
-      return nullptr;
-    }
-    RootedBigInt y1(cx, absoluteSubOne(cx, y));
-    if (!y1) {
-      return nullptr;
-    }
-    RootedBigInt result(cx, absoluteOr(cx, x1, y1));
+  auto bitAndPositive = [cx](HandleBigInt& x, HandleBigInt& y) -> BigInt* {
+    size_t length = std::min(x->digitLength(), y->digitLength());
+    BigInt* result = createUninitialized(cx, length, false);
     if (!result) {
       return nullptr;
     }
-    bool resultNegative = true;
-    return absoluteAddOne(cx, result, resultNegative);
+    ConstDigits xDigits = x->unguardedDigits().First(length);
+    ConstDigits yDigits = y->unguardedDigits().First(length);
+    AndDigits(xDigits, yDigits, result->unguardedDigits());
+    return destructivelyTrimHighZeroDigits(cx, result);
+  };
+  if (!x->isNegative() && !y->isNegative()) {
+    return bitAndPositive(x, y);
   }
 
-  MOZ_ASSERT(x->isNegative() != y->isNegative());
-  HandleBigInt& pos = x->isNegative() ? y : x;
-  HandleBigInt& neg = x->isNegative() ? x : y;
-
-  RootedBigInt neg1(cx, absoluteSubOne(cx, neg));
-  if (!neg1) {
-    return nullptr;
+  auto bitAndNegative = [cx](HandleBigInt& x, HandleBigInt& y) -> BigInt* {
+    // (-x) & (-y) == ~(x-1) & ~(y-1) == ~((x-1) | (y-1))
+    // == -(((x-1) | (y-1)) + 1)
+    MOZ_ASSERT(x->digitLength() >= y->digitLength());
+    size_t length = x->digitLength();
+    BigInt* result = createUninitialized(cx, length, true);
+    if (!result) {
+      return nullptr;
+    }
+    ConstDigits xDigits = x->unguardedDigits();
+    ConstDigits yDigits = y->unguardedDigits();
+    Digits rDigits = result->unguardedDigits();
+    copyDigits(xDigits, rDigits);
+    MOZ_ALWAYS_FALSE(inplaceDecrementDigits(rDigits));
+    BitwiseAccumulateDecrementedDigits(rDigits, yDigits, std::bit_or<>());
+    // The magnitude is at least |x|, so there are no high zero digits.
+    if (MOZ_UNLIKELY(inplaceIncrementDigits(rDigits))) {
+      return createFromPowerOfTwo(cx, length * DigitBits, true);
+    }
+    return result;
+  };
+  if (x->isNegative() && y->isNegative()) {
+    bool swap = x->digitLength() < y->digitLength();
+    return bitAndNegative(swap ? y : x, swap ? x : y);
   }
 
-  // x & (-y) == x & ~(y-1) == x & ~(y-1)
-  return absoluteAndNot(cx, pos, neg1);
+  auto bitAndMixed = [cx](HandleBigInt& x, HandleBigInt& y) -> BigInt* {
+    // x & (-y) == x & ~(y-1)
+    MOZ_ASSERT(!x->isNegative() && y->isNegative());
+    size_t length = x->digitLength();
+    BigInt* result = createUninitialized(cx, length, false);
+    if (!result) {
+      return nullptr;
+    }
+    ConstDigits xDigits = x->unguardedDigits();
+    ConstDigits yDigits = y->unguardedDigits();
+    Digits rDigits = result->unguardedDigits();
+    size_t n = std::min(length, yDigits.size());
+    Digits rLowDigits = rDigits.First(n);
+    // If y is longer than x, only the low `n` digits of y-1 matter, so a borrow
+    // out of them is dropped.  Otherwise y-1 fits in `n` digits, as y is
+    // nonzero.
+    copyDigits(yDigits.First(n), rLowDigits);
+    inplaceDecrementDigits(rLowDigits);
+    AndNotDigits(xDigits.First(n), rLowDigits, rLowDigits);
+    copyDigits(xDigits.From(n), rDigits.From(n));
+    return destructivelyTrimHighZeroDigits(cx, result);
+  };
+  bool swap = x->isNegative();
+  return bitAndMixed(swap ? y : x, swap ? x : y);
 }
 
 // BigInt proposal section 1.1.18. BigInt::bitwiseXOR ( x, y )
@@ -2538,38 +2872,71 @@ BigInt* BigInt::bitXor(JSContext* cx, HandleBigInt x, HandleBigInt y) {
     return x;
   }
 
+  auto bitXorPositive = [cx](HandleBigInt& x, HandleBigInt& y) -> BigInt* {
+    MOZ_ASSERT(x->digitLength() >= y->digitLength());
+    size_t length = x->digitLength();
+    BigInt* result = createUninitialized(cx, length, false);
+    if (!result) {
+      return nullptr;
+    }
+    ConstDigits xDigits = x->unguardedDigits();
+    ConstDigits yDigits = y->unguardedDigits();
+    Digits rDigits = result->unguardedDigits();
+    size_t n = yDigits.size();
+    XorDigits(xDigits.First(n), yDigits, rDigits.First(n));
+    copyDigits(xDigits.From(n), rDigits.From(n));
+    return destructivelyTrimHighZeroDigits(cx, result);
+  };
   if (!x->isNegative() && !y->isNegative()) {
-    return absoluteXor(cx, x, y);
+    bool swap = x->digitLength() < y->digitLength();
+    return bitXorPositive(swap ? y : x, swap ? x : y);
   }
 
-  if (x->isNegative() && y->isNegative()) {
+  auto bitXorNegative = [cx](HandleBigInt& x, HandleBigInt& y) -> BigInt* {
     // (-x) ^ (-y) == ~(x-1) ^ ~(y-1) == (x-1) ^ (y-1)
-    RootedBigInt x1(cx, absoluteSubOne(cx, x));
-    if (!x1) {
+    MOZ_ASSERT(x->digitLength() >= y->digitLength());
+    size_t length = x->digitLength();
+    BigInt* result = createUninitialized(cx, length, false);
+    if (!result) {
       return nullptr;
     }
-    RootedBigInt y1(cx, absoluteSubOne(cx, y));
-    if (!y1) {
+    ConstDigits xDigits = x->unguardedDigits();
+    ConstDigits yDigits = y->unguardedDigits();
+    Digits rDigits = result->unguardedDigits();
+    copyDigits(xDigits, rDigits);
+    MOZ_ALWAYS_FALSE(inplaceDecrementDigits(rDigits));
+    BitwiseAccumulateDecrementedDigits(rDigits, yDigits, std::bit_xor<>());
+    return destructivelyTrimHighZeroDigits(cx, result);
+  };
+  if (x->isNegative() && y->isNegative()) {
+    bool swap = x->digitLength() < y->digitLength();
+    return bitXorNegative(swap ? y : x, swap ? x : y);
+  }
+
+  auto bitXorMixed = [cx](HandleBigInt& x, HandleBigInt& y) -> BigInt* {
+    // x ^ (-y) == x ^ ~(y-1) == ~(x ^ (y-1)) == -((x ^ (y-1)) + 1)
+    MOZ_ASSERT(!x->isNegative() && y->isNegative());
+    size_t length = std::max(x->digitLength(), y->digitLength());
+    BigInt* result = createUninitialized(cx, length, true);
+    if (!result) {
       return nullptr;
     }
-    return absoluteXor(cx, x1, y1);
-  }
-  MOZ_ASSERT(x->isNegative() != y->isNegative());
-
-  HandleBigInt& pos = x->isNegative() ? y : x;
-  HandleBigInt& neg = x->isNegative() ? x : y;
-
-  // x ^ (-y) == x ^ ~(y-1) == ~(x ^ (y-1)) == -((x ^ (y-1)) + 1)
-  RootedBigInt result(cx, absoluteSubOne(cx, neg));
-  if (!result) {
-    return nullptr;
-  }
-  result = absoluteXor(cx, result, pos);
-  if (!result) {
-    return nullptr;
-  }
-  bool resultNegative = true;
-  return absoluteAddOne(cx, result, resultNegative);
+    ConstDigits xDigits = x->unguardedDigits();
+    ConstDigits yDigits = y->unguardedDigits();
+    Digits rDigits = result->unguardedDigits();
+    Digits rLowDigits = rDigits.First(yDigits.size());
+    copyDigits(yDigits, rLowDigits);
+    MOZ_ALWAYS_FALSE(inplaceDecrementDigits(rLowDigits));
+    size_t n = std::min(xDigits.size(), yDigits.size());
+    XorDigits(rDigits.First(n), xDigits.First(n), rDigits.First(n));
+    copyDigits(xDigits.From(n), rDigits.From(yDigits.size()));
+    if (MOZ_UNLIKELY(inplaceIncrementDigits(rDigits))) {
+      return createFromPowerOfTwo(cx, length * DigitBits, true);
+    }
+    return destructivelyTrimHighZeroDigits(cx, result);
+  };
+  bool swap = x->isNegative();
+  return bitXorMixed(swap ? y : x, swap ? x : y);
 }
 
 // BigInt proposal section 1.1.19. BigInt::bitwiseOR ( x, y )
@@ -2582,44 +2949,75 @@ BigInt* BigInt::bitOr(JSContext* cx, HandleBigInt x, HandleBigInt y) {
     return x;
   }
 
-  bool resultNegative = x->isNegative() || y->isNegative();
-
-  if (!resultNegative) {
-    return absoluteOr(cx, x, y);
+  auto bitOrPositive = [cx](HandleBigInt& x, HandleBigInt& y) -> BigInt* {
+    MOZ_ASSERT(x->digitLength() >= y->digitLength());
+    size_t length = x->digitLength();
+    BigInt* result = createUninitialized(cx, length, false);
+    if (!result) {
+      return nullptr;
+    }
+    ConstDigits xDigits = x->unguardedDigits();
+    ConstDigits yDigits = y->unguardedDigits();
+    Digits rDigits = result->unguardedDigits();
+    size_t n = yDigits.size();
+    OrDigits(xDigits.First(n), yDigits, rDigits.First(n));
+    copyDigits(xDigits.From(n), rDigits.From(n));
+    // No trim: the top digit includes the top digit of |x|, which is nonzero.
+    return result;
+  };
+  if (!x->isNegative() && !y->isNegative()) {
+    bool swap = x->digitLength() < y->digitLength();
+    return bitOrPositive(swap ? y : x, swap ? x : y);
   }
 
-  if (x->isNegative() && y->isNegative()) {
+  auto bitOrNegative = [cx](HandleBigInt& x, HandleBigInt& y) -> BigInt* {
     // (-x) | (-y) == ~(x-1) | ~(y-1) == ~((x-1) & (y-1))
     // == -(((x-1) & (y-1)) + 1)
-    RootedBigInt result(cx, absoluteSubOne(cx, x));
+    MOZ_ASSERT(x->digitLength() >= y->digitLength());
+    size_t length = y->digitLength();
+    BigInt* result = createUninitialized(cx, length, true);
     if (!result) {
       return nullptr;
     }
-    RootedBigInt y1(cx, absoluteSubOne(cx, y));
-    if (!y1) {
-      return nullptr;
-    }
-    result = absoluteAnd(cx, result, y1);
+    ConstDigits xDigits = x->unguardedDigits();
+    ConstDigits yDigits = y->unguardedDigits();
+    Digits rDigits = result->unguardedDigits();
+    // Only the low `length` digits of x-1 matter, so a borrow out of them is
+    // dropped.
+    copyDigits(xDigits.First(length), rDigits);
+    inplaceDecrementDigits(rDigits);
+    BitwiseAccumulateDecrementedDigits(rDigits, yDigits, std::bit_and<>());
+    // Carrying out would need y-1 to be all ones, which it can't be.
+    MOZ_ALWAYS_FALSE(inplaceIncrementDigits(rDigits));
+    return destructivelyTrimHighZeroDigits(cx, result);
+  };
+  if (x->isNegative() && y->isNegative()) {
+    bool swap = x->digitLength() < y->digitLength();
+    return bitOrNegative(swap ? y : x, swap ? x : y);
+  }
+
+  auto bitOrMixed = [cx](HandleBigInt& x, HandleBigInt& y) -> BigInt* {
+    // x | (-y) == x | ~(y-1) == ~((y-1) &~ x) == -(((y-1) &~ x) + 1)
+    MOZ_ASSERT(!x->isNegative() && y->isNegative());
+    size_t length = y->digitLength();
+    BigInt* result = createUninitialized(cx, length, true);
     if (!result) {
       return nullptr;
     }
-    return absoluteAddOne(cx, result, resultNegative);
-  }
-
-  MOZ_ASSERT(x->isNegative() != y->isNegative());
-  HandleBigInt& pos = x->isNegative() ? y : x;
-  HandleBigInt& neg = x->isNegative() ? x : y;
-
-  // x | (-y) == x | ~(y-1) == ~((y-1) &~ x) == -(((y-1) &~ x) + 1)
-  RootedBigInt result(cx, absoluteSubOne(cx, neg));
-  if (!result) {
-    return nullptr;
-  }
-  result = absoluteAndNot(cx, result, pos);
-  if (!result) {
-    return nullptr;
-  }
-  return absoluteAddOne(cx, result, resultNegative);
+    ConstDigits xDigits = x->unguardedDigits();
+    ConstDigits yDigits = y->unguardedDigits();
+    Digits rDigits = result->unguardedDigits();
+    copyDigits(yDigits, rDigits);
+    MOZ_ALWAYS_FALSE(inplaceDecrementDigits(rDigits));
+    size_t n = std::min(length, xDigits.size());
+    Digits rLowDigits = rDigits.First(n);
+    AndNotDigits(rLowDigits, xDigits.First(n), rLowDigits);
+    // Carrying out would need y-1 to be all ones, which it can't be.
+    MOZ_ALWAYS_FALSE(inplaceIncrementDigits(rDigits));
+    return destructivelyTrimHighZeroDigits(cx, result);
+  };
+  bool swap = x->isNegative();
+  return bitOrMixed(swap ? y : x, swap ? x : y);
 }
 
 // BigInt proposal section 1.1.2. BigInt::bitwiseNOT ( x )
@@ -2730,7 +3128,7 @@ bool BigInt::isIntPtr(const BigInt* x, intptr_t* result) {
     return true;
   }
 
-  uintptr_t magnitude = x->digit(0);
+  uintptr_t magnitude = x->individualDigit(0);
 
   if (x->isNegative()) {
     constexpr uintptr_t IntPtrMinMagnitude = uintptr_t(1) << (DigitBits - 1);
@@ -2790,46 +3188,38 @@ BigInt* BigInt::truncateAndSubFromPowerOfTwo(JSContext* cx, HandleBigInt x,
   if (!result) {
     return nullptr;
   }
+  {
+    // Process all digits except the MSD.
+    auto xDigits = x->digits();
+    auto resultDigits = result->digits();
+    size_t xLength = xDigits.size();
+    Digit borrow = 0;
+    // Take digits from `x` until its length is exhausted.
+    for (size_t i = 0; i < std::min(resultLength - 1, xLength); i++) {
+      resultDigits[i] = digitSub3(0, xDigits[i], borrow, &borrow);
+    }
+    // Then simulate leading zeroes in `x` as needed.
+    for (size_t i = xLength; i < resultLength - 1; i++) {
+      resultDigits[i] = digitSub(0, borrow, &borrow);
+    }
 
-  // Process all digits except the MSD.
-  size_t xLength = x->digitLength();
-  Digit borrow = 0;
-  // Take digits from `x` until its length is exhausted.
-  for (size_t i = 0; i < std::min(resultLength - 1, xLength); i++) {
-    Digit newBorrow = 0;
-    Digit difference = digitSub(0, x->digit(i), &newBorrow);
-    difference = digitSub(difference, borrow, &newBorrow);
-    result->setDigit(i, difference);
-    borrow = newBorrow;
+    // The MSD might contain extra bits that we don't want.
+    Digit xMSD = resultLength <= xLength ? xDigits[resultLength - 1] : 0;
+    Digit resultMSD;
+    if (bits % DigitBits == 0) {
+      resultMSD = digitSub3(0, xMSD, borrow, &borrow);
+    } else {
+      size_t drop = DigitBits - (bits % DigitBits);
+      xMSD = (xMSD << drop) >> drop;
+      Digit minuendMSD = Digit(1) << (DigitBits - drop);
+      resultMSD = digitSub3(minuendMSD, xMSD, borrow, &borrow);
+      MOZ_ASSERT(borrow == 0, "result < 2^bits");
+      // If all subtracted bits were zero, we have to get rid of the
+      // materialized minuendMSD again.
+      resultMSD &= (minuendMSD - 1);
+    }
+    resultDigits[resultLength - 1] = resultMSD;
   }
-  // Then simulate leading zeroes in `x` as needed.
-  for (size_t i = xLength; i < resultLength - 1; i++) {
-    Digit newBorrow = 0;
-    Digit difference = digitSub(0, borrow, &newBorrow);
-    result->setDigit(i, difference);
-    borrow = newBorrow;
-  }
-
-  // The MSD might contain extra bits that we don't want.
-  Digit xMSD = resultLength <= xLength ? x->digit(resultLength - 1) : 0;
-  Digit resultMSD;
-  if (bits % DigitBits == 0) {
-    Digit newBorrow = 0;
-    resultMSD = digitSub(0, xMSD, &newBorrow);
-    resultMSD = digitSub(resultMSD, borrow, &newBorrow);
-  } else {
-    size_t drop = DigitBits - (bits % DigitBits);
-    xMSD = (xMSD << drop) >> drop;
-    Digit minuendMSD = Digit(1) << (DigitBits - drop);
-    Digit newBorrow = 0;
-    resultMSD = digitSub(minuendMSD, xMSD, &newBorrow);
-    resultMSD = digitSub(resultMSD, borrow, &newBorrow);
-    MOZ_ASSERT(newBorrow == 0, "result < 2^bits");
-    // If all subtracted bits were zero, we have to get rid of the
-    // materialized minuendMSD again.
-    resultMSD &= (minuendMSD - 1);
-  }
-  result->setDigit(resultLength - 1, resultMSD);
 
   return destructivelyTrimHighZeroDigits(cx, result);
 }
@@ -2863,42 +3253,50 @@ BigInt* BigInt::asUintN(JSContext* cx, HandleBigInt x, uint64_t bits) {
     return x;
   }
 
-  Digit msd = x->digit(x->digitLength() - 1);
-  size_t msdBits = DigitBits - DigitLeadingZeroes(msd);
-  size_t bitLength = msdBits + (x->digitLength() - 1) * DigitBits;
+  size_t length;
+  Digit highDigitMask, mask;
+  {
+    auto xDigits = x->digits();
+    Digit msd = xDigits[xDigits.size() - 1];
+    size_t msdBits = DigitBits - std::countl_zero(msd);
+    size_t bitLength = msdBits + (xDigits.size() - 1) * DigitBits;
 
-  if (bits >= bitLength) {
-    return x;
-  }
-
-  size_t length = CeilDiv(bits, DigitBits);
-  MOZ_ASSERT(length >= 2, "single-digit cases should be handled above");
-  MOZ_ASSERT(length <= x->digitLength());
-
-  // Eagerly trim high zero digits.
-  const size_t highDigitBits = ((bits - 1) % DigitBits) + 1;
-  const Digit highDigitMask = Digit(-1) >> (DigitBits - highDigitBits);
-  Digit mask = highDigitMask;
-  while (length > 0) {
-    if (x->digit(length - 1) & mask) {
-      break;
+    if (bits >= bitLength) {
+      return x;
     }
 
-    mask = Digit(-1);
-    length--;
+    length = CeilDiv(bits, DigitBits);
+    MOZ_ASSERT(length >= 2, "single-digit cases should be handled above");
+    MOZ_ASSERT(length <= xDigits.size());
+
+    // Eagerly trim high zero digits.
+    const size_t highDigitBits = ((bits - 1) % DigitBits) + 1;
+    highDigitMask = Digit(-1) >> (DigitBits - highDigitBits);
+    mask = highDigitMask;
+    while (length > 0) {
+      if (xDigits[length - 1] & mask) {
+        break;
+      }
+
+      mask = Digit(-1);
+      length--;
+    }
   }
 
   const bool isNegative = false;
   BigInt* res = createUninitialized(cx, length, isNegative);
-  if (res == nullptr) {
+  if (!res) {
     return nullptr;
   }
 
+  MOZ_ASSERT_IF(length == 0, res->isZero());
+
+  auto xDigits = x->digits();
+  auto resDigits = res->digits();
   while (length-- > 0) {
-    res->setDigit(length, x->digit(length) & mask);
+    resDigits[length] = xDigits[length] & mask;
     mask = Digit(-1);
   }
-  MOZ_ASSERT_IF(length == 0, res->isZero());
 
   return res;
 }
@@ -2924,17 +3322,22 @@ BigInt* BigInt::asIntN(JSContext* cx, HandleBigInt x, uint64_t bits) {
     return x;
   }
 
-  Digit msd = x->digit(x->digitLength() - 1);
-  size_t msdBits = DigitBits - DigitLeadingZeroes(msd);
-  size_t bitLength = msdBits + (x->digitLength() - 1) * DigitBits;
+  Digit signBit;
+  size_t bitLength;
+  {
+    auto xDigits = x->digits();
+    Digit msd = xDigits[xDigits.size() - 1];
+    size_t msdBits = DigitBits - std::countl_zero(msd);
+    bitLength = msdBits + (xDigits.size() - 1) * DigitBits;
 
-  if (bits > bitLength) {
-    return x;
-  }
+    if (bits > bitLength) {
+      return x;
+    }
 
-  Digit signBit = Digit(1) << ((bits - 1) % DigitBits);
-  if (bits == bitLength && msd < signBit) {
-    return x;
+    signBit = Digit(1) << ((bits - 1) % DigitBits);
+    if (bits == bitLength && msd < signBit) {
+      return x;
+    }
   }
 
   // All the cases above were the trivial cases: truncating zero, or to zero
@@ -2955,7 +3358,7 @@ BigInt* BigInt::asIntN(JSContext* cx, HandleBigInt x, uint64_t bits) {
                "nonzero bits implies nonzero digit length which implies "
                "nonzero overall");
 
-    if ((mod->digit(mod->digitLength() - 1) & signBit) != 0) {
+    if ((mod->individualDigit(mod->digitLength() - 1) & signBit) != 0) {
       bool resultNegative = true;
       return truncateAndSubFromPowerOfTwo(cx, mod, bits, resultNegative);
     }
@@ -3281,9 +3684,10 @@ double BigInt::numberValue(const BigInt* x) {
     }
   }
 
-  size_t length = x->digitLength();
-  Digit msd = x->digit(length - 1);
-  uint8_t msdLeadingZeroes = DigitLeadingZeroes(msd);
+  auto xDigits = x->digits();
+  size_t length = xDigits.size();
+  Digit msd = xDigits[length - 1];
+  uint8_t msdLeadingZeroes = uint8_t(std::countl_zero(msd));
 
   // `2**ExponentBias` is the largest power of two in a finite IEEE-754
   // double.  If this bigint has a greater power of two, it'll round to
@@ -3347,7 +3751,7 @@ double BigInt::numberValue(const BigInt* x) {
                "single-Digit numbers with this few bits should have been "
                "handled by the fast-path above");
 
-    Digit second = x->digit(length - 2);
+    Digit second = xDigits[length - 2];
     if (DigitBits == 64) {
       shiftedMantissa |= second >> msdIncludedBits;
 
@@ -3402,7 +3806,7 @@ double BigInt::numberValue(const BigInt* x) {
                    "MaxIntegralPrecisionDouble optimization above will have "
                    "handled two-digit cases");
 
-        Digit third = x->digit(length - 3);
+        Digit third = xDigits[length - 3];
         shiftedMantissa |= uint64_t(third) >> msdIncludedBits;
 
         digitContainingExtraBit = length - 3;
@@ -3450,7 +3854,7 @@ double BigInt::numberValue(const BigInt* x) {
       shouldRoundUp = bitsBeneathExtraBitInDigitContainingExtraBit != 0;
       if (!shouldRoundUp) {
         while (digitContainingExtraBit-- > 0) {
-          if (x->digit(digitContainingExtraBit) != 0) {
+          if (xDigits[digitContainingExtraBit] != 0) {
             shouldRoundUp = true;
             break;
           }
@@ -3507,8 +3911,10 @@ bool BigInt::equal(const BigInt* lhs, const BigInt* rhs) {
   if (lhs->isNegative() != rhs->isNegative()) {
     return false;
   }
-  for (size_t i = 0; i < lhs->digitLength(); i++) {
-    if (lhs->digit(i) != rhs->digit(i)) {
+  auto lhsDigits = lhs->digits();
+  auto rhsDigits = rhs->digits();
+  for (size_t i = 0; i < lhsDigits.size(); i++) {
+    if (lhsDigits[i] != rhsDigits[i]) {
       return false;
     }
   }
@@ -3554,11 +3960,12 @@ int8_t BigInt::compare(const BigInt* x, double y) {
     return xNegative ? LessThan : GreaterThan;
   }
 
-  size_t xLength = x->digitLength();
+  auto xDigits = x->digits();
+  size_t xLength = xDigits.size();
   MOZ_ASSERT(xLength > 0);
 
-  Digit xMSD = x->digit(xLength - 1);
-  const int shift = DigitLeadingZeroes(xMSD);
+  Digit xMSD = xDigits[xLength - 1];
+  const int shift = std::countl_zero(xMSD);
   int xBitLength = xLength * DigitBits - shift;
 
   // Differing bit-length makes for a simple comparison.
@@ -3606,12 +4013,12 @@ int8_t BigInt::compare(const BigInt* x, double y) {
                "If there are more bits to fill, there should be "
                "more digits to fill them from");
 
-    Digit second = x->digit(--xLength);
+    Digit second = xDigits[--xLength];
     if (DigitBits == 32) {
       xBitsFilled += 32;
       xHigh64Bits |= uint64_t(second) << (64 - xBitsFilled);
       if (xBitsFilled < 64 && xLength >= 1) {
-        Digit third = x->digit(--xLength);
+        Digit third = xDigits[--xLength];
         const uint8_t neededBits = 64 - xBitsFilled;
         xHigh64Bits |= uint64_t(third) >> (DigitBits - neededBits);
         xHasNonZeroLeftoverBits = (third << neededBits) != 0;
@@ -3638,7 +4045,7 @@ int8_t BigInt::compare(const BigInt* x, double y) {
     return xNegative ? LessThan : GreaterThan;
   }
   while (xLength != 0) {
-    if (x->digit(--xLength) != 0) {
+    if (xDigits[--xLength] != 0) {
       return xNegative ? LessThan : GreaterThan;
     }
   }
@@ -3655,48 +4062,11 @@ bool BigInt::equal(const BigInt* lhs, double rhs) {
 
 JS::Result<bool> BigInt::equal(JSContext* cx, Handle<BigInt*> lhs,
                                HandleString rhs) {
-  BigInt* rhsBigInt;
-  MOZ_TRY_VAR(rhsBigInt, StringToBigInt(cx, rhs));
+  BigInt* rhsBigInt = MOZ_TRY(StringToBigInt(cx, rhs));
   if (!rhsBigInt) {
     return false;
   }
   return equal(lhs, rhsBigInt);
-}
-
-// BigInt proposal section 3.2.5
-JS::Result<bool> BigInt::looselyEqual(JSContext* cx, HandleBigInt lhs,
-                                      HandleValue rhs) {
-  // Step 1.
-  if (rhs.isBigInt()) {
-    return equal(lhs, rhs.toBigInt());
-  }
-
-  // Steps 2-5 (not applicable).
-
-  // Steps 6-7.
-  if (rhs.isString()) {
-    RootedString rhsString(cx, rhs.toString());
-    return equal(cx, lhs, rhsString);
-  }
-
-  // Steps 8-9 (not applicable).
-
-  // Steps 10-11.
-  if (rhs.isObject()) {
-    RootedValue rhsPrimitive(cx, rhs);
-    if (!ToPrimitive(cx, &rhsPrimitive)) {
-      return cx->alreadyReportedError();
-    }
-    return looselyEqual(cx, lhs, rhsPrimitive);
-  }
-
-  // Step 12.
-  if (rhs.isNumber()) {
-    return equal(lhs, rhs.toNumber());
-  }
-
-  // Step 13.
-  return false;
 }
 
 // BigInt proposal section 1.1.12. BigInt::lessThan ( x, y )
@@ -3782,11 +4152,11 @@ JSLinearString* BigInt::toString(JSContext* cx, HandleBigInt x, uint8_t radix) {
   }
 
   if (x->digitLength() == 1) {
-    return toStringSingleDigit<allowGC>(cx, x->digit(0), x->isNegative(),
-                                        radix);
+    return toStringSingleDigit<allowGC>(cx, x->individualDigit(0),
+                                        x->isNegative(), radix);
   }
 
-  if (mozilla::IsPowerOfTwo(radix)) {
+  if (std::has_single_bit(radix)) {
     return toStringBasePowerOfTwo<allowGC>(cx, x, radix);
   }
 
@@ -4006,15 +4376,16 @@ void BigInt::dumpLiteral(js::GenericPrinter& out) const {
     out.putChar('-');
   }
 
-  if (digitLength() == 0) {
+  auto thisDigits = digits();
+  if (thisDigits.size() == 0) {
     out.put("0");
   } else if (digitLength() == 1) {
-    uint64_t d = digit(0);
+    uint64_t d = individualDigit(0);
     out.printf("%" PRIu64, d);
   } else {
     out.put("0x");
-    for (size_t i = 0; i < digitLength(); i++) {
-      uint64_t d = digit(digitLength() - i - 1);
+    for (size_t i = 0; i < thisDigits.size(); i++) {
+      uint64_t d = thisDigits[thisDigits.size() - i - 1];
       if (sizeof(Digit) == 4) {
         out.printf("%.8" PRIX32, uint32_t(d));
       } else {
@@ -4033,9 +4404,9 @@ JS::ubi::Node::Size JS::ubi::Concrete<BigInt>::size(
   size_t size = sizeof(JS::BigInt);
   if (IsInsideNursery(&bi)) {
     size += Nursery::nurseryCellHeaderSize();
-    size += bi.sizeOfExcludingThisInNursery(mallocSizeOf);
+    size += bi.sizeOfExcludingThisInNursery();
   } else {
-    size += bi.sizeOfExcludingThis(mallocSizeOf);
+    size += bi.sizeOfExcludingThis();
   }
   return size;
 }

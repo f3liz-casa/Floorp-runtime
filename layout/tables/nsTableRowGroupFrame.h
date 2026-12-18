@@ -1,11 +1,10 @@
-/* -*- Mode: C++; tab-width: 2; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
-#ifndef nsTableRowGroupFrame_h__
-#define nsTableRowGroupFrame_h__
+#ifndef nsTableRowGroupFrame_h_
+#define nsTableRowGroupFrame_h_
 
-#include "mozilla/Attributes.h"
+#include "mozilla/FunctionRef.h"
 #include "mozilla/WritingModes.h"
 #include "nsAtom.h"
 #include "nsContainerFrame.h"
@@ -189,7 +188,8 @@ class nsTableRowGroupFrame final : public nsContainerFrame,
    *                       frame and the index is at least aStartLine.
    *                       -1 if the frame cannot be found.
    */
-  int32_t FindLineContaining(nsIFrame* aFrame, int32_t aStartLine = 0) final;
+  int32_t FindLineContaining(const nsIFrame* aFrame,
+                             int32_t aStartLine = 0) final;
 
   /** Find the orginating cell frame on a row that is the nearest to the
    * inline-dir coordinate of aPos.
@@ -280,6 +280,18 @@ class nsTableRowGroupFrame final : public nsContainerFrame,
                                bool aRebuildDisplayItems = true) override;
   void InvalidateFrameForRemoval() override { InvalidateFrameSubtree(); }
 
+  /**
+   * Reflow the content of cells whose content is orthogonal to the table, if
+   * it was laid out for a different size than the cell now has (e.g. because
+   * the cell spans several rows, or the rows were stretched).
+   * @param aGetReflowInput returns this row group's ReflowInput; it is only
+   *        called if a cell actually needs to be reflowed.
+   * @return whether any cell was reflowed
+   */
+  bool ReflowOrthogonalCells(
+      nsPresContext* aPresContext,
+      mozilla::FunctionRef<const ReflowInput*()> aGetReflowInput);
+
  protected:
   explicit nsTableRowGroupFrame(ComputedStyle* aStyle,
                                 nsPresContext* aPresContext);
@@ -317,7 +329,7 @@ class nsTableRowGroupFrame final : public nsContainerFrame,
 
   void SplitRowGroup(nsPresContext* aPresContext, ReflowOutput& aDesiredSize,
                      const ReflowInput& aReflowInput, nsTableFrame* aTableFrame,
-                     nsReflowStatus& aStatus, bool aRowForcedPageBreak);
+                     nsReflowStatus& aStatus);
 
   void SplitSpanningCells(nsPresContext* aPresContext,
                           const ReflowInput& aReflowInput,
@@ -336,8 +348,6 @@ class nsTableRowGroupFrame final : public nsContainerFrame,
   nsTableRowFrame* CreateContinuingRowFrame(nsIFrame* aRowFrame);
 
   bool IsSimpleRowFrame(nsTableFrame* aTableFrame, nsTableRowFrame* aRowFrame);
-
-  void GetNextRowSibling(nsIFrame** aRowFrame);
 
   void UndoContinuedRow(nsPresContext* aPresContext, nsTableRowFrame* aRow);
 

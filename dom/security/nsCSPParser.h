@@ -1,11 +1,9 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#ifndef nsCSPParser_h___
-#define nsCSPParser_h___
+#ifndef nsCSPParser_h_
+#define nsCSPParser_h_
 
 #include "PolicyTokenizer.h"
 #include "mozilla/UniquePtr.h"
@@ -42,7 +40,7 @@ const char16_t ATSYMBOL     = '@';
 class nsCSPParser {
  public:
   /**
-   * The CSP parser only has one publicly accessible function, which is
+   * The CSP parser only has one main publicly accessible function, which is
    * parseContentSecurityPolicy. Internally the input string is separated into
    * string tokens and policy() is called, which starts parsing the policy. The
    * parser calls one function after the other according the the source-list
@@ -56,6 +54,20 @@ class nsCSPParser {
                                                  nsCSPContext* aCSPContext,
                                                  bool aDeliveredViaMetaTag,
                                                  bool aSuppressLogMessages);
+
+  /**
+   * Parses a single source expression outside of a CSP policy.
+   * We currently parse PermissionsPolicy source-expression
+   * using the same parser as CSP, that's why we need this
+   */
+  static mozilla::UniquePtr<nsCSPBaseSrc> parseSingleSourceExpression(
+      const nsAString& aSourceExpression, nsIPrincipal* aPrincipal);
+
+  /**
+   * Check if given string is valid base64 as per CSP spec.
+   * https://w3c.github.io/webappsec-csp/#grammardef-base64-value
+   */
+  static bool isValidBase64Value(const nsAString& aValue);
 
  private:
   nsCSPParser(policyTokens& aTokens, nsIURI* aSelfURI,
@@ -78,11 +90,13 @@ class nsCSPParser {
   void handleTrustedTypesDirective(nsCSPDirective* aDir);
   void sourceList(nsTArray<nsCSPBaseSrc*>& outSrcs);
   nsCSPBaseSrc* sourceExpression();
+  nsCSPBaseSrc* schemeOrHostSource();
   nsCSPSchemeSrc* schemeSource();
   nsCSPHostSrc* hostSource();
   nsCSPBaseSrc* keywordSource();
   nsCSPNonceSrc* nonceSource();
   nsCSPHashSrc* hashSource();
+  nsCSPUrlHashSrc* urlHashSource();
   nsCSPHostSrc* host();
   bool hostChar();
   bool schemeChar();
@@ -195,6 +209,7 @@ class nsCSPParser {
   // helpers to allow invalidation of srcs within script-src and style-src
   // if either 'strict-dynamic' or at least a hash or nonce is present.
   bool mHasHashOrNonce;    // false, if no hash or nonce is defined
+  bool mHasUrlHash;        // false, if no url-hash-source is defined
   bool mHasAnyUnsafeEval;  // false, if no (wasm-)unsafe-eval keyword is used.
   bool mStrictDynamic;     // false, if 'strict-dynamic' is not defined
   nsCSPKeywordSrc* mUnsafeInlineKeywordSrc;  // null, otherwise invlidate()
@@ -216,6 +231,10 @@ class nsCSPParser {
   // the frame-ancestors directive.
   bool mParsingFrameAncestorsDir;
 
+  // Permissions Policy ignores URL paths, unlike CSP.
+  // This flag should not be set for CSP.
+  bool mOriginOnly;
+
   policyTokens mTokens;
   nsIURI* mSelfURI;
   nsCSPPolicy* mPolicy;
@@ -224,4 +243,4 @@ class nsCSPParser {
   bool mSuppressLogMessages;
 };
 
-#endif /* nsCSPParser_h___ */
+#endif /* nsCSPParser_h_ */

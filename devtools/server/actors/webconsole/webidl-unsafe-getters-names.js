@@ -8,13 +8,18 @@
 
 module.exports = [
   "InstallTrigger",
-  "farthestViewportElement",
+  "containerName",
+  "containerQuery",
+  "hand",
+  "hapticActuators",
   "mozInputSource",
+  "mozOrientation",
   "mozPressure",
-  "nearestViewportElement",
   "onmouseenter",
   "onmouseleave",
   "onmozfullscreenchange",
   "onmozfullscreenerror",
+  "onmozorientationchange",
   "onreadystatechange",
+  "pose",
 ];

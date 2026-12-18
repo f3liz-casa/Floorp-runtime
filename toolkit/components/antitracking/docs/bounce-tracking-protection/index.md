@@ -20,8 +20,8 @@ Mozilla also has a [specification position on Bounce Tracking Mitigations](https
 
 BTP detects bounce trackers by looking at navigation timing. It establishes the
 concept of an extended navigation which can encompass a chain of short-lived
-redirects. These short-lived redirects are commonly used by bounce trackers. If
-a site accesses cookies or storage in such a short-lived redirect it gets added
+redirects. These short-lived redirects are commonly used by bounce trackers. Any
+site that appears as an intermediary in such a short-lived redirect gets added
 to a classification list. Classified bounce trackers have their cookies, site
 data and cache purged periodically. In order to avoid false positives and
 purging data that may be important for users, sites which the user directly
@@ -35,6 +35,101 @@ for a more detailed (albeit chromium-oriented) description of the feature and ho
     TODO: This section should be extended to describe the behavior and rely less on the chromium explainer.
     It should also talk about potential deviations from the spec.
 -->
+
+### Deviations from the spec
+
+#### Initial host of an extended navigation
+
+The spec's *process navigation start* algorithm derives the extended
+navigation's initial host from the navigation's source document. Because the
+initial host is exempt from classification, that lets a cross-site iframe which
+navigates the top level nominate itself as the initial host and escape being
+classified for its own bounce
+([Bug 2060310](https://bugzilla.mozilla.org/show_bug.cgi?id=2060310)).
+
+Gecko instead uses the site the extended navigation is leaving: the site of the most
+recent non-initial document committed in the context being navigated. A context which
+has never committed a document of its own is one the navigation opened
+(`window.open`, `target="_blank"`), so the opener's top level document is used
+instead. Both signals are read at commit time, so a navigation which starts before
+the current document has finished loading still attributes that document.
+
+Reading the opener rather than the navigation's initiator is load bearing. A context
+opened by a cross-site frame holds an initial `about:blank` whose principal is
+inherited from that frame, and the initiator can resolve back into the opened context
+itself, so either would let the frame name itself again through an empty popup.
+
+Because the derivation does not depend on the navigation having an initiator at all,
+a navigation started by the browser rather than by content — address bar, bookmark,
+session restore — also exempts the site it is leaving. This matches how the spec
+attributes user activation, which already uses the top level traversable's active
+document.
+
+#### Bounce candidate of a navigation without user activation
+
+For a navigation without transient activation, *process navigation start* adds
+the host of the navigation's initiator origin to the bounce set. For an ordinary
+client redirect the initiator is the document being navigated away from, but it
+can also sit outside the context being navigated: a script in another tab, or a
+cross-site frame allowed to navigate the top level without a gesture (e.g.
+`sandbox="allow-top-navigation"`). Such an initiator was credited with a bounce
+it never performed and could be classified and purged for it
+([Bug 2061167](https://bugzilla.mozilla.org/show_bug.cgi?id=2061167)).
+
+Gecko instead adds the site of the document currently committed in the context
+being navigated, the same site the initial host derivation above starts from. It
+deliberately does not fall back to the opener for a context which has nothing
+committed yet, since that would name the initiating tab again; such a navigation
+adds no candidate. A frame initiated top level navigation is therefore credited
+to the page hosting the frame, which is the site actually being left.
+
+#### Extended navigations across containers
+
+The spec keeps one bounce tracking record per top level traversable, and state is
+keyed by the traversable's storage partition. With per-site container association
+(`privacy.containers.switchDuringNavigation.enabled`), a top level navigation, or
+one of its redirects, to a site bound to a container switches the load into that
+container and retargets it into a new tab. Later hops which are bound to nothing
+stay in that container. A single extended navigation can therefore run in two
+tabs and two containers, which the spec has no notion of.
+
+Gecko handles this as follows:
+
+- The record follows the load. When the retargeted load is about to commit in
+  the new tab, `BounceTrackingState::OnLoadRetargeted` moves the record from
+  the tab the load started in to the new tab, and restarts its pending client
+  bounce timer there. The destination becomes the final host as usual. The tab
+  left behind holds no record, so closing it, as happens for a blank tab which
+  only existed for the load, classifies nothing. The move is skipped if that tab
+  has started another navigation meanwhile.
+- Every site of the record is a `BounceTrackingSite`: the site together with
+  the `OriginAttributes` it ran in. For a server side hop those are the ones of
+  its redirect, for a client side hop the ones of the tab being left. A bounce
+  is classified, exempted by user activation and purged in that container only.
+- The initial and final host are exempt only in the container their document
+  ran in. Having been on a site in one container does not exempt that site's
+  bounces in another, which would otherwise let a tracker collect state in a
+  container the user never visited it in.
+- User activation recorded during the navigation does not move with the record,
+  so it cannot feed the storage access heuristic of another container.
+
+#### Comparison with Chromium
+
+Chromium's implementation starts a redirect chain the same way. In
+[`btm_bounce_detector.cc`](https://source.chromium.org/chromium/chromium/src/+/main:content/browser/btm/btm_bounce_detector.cc),
+`BtmBounceDetector::DidStartNavigation` takes the chain start from the tab's last
+committed URL and only consults the navigation's initiator when the tab has nothing
+committed. `BtmServiceImpl::HandleRedirects` in
+[`btm_service_impl.cc`](https://source.chromium.org/chromium/chromium/src/+/main:content/browser/btm/btm_service_impl.cc)
+then skips a redirector whose site equals the chain's initial or final site, which is
+what `RecordStatefulBounces` does with the initial and final host. A client redirect
+is likewise recorded with the tab's last committed URL as the redirector, never the
+navigation's initiator, and only once the tab has committed something.
+
+Gecko is stricter in one case. Chromium's fallback is the initiator's origin as-is,
+so for a context opened by a cross-site frame it resolves to the frame's own site and
+the frame can still name itself. Gecko resolves the opener to its top level document
+instead.
 
 ## Gecko Implementation
 
@@ -52,41 +147,59 @@ classDiagram
     class BounceTrackingProtection {
         - mBounceTrackingPurgeTimer: nsITimer
         - mStorage: BounceTrackingProtectionStorage
-        - mStorageObserver: BounceTrackingStorageObserver
     }
 
     note for BounceTrackingProtection "Singleton class to manage the feature."
 
-    class BounceTrackingProtectionStorage {
-        - mStateGlobal : nsTHashMap&lt;OriginAttributesHashKey, RefPtr&lt;BounceTrackingStateGlobal&gt;&gt;
-        - mDatabaseFile : nsCOMPtr&lt;nsIFile&gt;
+    class BounceTrackingAllowList {
+        <!-- [...] -->
+    }
+
+    class nsIBTPExceptionList {
+        <!-- Bug 1930704: Empty classes lead to build errors. Adding a comment inside the class fixes the issue -->
+        <!-- [...] -->
     }
 
     class BounceTrackingStateGlobal {
         - mUserActivation: nsTHashMap&lt;nsCStringHashKey, PRTime&gt;
-        - mBounceTrackers: nsTHashMap&lt;nsCStringHashKey, PRTime&gt;
+        - mBounceTrackers: nsTHashMap&lt;nsCStringHashKey, BounceTrackerCandidate&gt;
+        - mRecentPurges: nsTHashMap&lt;nsCStringHashKey, nsTArray&lt;RefPtr&lt;BounceTrackingPurgeEntry&gt;&gt;&gt;
         - mOriginAttributes: OriginAttributes
     }
 
     note for BounceTrackingStateGlobal "Manages the global maps for bounce tracker candidates
                                         and user activation for a specific OriginAttributes dict."
 
-    class BounceTrackingStorageObserver {
-        <!-- [...] -->
+    class BounceTrackingProtectionStorage {
+        - mStateGlobal : nsTHashMap&lt;OriginAttributesHashKey, RefPtr&lt;BounceTrackingStateGlobal&gt;&gt;
+        - mDatabaseFile : nsCOMPtr&lt;nsIFile&gt;
     }
 
-    note for BounceTrackingStorageObserver "Listens to cookie/storage access
-                                            and notifies BounceTrackingState"
+
+    class BounceTrackingPurgeEntry {
+        - mSite: BounceTrackingSite
+        - mChainRecord: BounceTrackingRecord
+    }
+
+    note for BounceTrackingPurgeEntry "Purge log entry, keeps the bounce chain
+                                       which got the site classified."
 
     class BounceTrackingRecord {
-        - mInitialHost: nsAutoCString
-        - mBounceHosts: nsTHashSet&lt;nsCStringHashKey&gt;
-        - mFinalHost: nsAutoCString
-        - mStorageAccessHosts: nsTHashSet&lt;nsCStringHashKey&gt;
+        - mInitialSite: BounceTrackingSite
+        - mBounceSites: nsTHashSet&lt;BounceTrackingSiteHashKey&gt;
+        - mFinalSite: BounceTrackingSite
     }
 
     note for BounceTrackingRecord "Encapsulates the per-tab navigation state
                                    during an extended navigation."
+
+    class BounceTrackingSite {
+        - mSiteHost: nsCString
+        - mOriginAttributes: OriginAttributes
+    }
+
+    note for BounceTrackingSite "A site together with the storage partition it
+                                 ran in, or the null site for untracked documents."
 
     class BounceTrackingState {
         - mBounceTrackingProtection: BounceTrackingProtection
@@ -100,14 +213,6 @@ classDiagram
         - mBounceTrackingState: BounceTrackingState
     }
 
-    class nsIBTPExceptionList {
-        <!-- Bug 1930704: Empty classes lead to build errors. Adding a comment inside the class fixes the issue -->
-        <!-- [...] -->
-    }
-
-    class BounceTrackingAllowList {
-        <!-- [...] -->
-    }
 
     class DocumentLoadListener{
         <!-- [...] -->
@@ -117,11 +222,12 @@ classDiagram
                                          and therefore a BounceTrackingState"
 
     BounceTrackingProtection *-- BounceTrackingProtectionStorage
-    BounceTrackingProtection *-- BounceTrackingStorageObserver
     BounceTrackingState --o BounceTrackingProtection
     BounceTrackingState --> BounceTrackingProtection : RecordStatefulBounces() on extended nav end
     BounceTrackingState *-- BounceTrackingRecord
-    BounceTrackingStorageObserver --> BounceTrackingState : Storage access signals
+    BounceTrackingRecord *-- BounceTrackingSite
+    BounceTrackingPurgeEntry *-- BounceTrackingSite
+    BounceTrackingStateGlobal *-- BounceTrackingPurgeEntry
     BrowsingContextWebProgress *-- BounceTrackingState
     BounceTrackingStateGlobal --* BounceTrackingProtectionStorage
     BounceTrackingStateGlobal --> BounceTrackingProtectionStorage : Persists state changes in storage.
@@ -131,7 +237,7 @@ classDiagram
     BounceTrackingAllowList --* BounceTrackingProtection
     BounceTrackingAllowList --> BounceTrackingProtection :  Site host purge exceptions from PermissionManager.
     BrowsingContextWebProgress --> BounceTrackingState : Navigation signals
-    DocumentLoadListener --> BounceTrackingState : Navigation signals
+    DocumentLoadListener --> BounceTrackingState : Navigation signals, OnLoadRetargeted()
 ```
 
 ## Preferences
@@ -146,14 +252,9 @@ fully disabled and `1` is fully enabled. See
 [nsIBounceTrackingProtection.idl](https://searchfox.org/mozilla-central/rev/ec342a3d481d9ac3324d1041e05eefa6b61392d2/toolkit/components/antitracking/bouncetrackingprotection/nsIBounceTrackingProtection.idl#10-42)
 for a full list of options.
 
-When classifying sites, BTP also looks at whether the site accessed cookies or
-storage in the redirect. Whether cookies or storage access is considered is
-controlled by the `privacy.bounceTrackingProtection.requireStatefulBounces`
-pref.
-
 # Nimbus Integration
 A subset of the BTP prefs can be controlled via Nimbus. See definition here:
-[FeatureManifest.yaml](https://searchfox.org/mozilla-central/source/toolkit/components/nimbus/FeatureManifest.yaml#:~:text=bounceTrackingProtection).
+[FeatureManifest.yaml](https://searchfox.org/firefox-main/source/toolkit/components/nimbus/FeatureManifest.yaml#:~:text=bounceTrackingProtection).
 
 ## Logging
 
@@ -186,7 +287,7 @@ The snippets in the following section need to be executed in the [Browser
 Toolbox]. Note that while the toolbox looks like the regular devtools it's a
 special console used to debug Firefox itself rather than websites.
 
-[Browser Toolbox]: /devtools-user/browser_toolbox/index.rst
+[Browser Toolbox]: /devtools-user/browser_toolbox/index.md
 
 ### Print the list of classified bounce trackers
 

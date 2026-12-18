@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -23,10 +21,11 @@ class ClientManagerParent final : public PClientManagerParent {
   void ActorDestroy(ActorDestroyReason aReason) override;
 
   already_AddRefed<PClientHandleParent> AllocPClientHandleParent(
-      const IPCClientInfo& aClientInfo) override;
+      Tainted<IPCClientInfo>& aClientInfo) override;
 
   mozilla::ipc::IPCResult RecvPClientHandleConstructor(
-      PClientHandleParent* aActor, const IPCClientInfo& aClientInfo) override;
+      PClientHandleParent* aActor,
+      Tainted<IPCClientInfo>&& aClientInfo) override;
 
   PClientManagerOpParent* AllocPClientManagerOpParent(
       const ClientOpConstructorArgs& aArgs) override;
@@ -50,10 +49,10 @@ class ClientManagerParent final : public PClientManagerParent {
       const ClientSourceConstructorArgs& aArgs) override;
 
   mozilla::ipc::IPCResult RecvExpectFutureClientSource(
-      const IPCClientInfo& aClientInfo) override;
+      Tainted<IPCClientInfo>&& aClientInfo) override;
 
   mozilla::ipc::IPCResult RecvForgetFutureClientSource(
-      const IPCClientInfo& aClientInfo) override;
+      Tainted<IPCClientInfo>&& aClientInfo) override;
 
  public:
   NS_INLINE_DECL_REFCOUNTING(ClientManagerParent, override)

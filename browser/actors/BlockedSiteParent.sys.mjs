@@ -1,21 +1,14 @@
-/* -*- indent-tabs-mode: nil; js-indent-level: 2 -*- */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-import { EscapablePageParent } from "resource://gre/actors/NetErrorParent.sys.mjs";
+import { EscapablePageParent } from "moz-src:///toolkit/actors/NetErrorParent.sys.mjs";
 
 let lazy = {};
 
 ChromeUtils.defineESModuleGetters(lazy, {
   SafeBrowsing: "resource://gre/modules/SafeBrowsing.sys.mjs",
   URILoadingHelper: "resource:///modules/URILoadingHelper.sys.mjs",
-});
-
-ChromeUtils.defineLazyGetter(lazy, "browserBundle", () => {
-  return Services.strings.createBundle(
-    "chrome://browser/locale/browser.properties"
-  );
 });
 
 class SafeBrowsingNotificationBox {
@@ -177,8 +170,11 @@ export class BlockedSiteParent extends EscapablePageParent {
     // site, so that they don't lose track after, e.g., tab switching.
     // We can't use browser.contentPrincipal which is principal of about:blocked
     // Create one from uri with current principal origin attributes
+
+    // Remove the query to avoid leaking sensitive data
+    let uri = browsingContext.currentURI.mutate().setQuery("").finalize();
     let principal = Services.scriptSecurityManager.createContentPrincipal(
-      Services.io.newURI(blockedInfo.uri),
+      uri,
       browsingContext.currentWindowGlobal.documentPrincipal.originAttributes
     );
     Services.perms.addFromPrincipal(
@@ -190,12 +186,7 @@ export class BlockedSiteParent extends EscapablePageParent {
 
     let buttons = [
       {
-        label: lazy.browserBundle.GetStringFromName(
-          "safebrowsing.getMeOutOfHereButton.label"
-        ),
-        accessKey: lazy.browserBundle.GetStringFromName(
-          "safebrowsing.getMeOutOfHereButton.accessKey"
-        ),
+        "l10n-id": "safebrowsing-get-me-out-of-here-button",
         callback: () => {
           let browser = browsingContext.top.embedderElement;
           this.leaveErrorPage(browser, /* Never go back */ false);
@@ -206,23 +197,16 @@ export class BlockedSiteParent extends EscapablePageParent {
     let title;
     let chromeWin = browsingContext.topChromeWindow;
     if (reason === "malware") {
-      let reportUrl = lazy.SafeBrowsing.getReportURL(
-        "MalwareMistake",
-        blockedInfo
-      );
-      title = lazy.browserBundle.GetStringFromName(
-        "safebrowsing.reportedAttackSite"
-      );
+      let reportUrl = lazy.SafeBrowsing.getReportURL("MalwareMistake", {
+        ...blockedInfo,
+        uri: uri.asciiSpec,
+      });
+      title = { "l10n-id": "safebrowsing-reported-attack-site-message" };
       // There's no button if we can not get report url, for example if the provider
       // of blockedInfo is not Google
       if (reportUrl) {
         buttons[1] = {
-          label: lazy.browserBundle.GetStringFromName(
-            "safebrowsing.notAnAttackButton.label"
-          ),
-          accessKey: lazy.browserBundle.GetStringFromName(
-            "safebrowsing.notAnAttackButton.accessKey"
-          ),
+          "l10n-id": "safebrowsing-not-an-attack-site-button",
           callback() {
             lazy.URILoadingHelper.openTrustedLinkIn(
               chromeWin,
@@ -233,23 +217,16 @@ export class BlockedSiteParent extends EscapablePageParent {
         };
       }
     } else if (reason === "phishing") {
-      let reportUrl = lazy.SafeBrowsing.getReportURL(
-        "PhishMistake",
-        blockedInfo
-      );
-      title = lazy.browserBundle.GetStringFromName(
-        "safebrowsing.deceptiveSite"
-      );
+      let reportUrl = lazy.SafeBrowsing.getReportURL("PhishMistake", {
+        ...blockedInfo,
+        uri: uri.asciiSpec,
+      });
+      title = { "l10n-id": "safebrowsing-deceptive-site-message" };
       // There's no button if we can not get report url, for example if the provider
       // of blockedInfo is not Google
       if (reportUrl) {
         buttons[1] = {
-          label: lazy.browserBundle.GetStringFromName(
-            "safebrowsing.notADeceptiveSiteButton.label"
-          ),
-          accessKey: lazy.browserBundle.GetStringFromName(
-            "safebrowsing.notADeceptiveSiteButton.accessKey"
-          ),
+          "l10n-id": "safebrowsing-not-a-deceptive-site-button",
           callback() {
             lazy.URILoadingHelper.openTrustedLinkIn(
               chromeWin,
@@ -260,15 +237,11 @@ export class BlockedSiteParent extends EscapablePageParent {
         };
       }
     } else if (reason === "unwanted") {
-      title = lazy.browserBundle.GetStringFromName(
-        "safebrowsing.reportedUnwantedSite"
-      );
+      title = { "l10n-id": "safebrowsing-reported-unwanted-site-message" };
       // There is no button for reporting errors since Google doesn't currently
       // provide a URL endpoint for these reports.
     } else if (reason === "harmful") {
-      title = lazy.browserBundle.GetStringFromName(
-        "safebrowsing.reportedHarmfulSite"
-      );
+      title = { "l10n-id": "safebrowsing-reported-harmful-site-message" };
       // There is no button for reporting errors since Google doesn't currently
       // provide a URL endpoint for these reports.
     }
@@ -282,16 +255,6 @@ export class BlockedSiteParent extends EscapablePageParent {
     );
 
     // Allow users to override and continue through to the site.
-    // Note that we have to use the passed URI info and can't just
-    // rely on the document URI, because the latter contains
-    // additional query parameters that should be stripped.
-    let triggeringPrincipal =
-      blockedInfo.triggeringPrincipal ||
-      Services.scriptSecurityManager.createNullPrincipal({});
-
-    browsingContext.fixupAndLoadURIString(blockedInfo.uri, {
-      triggeringPrincipal,
-      loadFlags: Ci.nsIWebNavigation.LOAD_FLAGS_BYPASS_CLASSIFIER,
-    });
+    browsingContext.reload(Ci.nsIWebNavigation.LOAD_FLAGS_BYPASS_CLASSIFIER);
   }
 }

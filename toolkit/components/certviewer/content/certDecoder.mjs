@@ -8,6 +8,7 @@ import {
   ECPublicKey,
   RSAPublicKey,
 } from "./vendor/pkijs.js";
+import { hexToIpv6Repr, b64ToPEM } from "./components/utils.mjs";
 
 const getTimeZone = () => {
   let timeZone = new Date().toString().match(/\(([A-Za-z\s].*)\)/);
@@ -22,8 +23,22 @@ const getTimeZone = () => {
   return timeZone;
 };
 
+const ML_DSA_PARAMETER_SETS = {
+  "2.16.840.1.101.3.4.3.17": "ML-DSA-44",
+  "2.16.840.1.101.3.4.3.18": "ML-DSA-65",
+  "2.16.840.1.101.3.4.3.19": "ML-DSA-87",
+};
+
 const getPublicKeyInfo = x509 => {
-  let publicKey = x509.subjectPublicKeyInfo.parsedKey;
+  let spki = x509.subjectPublicKeyInfo;
+  let mlDsaParameterSet = ML_DSA_PARAMETER_SETS[spki.algorithm.algorithmId];
+  if (mlDsaParameterSet) {
+    return {
+      kty: mlDsaParameterSet,
+      publicValue: hashify(spki.subjectPublicKey.valueBlock.valueHex),
+    };
+  }
+  let publicKey = spki.parsedKey;
   if (publicKey instanceof RSAPublicKey) {
     let modulusJSON = publicKey.modulus.toJSON();
     let modulusHex = modulusJSON.valueBlock.valueHex;
@@ -142,7 +157,8 @@ const getSubjectAltNames = (x509, criticalExtensions) => {
             strings.san[type],
             parseSubsidiary(san.altNames[index].value.typesAndValues).dn,
           ];
-        case 7: // ip address
+        case 7: {
+          // ip address
           let address = san.altNames[index].value.valueBlock.valueHex;
 
           if (address.length === 8) {
@@ -156,17 +172,10 @@ const getSubjectAltNames = (x509, criticalExtensions) => {
             ];
           } else if (address.length === 32) {
             // ipv6
-            return [
-              strings.san[type],
-              address
-                .toLowerCase()
-                .match(/.{1,4}/g)
-                .join(":")
-                .replace(/\b:?(?:0+:?){2,}/, "::"),
-            ];
+            return [strings.san[type], hexToIpv6Repr(address)];
           }
           return [strings.san[type], "Unknown IP address"];
-
+        }
         default:
           return [strings.san[type], san.altNames[index].value];
       }
@@ -440,11 +449,6 @@ const getMicrosoftCryptographicExtensions = (x509, criticalExtensions) => {
   );
 
   return msCrypto;
-};
-
-const b64ToPEM = string => {
-  let wrapped = string.match(/.{1,64}/g).join("\r\n");
-  return `-----BEGIN CERTIFICATE-----\r\n${wrapped}\r\n-----END CERTIFICATE-----\r\n`;
 };
 
 export const parse = async certificate => {
@@ -1134,6 +1138,7 @@ const strings = {
     "1.2.840.10045.4.3.2": "ECDSA with SHA-256",
     "1.2.840.10045.4.3.3": "ECDSA with SHA-384",
     "1.2.840.10045.4.3.4": "ECDSA with SHA-512",
+    ...ML_DSA_PARAMETER_SETS,
   },
 
   aia: {

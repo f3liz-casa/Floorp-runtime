@@ -9,17 +9,20 @@ ChromeUtils.defineESModuleGetters(lazy, {
   error: "chrome://remote/content/shared/webdriver/Errors.sys.mjs",
   getSeenNodesForBrowsingContext:
     "chrome://remote/content/shared/webdriver/Session.sys.mjs",
+  isPrivilegedContext:
+    "chrome://remote/content/shared/BrowsingContextUtils.sys.mjs",
   json: "chrome://remote/content/marionette/json.sys.mjs",
   Log: "chrome://remote/content/shared/Log.sys.mjs",
+  RemoteAgent: "chrome://remote/content/components/RemoteAgent.sys.mjs",
 });
 
 ChromeUtils.defineLazyGetter(lazy, "logger", () =>
   lazy.Log.get(lazy.Log.TYPES.MARIONETTE)
 );
 
-// Because Marionette supports a single session only we store its id
-// globally so that the parent actor can access it.
-let webDriverSessionId = null;
+// Because Marionette supports a single session only we store it globally
+// so that the parent actor can access it.
+let webDriverSession = null;
 
 export class MarionetteCommandsParent extends JSWindowActorParent {
   #deferredDialogOpened;
@@ -57,18 +60,23 @@ export class MarionetteCommandsParent extends JSWindowActorParent {
     });
   }
 
-  toBrowserWindowCoordinates(position, _context) {
-    return this.sendQuery(
+  async toBrowserWindowCoordinates(position, _context) {
+    const chromeWindow = this.manager.browsingContext.topChromeWindow;
+    const dpr = chromeWindow.devicePixelRatio;
+
+    const val = await this.sendQuery(
       "MarionetteCommandsParent:_toBrowserWindowCoordinates",
       {
         position,
       }
     );
+
+    return [val.x / dpr, val.y / dpr];
   }
 
   async sendQuery(name, serializedValue) {
     const seenNodes = lazy.getSeenNodesForBrowsingContext(
-      webDriverSessionId,
+      webDriverSession,
       this.manager.browsingContext
     );
 
@@ -159,8 +167,9 @@ export class MarionetteCommandsParent extends JSWindowActorParent {
 
   clickElement(webEl, capabilities) {
     return this.sendQuery("MarionetteCommandsParent:clickElement", {
+      accessibilityChecks: capabilities.get("moz:accessibilityChecks"),
       elem: webEl,
-      capabilities: capabilities.toJSON(),
+      webdriverClick: capabilities.get("moz:webdriverClick"),
     });
   }
 
@@ -168,14 +177,6 @@ export class MarionetteCommandsParent extends JSWindowActorParent {
     return this.sendQuery("MarionetteCommandsParent:executeScript", {
       script,
       args: lazy.json.mapFromNavigableIds(args),
-      opts,
-    });
-  }
-
-  findElement(strategy, selector, opts) {
-    return this.sendQuery("MarionetteCommandsParent:findElement", {
-      strategy,
-      selector,
       opts,
     });
   }
@@ -188,10 +189,35 @@ export class MarionetteCommandsParent extends JSWindowActorParent {
     });
   }
 
+  generateTestReport(messageBody, messageGroup) {
+    return this.sendQuery("MarionetteCommandsParent:generateTestReport", {
+      message: messageBody,
+      group: messageGroup,
+    });
+  }
+
   async getShadowRoot(webEl) {
     return this.sendQuery("MarionetteCommandsParent:getShadowRoot", {
       elem: webEl,
     });
+  }
+
+  async getAccessibilityPropertiesForAccessibilityNode(id) {
+    return this.sendQuery(
+      "MarionetteCommandsParent:getAccessibilityPropertiesForAccessibilityNode",
+      {
+        id,
+      }
+    );
+  }
+
+  async getAccessibilityPropertiesForElement(webEl) {
+    return this.sendQuery(
+      "MarionetteCommandsParent:getAccessibilityPropertiesForElement",
+      {
+        elem: webEl,
+      }
+    );
   }
 
   async getActiveElement() {
@@ -258,30 +284,32 @@ export class MarionetteCommandsParent extends JSWindowActorParent {
 
   async isElementDisplayed(webEl, capabilities) {
     return this.sendQuery("MarionetteCommandsParent:isElementDisplayed", {
-      capabilities: capabilities.toJSON(),
+      accessibilityChecks: capabilities.get("moz:accessibilityChecks"),
       elem: webEl,
     });
   }
 
   async isElementEnabled(webEl, capabilities) {
     return this.sendQuery("MarionetteCommandsParent:isElementEnabled", {
-      capabilities: capabilities.toJSON(),
+      accessibilityChecks: capabilities.get("moz:accessibilityChecks"),
       elem: webEl,
     });
   }
 
   async isElementSelected(webEl, capabilities) {
     return this.sendQuery("MarionetteCommandsParent:isElementSelected", {
-      capabilities: capabilities.toJSON(),
+      accessibilityChecks: capabilities.get("moz:accessibilityChecks"),
       elem: webEl,
     });
   }
 
   async sendKeysToElement(webEl, text, capabilities) {
     return this.sendQuery("MarionetteCommandsParent:sendKeysToElement", {
-      capabilities: capabilities.toJSON(),
+      accessibilityChecks: capabilities.get("moz:accessibilityChecks"),
       elem: webEl,
+      strictFileInteractability: capabilities.get("strictFileInteractability"),
       text,
+      webdriverClick: capabilities.get("moz:webdriverClick"),
     });
   }
 
@@ -306,7 +334,47 @@ export class MarionetteCommandsParent extends JSWindowActorParent {
     };
   }
 
-  async takeScreenshot(webEl, format, full, scroll) {
+  async takeScreenshot(webEl, format, full, scroll, readback = false) {
+    // Readback captures the whole content area (i.e. the whole viewport). So
+    // if the caller has requested a different area (e.g. an element or the full
+    // document), we behave as if the 'readback' param were 'false'. (Otherwise,
+    // our screenshot would silently crop to the visible content area.)
+    if (readback && (webEl || full)) {
+      lazy.logger.warn(
+        `Ignoring readback for ${webEl ? "an element" : "a full-document"} ` +
+          "screenshot; using drawSnapshot instead"
+      );
+      readback = false;
+    }
+
+    if (lazy.capture.usesReadback(this.browsingContext, readback)) {
+      // Readback captures whatever was last composited, so let pending paints
+      // and resizes land first. Ask the top-level document's actor rather than
+      // this one, since this actor belongs to the frame that's currently
+      // selected via WebDriver:SwitchToFrame, which may be an out-of-process
+      // iframe.
+      const top = this.browsingContext.top;
+      const chromeWindow = top.embedderElement && top.topChromeWindow;
+      if (chromeWindow) {
+        // The <browser>'s current size is only sent to content at the end of a
+        // chrome refresh tick (in UpdateRemoteFrameEffects), so wait for a
+        // tick to complete. Then we wait for content to handle that size
+        // update, via the query below: it goes over the same IPC channel as the
+        // size update, so content handles the size update first.
+        await new Promise(resolve =>
+          chromeWindow.requestAnimationFrame(() =>
+            chromeWindow.requestAnimationFrame(resolve)
+          )
+        );
+      }
+      const topWindowGlobal = top.currentWindowGlobal;
+      if (topWindowGlobal) {
+        await topWindowGlobal
+          .getActor("MarionetteCommands")
+          .sendQuery("MarionetteCommandsParent:_waitForPaintedViewport");
+      }
+    }
+
     const rect = await this.sendQuery(
       "MarionetteCommandsParent:getScreenshotRect",
       {
@@ -315,6 +383,12 @@ export class MarionetteCommandsParent extends JSWindowActorParent {
         scroll,
       }
     );
+
+    if (rect.width === 0 || rect.height === 0) {
+      throw new lazy.error.UnableToCaptureScreen(
+        `The dimensions of requested screenshot are incorrect, got width: ${rect.width} and height: ${rect.height}.`
+      );
+    }
 
     // If no element has been specified use the top-level browsing context.
     // Otherwise use the browsing context from the currently selected frame.
@@ -328,7 +402,8 @@ export class MarionetteCommandsParent extends JSWindowActorParent {
       rect.x,
       rect.y,
       rect.width,
-      rect.height
+      rect.height,
+      { readback }
     );
 
     switch (format) {
@@ -352,8 +427,25 @@ export class MarionetteCommandsParent extends JSWindowActorParent {
  * @param {function(): BrowsingContext} browsingContextFn
  *     A function that returns the reference to the browsing context for which
  *     the query should run.
+ * @param {object=} options
+ * @param {boolean=} options.skipPrivilegeCheck
+ *     If true, the command is allowed to be forwarded to a privileged content
+ *     browsing context even without system access. Defaults to false, which
+ *     prevents the command from reaching a content browsing context that
+ *     became privileged after it was dispatched. Should only be set for
+ *     commands that are safe regardless of the context's privilege level.
+ *
+ * @throws {NoSuchWindowError}
+ *     Browsing context has been discarded.
+ * @throws {UnsupportedOperationError}
+ *     Not supported for browsing contexts in privileged scope.
  */
-export function getMarionetteCommandsActorProxy(browsingContextFn) {
+export function getMarionetteCommandsActorProxy(
+  browsingContextFn,
+  options = {}
+) {
+  const { skipPrivilegeCheck = false } = options;
+
   const MAX_ATTEMPTS = 10;
 
   /**
@@ -392,6 +484,23 @@ export function getMarionetteCommandsActorProxy(browsingContextFn) {
               throw new lazy.error.NoSuchWindowError(
                 `BrowsingContext does no longer exist`
               );
+            }
+
+            if (browsingContext.isContent) {
+              // The browsing context is (re-)resolved on every attempt and may
+              // have navigated to a privileged page since the command was
+              // initially dispatched. Without system access no command may run
+              // in a privileged context, so refuse to forward it there instead
+              // of executing with elevated privileges.
+              if (
+                !skipPrivilegeCheck &&
+                !lazy.RemoteAgent.allowSystemAccess &&
+                lazy.isPrivilegedContext(browsingContext)
+              ) {
+                throw new lazy.error.UnsupportedOperationError(
+                  `Cannot forward command "${methodName}" to a privileged browsing context`
+                );
+              }
             }
 
             try {
@@ -443,13 +552,12 @@ export function getMarionetteCommandsActorProxy(browsingContextFn) {
 /**
  * Register the MarionetteCommands actor that holds all the commands.
  *
- * @param {string} sessionId
- *     The id of the current WebDriver session.
+ * @param {WebDriverSession} session
+ *     The current WebDriver session.
  */
-export function registerCommandsActor(sessionId) {
+export function registerCommandsActor(session) {
   try {
     ChromeUtils.registerWindowActor("MarionetteCommands", {
-      kind: "JSWindowActor",
       parent: {
         esModuleURI:
           "chrome://remote/content/marionette/actors/MarionetteCommandsParent.sys.mjs",
@@ -461,6 +569,7 @@ export function registerCommandsActor(sessionId) {
 
       allFrames: true,
       includeChrome: true,
+      safeForUntrustedWebProcess: true,
     });
   } catch (e) {
     if (e.name === "NotSupportedError") {
@@ -470,11 +579,11 @@ export function registerCommandsActor(sessionId) {
     }
   }
 
-  webDriverSessionId = sessionId;
+  webDriverSession = session;
 }
 
 export function unregisterCommandsActor() {
-  webDriverSessionId = null;
+  webDriverSession = null;
 
   ChromeUtils.unregisterWindowActor("MarionetteCommands");
 }

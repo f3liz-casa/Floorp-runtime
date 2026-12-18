@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this file,
  * You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -33,7 +31,7 @@ class DecryptThroughputLimit {
     // We should only have one decrypt request being processed at once.
     MOZ_RELEASE_ASSERT(!mThrottleScheduler.IsScheduled());
 
-    const TimeDuration WindowSize = TimeDuration::FromSeconds(0.1);
+    const TimeDuration WindowSize = TimeDuration::FromMilliseconds(100);
     const TimeDuration MaxThroughput =
         TimeDuration::FromSeconds(mMaxThroughput);
 

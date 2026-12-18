@@ -1,12 +1,11 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*-
- * vim: set ts=8 sts=2 et sw=2 tw=80:
- * This Source Code Form is subject to the terms of the Mozilla Public
+/* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "fuzz-tests/tests.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 
 #include "js/AllocPolicy.h"
 #include "js/GlobalObject.h"
@@ -23,7 +22,7 @@
 
 using namespace mozilla;
 
-MOZ_RUNINIT JS::PersistentRootedObject gGlobal;
+constinit JS::PersistentRootedObject gGlobal;
 JSContext* gCx = nullptr;
 
 static const JSClass* getGlobalClass() {
@@ -74,12 +73,26 @@ static void jsfuzz_uninit(JSContext* cx) {
   }
 }
 
+static void jsfuzz_shutdown() {
+  jsfuzz_uninit(gCx);
+  gCx = nullptr;
+  JS_ShutDown();
+}
+
 int main(int argc, char* argv[]) {
   // Override prefs for fuzz-tests.
   JS::Prefs::setAtStartup_experimental_weakrefs_expose_cleanupSome(true);
 
   if (!JS_Init()) {
     fprintf(stderr, "Error: Call to jsfuzz_init() failed\n");
+    return 1;
+  }
+
+  // Shut down before static destructors run, while helper threads can still
+  // use their synchronization primitives.
+  if (atexit(jsfuzz_shutdown) != 0) {
+    fprintf(stderr, "Error: Could not register shutdown handler\n");
+    JS_ShutDown();
     return 1;
   }
 
@@ -119,10 +132,6 @@ int main(int argc, char* argv[]) {
 #elif AFLFUZZ
   testingFunc(nullptr, 0);
 #endif
-
-  jsfuzz_uninit(gCx);
-
-  JS_ShutDown();
 
   return 0;
 }

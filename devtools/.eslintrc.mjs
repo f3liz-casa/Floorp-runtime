@@ -3,12 +3,10 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 import globals from "globals";
-import react from "eslint-plugin-react";
 import mozilla from "eslint-plugin-mozilla";
 
 export default [
   {
-    plugins: { react },
     languageOptions: {
       globals: {
         exports: true,
@@ -27,20 +25,20 @@ export default [
       "mozilla/reject-importGlobalProperties": ["error", "everything"],
       "mozilla/var-only-at-top-level": "error",
 
-      // Rules from the React plugin
+      // React rules extending/overriding the top-level rules.
+      "react/no-access-state-in-setstate": "off",
       "react/display-name": "error",
-      "react/no-danger": "error",
-      "react/no-deprecated": "error",
-      "react/no-did-mount-set-state": "error",
-      "react/no-did-update-set-state": "error",
-      "react/no-direct-mutation-state": "error",
-      "react/no-unknown-property": "error",
-      "react/prefer-es6-class": ["off", "always"],
       "react/prop-types": "error",
       "react/sort-comp": [
         "error",
         {
-          order: ["static-methods", "lifecycle", "everything-else", "render"],
+          order: [
+            "static-methods",
+            "instance-variables",
+            "lifecycle",
+            "everything-else",
+            "render",
+          ],
           groups: {
             lifecycle: [
               "displayName",
@@ -172,12 +170,6 @@ export default [
     },
   },
   {
-    files: ["client/framework/**", "shared/webconsole/test/chrome/*.html"],
-    rules: {
-      "mozilla/no-aArgs": "off",
-    },
-  },
-  {
     files: ["client/framework/test/**"],
     rules: {
       "mozilla/var-only-at-top-level": "off",
@@ -237,10 +229,10 @@ export default [
   {
     // These tests use old React. We should accept deprecated API usages
     files: [
-      "client/inspector/markup/test/doc_markup_events_react_development_15.4.1.html",
-      "client/inspector/markup/test/doc_markup_events_react_development_15.4.1_jsx.html",
-      "client/inspector/markup/test/doc_markup_events_react_production_15.3.1.html",
-      "client/inspector/markup/test/doc_markup_events_react_production_15.3.1_jsx.html",
+      "client/inspector/markup/test/events/doc_markup_events_react_development_15.4.1.html",
+      "client/inspector/markup/test/events/doc_markup_events_react_development_15.4.1_jsx.html",
+      "client/inspector/markup/test/events/doc_markup_events_react_production_15.3.1.html",
+      "client/inspector/markup/test/events/doc_markup_events_react_production_15.3.1_jsx.html",
     ],
     rules: {
       "react/no-deprecated": "off",
@@ -273,7 +265,9 @@ export default [
     },
   },
   {
-    files: ["client/inspector/markup/test/doc_markup_events_react_*_jsx.html"],
+    files: [
+      "client/inspector/markup/test/events/doc_markup_events_react_*_jsx.html",
+    ],
     languageOptions: {
       parserOptions: {
         ecmaFeatures: {
@@ -297,16 +291,5 @@ export default [
   {
     files: ["**/node/**"],
     languageOptions: { globals: globals.jest },
-  },
-  {
-    // Bug 1967461 - Fix the files and re-enable these rules.
-    files: [
-      "client/shared/components/object-inspector/components/ObjectInspector.js",
-      "client/shared/components/object-inspector/components/ObjectInspectorItem.js",
-    ],
-    rules: {
-      "react/prop-types": "off",
-      "react/sort-comp": "off",
-    },
   },
 ];

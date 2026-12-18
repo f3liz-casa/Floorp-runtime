@@ -1,12 +1,8 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "GLReadTexImageHelper.h"
-
-#include <utility>
 
 #include "GLContext.h"
 #include "OGLShaderProgram.h"
@@ -14,6 +10,7 @@
 #include "gfx2DGlue.h"
 #include "gfxColor.h"
 #include "gfxTypes.h"
+#include "mozilla/ScopeExit.h"
 #include "mozilla/gfx/2D.h"
 #include "mozilla/gfx/Swizzle.h"
 
@@ -200,41 +197,6 @@ bool GetActualReadFormats(GLContext* gl, GLenum destFormat, GLenum destType,
   }
 }
 
-void SwapRAndBComponents(DataSourceSurface* surf) {
-  DataSourceSurface::MappedSurface map;
-  if (!surf->Map(DataSourceSurface::MapType::READ_WRITE, &map)) {
-    MOZ_ASSERT(false, "SwapRAndBComponents: Failed to map surface.");
-    return;
-  }
-  MOZ_ASSERT(map.mStride >= 0);
-
-  const size_t rowBytes = surf->GetSize().width * 4;
-  const size_t rowHole = map.mStride - rowBytes;
-
-  uint8_t* row = map.mData;
-  if (!row) {
-    MOZ_ASSERT(false,
-               "SwapRAndBComponents: Failed to get data from"
-               " DataSourceSurface.");
-    surf->Unmap();
-    return;
-  }
-
-  const size_t rows = surf->GetSize().height;
-  for (size_t i = 0; i < rows; i++) {
-    const uint8_t* rowEnd = row + rowBytes;
-
-    while (row != rowEnd) {
-      std::swap(row[0], row[2]);
-      row += 4;
-    }
-
-    row += rowHole;
-  }
-
-  surf->Unmap();
-}
-
 static int CalcRowStride(int width, int pixelSize, int alignment) {
   MOZ_ASSERT(alignment);
 
@@ -258,11 +220,11 @@ static int GuessAlignment(int width, int pixelSize, int rowStride) {
   return alignment;
 }
 
-void ReadPixelsIntoBuffer(GLContext* gl, uint8_t* aData, int32_t aStride,
+bool ReadPixelsIntoBuffer(GLContext* gl, uint8_t* aData, int32_t aStride,
                           const IntSize& aSize, SurfaceFormat aFormat) {
-  gl->MakeCurrent();
-  MOZ_ASSERT(aSize.width != 0);
-  MOZ_ASSERT(aSize.height != 0);
+  if (!gl->MakeCurrent() || !aData || aSize.IsEmpty()) {
+    return false;
+  }
 
   bool hasAlpha =
       aFormat == SurfaceFormat::B8G8R8A8 || aFormat == SurfaceFormat::R8G8B8A8;
@@ -362,12 +324,12 @@ void ReadPixelsIntoBuffer(GLContext* gl, uint8_t* aData, int32_t aStride,
     tempSurf = Factory::CreateDataSourceSurfaceWithStride(aSize, readFormatGFX,
                                                           stride);
     if (NS_WARN_IF(!tempSurf)) {
-      return;
+      return false;
     }
 
     tempMap.emplace(tempSurf, DataSourceSurface::READ_WRITE);
     if (NS_WARN_IF(!tempMap->IsMapped())) {
-      return;
+      return false;
     }
 
     data = tempMap->GetData();
@@ -383,52 +345,30 @@ void ReadPixelsIntoBuffer(GLContext* gl, uint8_t* aData, int32_t aStride,
     ScopedPackState safePackState(gl);
     gl->fPixelStorei(LOCAL_GL_PACK_ALIGNMENT, readAlignment);
 
+    GLContext::LocalErrorScope errorScope(*gl);
     gl->fReadPixels(0, 0, width, height, readFormat, readType, data);
+    if (errorScope.GetError()) {
+      return false;
+    }
   }
 
   if (tempMap) {
-    SwizzleData(tempMap->GetData(), tempMap->GetStride(), readFormatGFX, aData,
-                aStride, aFormat, aSize);
+    return SwizzleData(tempMap->GetData(), tempMap->GetStride(), readFormatGFX,
+                       aData, aStride, aFormat, aSize);
   }
+  return true;
 }
 
-void ReadPixelsIntoDataSurface(GLContext* gl, DataSourceSurface* dest) {
-  gl->MakeCurrent();
-
+bool ReadPixelsIntoDataSurface(GLContext* gl, DataSourceSurface* dest) {
+  if (!dest || !gl->MakeCurrent()) {
+    return false;
+  }
   DataSourceSurface::ScopedMap map(dest, DataSourceSurface::WRITE);
-  ReadPixelsIntoBuffer(gl, map.GetData(), map.GetStride(), dest->GetSize(),
-                       dest->GetFormat());
-}
-
-already_AddRefed<gfx::DataSourceSurface> YInvertImageSurface(
-    gfx::DataSourceSurface* aSurf, uint32_t aStride) {
-  RefPtr<DataSourceSurface> temp = Factory::CreateDataSourceSurfaceWithStride(
-      aSurf->GetSize(), aSurf->GetFormat(), aStride);
-  if (NS_WARN_IF(!temp)) {
-    return nullptr;
+  if (!map.IsMapped()) {
+    return false;
   }
-
-  DataSourceSurface::MappedSurface map;
-  if (!temp->Map(DataSourceSurface::MapType::WRITE, &map)) {
-    return nullptr;
-  }
-
-  RefPtr<DrawTarget> dt = Factory::CreateDrawTargetForData(
-      BackendType::CAIRO, map.mData, temp->GetSize(), map.mStride,
-      temp->GetFormat());
-  if (!dt) {
-    temp->Unmap();
-    return nullptr;
-  }
-
-  dt->SetTransform(Matrix::Scaling(1.0, -1.0) *
-                   Matrix::Translation(0.0, aSurf->GetSize().height));
-  Rect rect(0, 0, aSurf->GetSize().width, aSurf->GetSize().height);
-  dt->DrawSurface(
-      aSurf, rect, rect, DrawSurfaceOptions(),
-      DrawOptions(1.0, CompositionOp::OP_SOURCE, AntialiasMode::NONE));
-  temp->Unmap();
-  return temp.forget();
+  return ReadPixelsIntoBuffer(gl, map.GetData(), map.GetStride(),
+                              dest->GetSize(), dest->GetFormat());
 }
 
 already_AddRefed<DataSourceSurface> ReadBackSurface(GLContext* gl,
@@ -445,9 +385,14 @@ already_AddRefed<DataSourceSurface> ReadBackSurface(GLContext* gl,
   gl->fGetTexLevelParameteriv(LOCAL_GL_TEXTURE_2D, 0, LOCAL_GL_TEXTURE_HEIGHT,
                               &size.height);
 
+  const auto dstFormat = SurfaceFormat::B8G8R8A8;
+  auto stride = GetAlignedStride<4>(size.width, BytesPerPixel(dstFormat));
+  if (stride.isNothing()) {
+    return nullptr;
+  }
+
   RefPtr<DataSourceSurface> surf = Factory::CreateDataSourceSurfaceWithStride(
-      size, SurfaceFormat::B8G8R8A8,
-      GetAlignedStride<4>(size.width, BytesPerPixel(SurfaceFormat::B8G8R8A8)));
+      size, dstFormat, stride.value());
 
   if (NS_WARN_IF(!surf)) {
     return nullptr;
@@ -459,7 +404,11 @@ already_AddRefed<DataSourceSurface> ReadBackSurface(GLContext* gl,
     gl->fPixelStorei(LOCAL_GL_PACK_ALIGNMENT, 4);
   }
 
-  DataSourceSurface::ScopedMap map(surf, DataSourceSurface::READ);
+  DataSourceSurface::ScopedMap map(surf, DataSourceSurface::READ_WRITE);
+  if (!map.IsMapped()) {
+    return nullptr;
+  }
+
   gl->fGetTexImage(LOCAL_GL_TEXTURE_2D, 0, LOCAL_GL_RGBA,
                    LOCAL_GL_UNSIGNED_BYTE, map.GetData());
 
@@ -467,13 +416,18 @@ already_AddRefed<DataSourceSurface> ReadBackSurface(GLContext* gl,
     gl->fPixelStorei(LOCAL_GL_PACK_ALIGNMENT, currentPackAlignment);
   }
 
-  if (aFormat == SurfaceFormat::R8G8B8A8 ||
-      aFormat == SurfaceFormat::R8G8B8X8) {
-    SwapRAndBComponents(surf);
-  }
-
   if (aYInvert) {
-    surf = YInvertImageSurface(surf, map.GetStride());
+    if (!SwizzleYFlipData(map.GetData(), map.GetStride(), aFormat,
+                          map.GetData(), map.GetStride(), dstFormat, size)) {
+      MOZ_ASSERT_UNREACHABLE("Swizzle not supported?");
+      return nullptr;
+    }
+  } else if (aFormat != dstFormat) {
+    if (!SwizzleData(map.GetData(), map.GetStride(), aFormat, map.GetData(),
+                     map.GetStride(), dstFormat, size)) {
+      MOZ_ASSERT_UNREACHABLE("Swizzle not supported?");
+      return nullptr;
+    }
   }
 
   return surf.forget();
@@ -512,10 +466,12 @@ bool GLReadTexImageHelper::ReadTexImage(
              aTextureTarget == LOCAL_GL_TEXTURE_EXTERNAL ||
              aTextureTarget == LOCAL_GL_TEXTURE_RECTANGLE_ARB);
 
-  mGL->MakeCurrent();
+  if (!mGL->MakeCurrent()) {
+    return false;
+  }
 
   GLint oldrb, oldfb, oldprog, oldTexUnit, oldTex;
-  GLuint rb, fb;
+  GLuint rb = 0, fb = 0;
 
   do {
     mGL->fGetIntegerv(LOCAL_GL_RENDERBUFFER_BINDING, &oldrb);
@@ -536,6 +492,20 @@ bool GLReadTexImageHelper::ReadTexImage(
       default: /* Already checked above */
         break;
     }
+
+    auto restore = MakeScopeExit([&] {
+      mGL->fBindRenderbuffer(LOCAL_GL_RENDERBUFFER, oldrb);
+      mGL->fBindFramebuffer(LOCAL_GL_FRAMEBUFFER, oldfb);
+      mGL->fUseProgram(oldprog);
+      mGL->fDeleteRenderbuffers(1, &rb);
+      mGL->fDeleteFramebuffers(1, &fb);
+      if (aTextureId) {
+        mGL->fBindTexture(aTextureTarget, oldTex);
+      }
+      if (oldTexUnit != LOCAL_GL_TEXTURE0) {
+        mGL->fActiveTexture(oldTexUnit);
+      }
+    });
 
     ScopedGLState scopedScissorTestState(mGL, LOCAL_GL_SCISSOR_TEST, false);
     ScopedGLState scopedBlendState(mGL, LOCAL_GL_BLEND, false);
@@ -610,22 +580,11 @@ bool GLReadTexImageHelper::ReadTexImage(
     CLEANUP_IF_GLERROR_OCCURRED("when drawing texture");
 
     /* Read-back draw results */
-    ReadPixelsIntoDataSurface(mGL, aDest);
+    if (!ReadPixelsIntoDataSurface(mGL, aDest)) {
+      return false;
+    }
     CLEANUP_IF_GLERROR_OCCURRED("when reading pixels into surface");
   } while (false);
-
-  /* Restore GL state */
-  mGL->fBindRenderbuffer(LOCAL_GL_RENDERBUFFER, oldrb);
-  mGL->fBindFramebuffer(LOCAL_GL_FRAMEBUFFER, oldfb);
-  mGL->fUseProgram(oldprog);
-
-  // note that deleting 0 has no effect in any of these calls
-  mGL->fDeleteRenderbuffers(1, &rb);
-  mGL->fDeleteFramebuffers(1, &fb);
-
-  if (aTextureId) mGL->fBindTexture(aTextureTarget, oldTex);
-
-  if (oldTexUnit != LOCAL_GL_TEXTURE0) mGL->fActiveTexture(oldTexUnit);
 
   return true;
 }

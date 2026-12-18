@@ -92,8 +92,8 @@ class CookiesPanel extends Component {
    * Mapping array to dict for TreeView usage.
    * Since TreeView only support Object(dict) format.
    *
-   * @param {Object[]} arr - key-value pair array like cookies or params
-   * @returns {Object}
+   * @param {object[]} arr - key-value pair array like cookies or params
+   * @returns {object}
    */
   getProperties(arr, title) {
     const cookies = arr.reduce((map, obj) => {
@@ -118,7 +118,7 @@ class CookiesPanel extends Component {
    * Custom rendering method passed to PropertiesView. It's
    * responsible to filter out level 0 node in the tree
    *
-   * @param {Object} props
+   * @param {object} props
    */
   renderRow(props) {
     const { level } = props.member;
@@ -132,7 +132,8 @@ class CookiesPanel extends Component {
 
   /**
    * Get the selected cookies path
-   * @param {Object} searchResult
+   *
+   * @param {object} searchResult
    * @returns {string}
    */
   getTargetCookiePath(searchResult) {
@@ -216,6 +217,7 @@ class CookiesPanel extends Component {
         SearchBox({
           delay: FILTER_SEARCH_DELAY,
           type: "filter",
+          initialValue: filterText,
           onChange: text => this.setState({ filterText: text }),
           placeholder: COOKIES_FILTER_TEXT,
         })

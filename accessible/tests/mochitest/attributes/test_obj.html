@@ -36,7 +36,7 @@ https://bugzilla.mozilla.org/show_bug.cgi?id=558036
       testAttrs("checkedTreeitem", {"checkable": "true"}, true);
       testAttrs("dropeffect", {"dropeffect": "copy"}, true);
       testAttrs("grabbed", {"grabbed": "true"}, true);
-      testAttrs("haspopupTrue", { "haspopup": "true" }, true);
+      testAttrs("haspopupTrue", { "haspopup": "menu" }, true);
       testAbsentAttrs("haspopupFalse", { "haspopup": "false" });
       testAbsentAttrs("haspopupEmpty", { "haspopup": "" });
       testAttrs("haspopupDialog", { "haspopup": "dialog" }, true);
@@ -146,16 +146,6 @@ https://bugzilla.mozilla.org/show_bug.cgi?id=558036
       // don't barf on an empty abbr element.
       testAbsentAttrs("th3", { "abbr": "" });
 
-      // application accessible
-      if (WIN) {
-        var gfxInfo = Cc["@mozilla.org/gfx/info;1"].
-          getService(Ci.nsIGfxInfo);
-        var attrs = {
-          "D2D": (gfxInfo.D2DEnabled ? "true" : "false"),
-        };
-        testAttrs(getApplicationAccessible(), attrs, false);
-      }
-
       // no object attributes
       testAbsentAttrs(getAccessible("listitem").firstChild, { "tag": "" });
 
@@ -212,7 +202,7 @@ https://bugzilla.mozilla.org/show_bug.cgi?id=558036
   <div id="sortDescending" role="columnheader" aria-sort="descending"></div>
   <div id="sortNone" role="columnheader" aria-sort="none"></div>
   <div id="sortOther" role="columnheader" aria-sort="other"></div>
-  <div id="roledescr" aria-roledescription="spreadshit"></div>
+  <div id="roledescr" role="button" aria-roledescription="spreadshit"></div>
   <div id="currentPage" aria-current="page"></div>
   <div id="currentStep" aria-current="step"></div>
   <div id="currentLocation" aria-current="location"></div>

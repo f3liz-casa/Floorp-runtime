@@ -2,18 +2,14 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-@file:Suppress("TooManyFunctions")
-
 package org.mozilla.focus.state
 
 import androidx.annotation.VisibleForTesting
+import mozilla.components.browser.state.search.SearchAccessPoint
 import mozilla.components.feature.top.sites.TopSite
 import mozilla.components.lib.state.Reducer
 
-/**
- * Reducer creating a new [AppState] for dispatched [AppAction]s.
- */
-@Suppress("ComplexMethod")
+/** Reducer creating a new [AppState] for dispatched [AppAction]s. */
 object AppReducer : Reducer<AppState, AppAction> {
     override fun invoke(state: AppState, action: AppAction): AppState {
         return when (action) {
@@ -26,79 +22,70 @@ object AppReducer : Reducer<AppState, AppAction> {
             is AppAction.FinishFirstRun -> finishFirstRun(state, action)
             is AppAction.Lock -> lock(state, action)
             is AppAction.Unlock -> unlock(state, action)
+            is AppAction.ResetHomeAccessPoint -> resetHomeAccessPoint(state)
             is AppAction.OpenSettings -> openSettings(state, action)
             is AppAction.NavigateUp -> navigateUp(state, action)
             is AppAction.OpenTab -> openTab(state, action)
             is AppAction.TopSitesChange -> topSitesChanged(state, action)
             is AppAction.SitePermissionOptionChange -> sitePermissionOptionChanged(state, action)
-            is AppAction.SecretSettingsStateChange -> secretSettingsStateChanged(
-                state,
-                action,
-            )
+            is AppAction.SecretSettingsStateChange ->
+                secretSettingsStateChanged(
+                    state,
+                    action,
+                )
             is AppAction.ShowEraseTabsCfrChange -> showEraseTabsCfrChanged(state, action)
             is AppAction.ShowStartBrowsingCfrChange -> showStartBrowsingCfrChanged(state, action)
-            is AppAction.ShowTrackingProtectionCfrChange -> showTrackingProtectionCfrChanged(
-                state,
-                action,
-            )
-            is AppAction.OpenSitePermissionOptionsScreen -> openSitePermissionOptionsScreen(
-                state,
-                action,
-            )
-            is AppAction.ShowHomeScreen -> showHomeScreen(state)
+            is AppAction.ShowTrackingProtectionCfrChange ->
+                showTrackingProtectionCfrChanged(
+                    state,
+                    action,
+                )
+            is AppAction.OpenSitePermissionOptionsScreen ->
+                openSitePermissionOptionsScreen(
+                    state,
+                    action,
+                )
+            is AppAction.ShowHomeScreen -> showHomeScreen(state, action.accessPoint)
             is AppAction.ShowOnboardingSecondScreen -> showOnBoardingSecondScreen(state)
             is AppAction.OpenCrashList -> openCrashlist(state)
             is AppAction.ShowSearchWidgetSnackBar -> showSearchWidgetSnackBarChanged(state, action)
-            is AppAction.ShowCookieBannerCfrChange -> showCookieBannerCfrChanged(state, action)
             is AppAction.UpdateIsPinningSupported -> updateIsPinningSupported(state, action)
         }
     }
 }
 
-/**
- * The currently selected tab has changed.
- */
+/** The currently selected tab has changed. */
 private fun selectionChanged(state: AppState, action: AppAction.SelectionChanged): AppState {
     if (state.screen is Screen.FirstRun || state.screen is Screen.Locked) {
         return state
     }
 
-    return state.copy(
-        screen = Screen.Browser(tabId = action.tabId, showTabs = false),
-    )
+    if (state.screen is Screen.EditUrl) {
+        return state
+    }
+
+    return state.copy(screen = Screen.Browser(tabId = action.tabId, showTabs = false))
 }
 
-/**
- * All tabs have been closed.
- */
+/** All tabs have been closed. */
 private fun noTabs(state: AppState): AppState {
     if (state.screen is Screen.Home || state.screen is Screen.FirstRun || state.screen is Screen.Locked) {
         return state
     }
-    return state.copy(screen = Screen.Home)
+    return state.copy(screen = Screen.Home())
 }
 
-/**
- * The user wants to edit the URL of a tab.
- */
+/** The user wants to edit the URL of a tab. */
 private fun editAction(state: AppState, action: AppAction.EditAction): AppState {
-    return state.copy(
-        screen = Screen.EditUrl(action.tabId),
-    )
+    return state.copy(screen = Screen.EditUrl(action.tabId))
 }
 
-/**
- * The user finished editing the URL.
- */
+/** The user finished editing the URL. */
 private fun finishEditing(state: AppState, action: AppAction.FinishEdit): AppState {
-    return state.copy(
-        screen = Screen.Browser(tabId = action.tabId, showTabs = false),
-    )
+    return state.copy(screen = Screen.Browser(tabId = action.tabId, showTabs = false))
 }
 
-/**
- * Hide the tabs tray.
- */
+/** Hide the tabs tray. */
 private fun hideTabs(state: AppState): AppState {
     return if (state.screen is Screen.Browser) {
         state.copy(screen = state.screen.copy(showTabs = false))
@@ -107,20 +94,16 @@ private fun hideTabs(state: AppState): AppState {
     }
 }
 
-/**
- * The user finished the first run onboarding.
- */
+/** The user finished the first run onboarding. */
 private fun finishFirstRun(state: AppState, action: AppAction.FinishFirstRun): AppState {
     return if (action.tabId != null) {
         state.copy(screen = Screen.Browser(action.tabId, showTabs = false))
     } else {
-        state.copy(screen = Screen.Home)
+        state.copy(screen = Screen.Home())
     }
 }
 
-/**
- * Force showing the first run screen (for testing).
- */
+/** Force showing the first run screen (for testing). */
 @VisibleForTesting
 internal fun showFirstRun(state: AppState): AppState {
     if (state.screen is Screen.FirstRun) {
@@ -137,47 +120,66 @@ internal fun showOnBoardingSecondScreen(state: AppState): AppState {
     return state.copy(screen = Screen.OnboardingSecondScreen)
 }
 
-/**
- * Force showing the home screen.
- */
+/** Force showing the home screen. */
 @VisibleForTesting
-internal fun showHomeScreen(state: AppState): AppState {
-    if (state.screen is Screen.Home) {
+internal fun showHomeScreen(state: AppState, accessPoint: String): AppState {
+    if (state.screen == Screen.Home(accessPoint)) {
         return state
     }
-    return state.copy(screen = Screen.Home)
+    return state.copy(screen = Screen.Home(accessPoint))
 }
 
-/**
- * Lock the application.
- */
+/** Lock the application. */
 @VisibleForTesting
 internal fun lock(state: AppState, action: AppAction.Lock): AppState {
     if (state.screen is Screen.Locked) {
         return state
     }
-    return state.copy(screen = Screen.Locked(action.bundle))
+    val homeAccessPoint =
+        if (state.screen is Screen.Home) {
+            state.screen.accessPoint
+        } else {
+            SearchAccessPoint.DEFAULT
+        }
+    return state.copy(screen = Screen.Locked(action.bundle, homeAccessPoint))
 }
 
-/**
- * Unlock the application.
- */
+/** Unlock the application. */
 private fun unlock(state: AppState, action: AppAction.Unlock): AppState {
-    if (state.screen !is Screen.Locked) {
+    val screen = state.screen
+    if (screen !is Screen.Locked) {
         return state
     }
 
     return if (action.tabId != null) {
         state.copy(screen = Screen.Browser(action.tabId, showTabs = false))
     } else {
-        state.copy(screen = Screen.Home)
+        state.copy(screen = Screen.Home(screen.homeAccessPoint))
+    }
+}
+
+/** Clear the search access point of the home screen, including the one to show once unlocked. */
+@VisibleForTesting
+internal fun resetHomeAccessPoint(state: AppState): AppState {
+    return when (val screen = state.screen) {
+        is Screen.Home ->
+            if (screen.accessPoint == SearchAccessPoint.DEFAULT) {
+                state
+            } else {
+                state.copy(screen = screen.copy(accessPoint = SearchAccessPoint.DEFAULT))
+            }
+        is Screen.Locked ->
+            if (screen.homeAccessPoint == SearchAccessPoint.DEFAULT) {
+                state
+            } else {
+                state.copy(screen = screen.copy(homeAccessPoint = SearchAccessPoint.DEFAULT))
+            }
+        else -> state
     }
 }
 
 private fun openSettings(state: AppState, action: AppAction.OpenSettings): AppState {
-    return state.copy(
-        screen = Screen.Settings(page = action.page),
-    )
+    return state.copy(screen = Screen.Settings(page = action.page))
 }
 
 private fun openCrashlist(state: AppState): AppState {
@@ -185,21 +187,15 @@ private fun openCrashlist(state: AppState): AppState {
 }
 
 private fun openTab(state: AppState, action: AppAction.OpenTab): AppState {
-    return state.copy(
-        screen = Screen.Browser(tabId = action.tabId, showTabs = false),
-    )
+    return state.copy(screen = Screen.Browser(tabId = action.tabId, showTabs = false))
 }
 
-/**
- * The list of [TopSite] has changed.
- */
+/** The list of [TopSite] has changed. */
 private fun topSitesChanged(state: AppState, action: AppAction.TopSitesChange): AppState {
     return state.copy(topSites = action.topSites)
 }
 
-/**
- * The rules of site permissions autoplay has changed.
- */
+/** The rules of site permissions autoplay has changed. */
 private fun sitePermissionOptionChanged(
     state: AppState,
     action: AppAction.SitePermissionOptionChange,
@@ -207,9 +203,7 @@ private fun sitePermissionOptionChanged(
     return state.copy(sitePermissionOptionChange = action.value)
 }
 
-/**
- * The state of secret settings has changed.
- */
+/** The state of secret settings has changed. */
 private fun secretSettingsStateChanged(
     state: AppState,
     action: AppAction.SecretSettingsStateChange,
@@ -217,9 +211,7 @@ private fun secretSettingsStateChanged(
     return state.copy(secretSettingsEnabled = action.enabled)
 }
 
-/**
- * The state of erase tabs CFR changed
- */
+/** The state of erase tabs CFR changed */
 private fun showEraseTabsCfrChanged(
     state: AppState,
     action: AppAction.ShowEraseTabsCfrChange,
@@ -227,9 +219,7 @@ private fun showEraseTabsCfrChanged(
     return state.copy(showEraseTabsCfr = action.value)
 }
 
-/**
- * Update whether the start browsing CFR should be shown or not
- */
+/** Update whether the start browsing CFR should be shown or not */
 private fun showStartBrowsingCfrChanged(
     state: AppState,
     action: AppAction.ShowStartBrowsingCfrChange,
@@ -237,9 +227,7 @@ private fun showStartBrowsingCfrChanged(
     return state.copy(showStartBrowsingTabsCfr = action.value)
 }
 
-/**
- * The state of search widget snackBar changed
- */
+/** The state of search widget snackBar changed */
 private fun showSearchWidgetSnackBarChanged(
     state: AppState,
     action: AppAction.ShowSearchWidgetSnackBar,
@@ -247,24 +235,12 @@ private fun showSearchWidgetSnackBarChanged(
     return state.copy(showSearchWidgetSnackbar = action.value)
 }
 
-/**
- * The state of tracking protection CFR changed
- */
+/** The state of tracking protection CFR changed */
 private fun showTrackingProtectionCfrChanged(
     state: AppState,
     action: AppAction.ShowTrackingProtectionCfrChange,
 ): AppState {
     return state.copy(showTrackingProtectionCfrForTab = action.value)
-}
-
-/**
- * The state of cookie banner CFR changed
- */
-private fun showCookieBannerCfrChanged(
-    state: AppState,
-    action: AppAction.ShowCookieBannerCfrChange,
-): AppState {
-    return state.copy(showCookieBannerCfr = action.value)
 }
 
 private fun openSitePermissionOptionsScreen(
@@ -281,61 +257,55 @@ private fun updateIsPinningSupported(
     return state.copy(isPinningSupported = action.value)
 }
 
-@Suppress("ComplexMethod", "ReturnCount")
 private fun navigateUp(state: AppState, action: AppAction.NavigateUp): AppState {
-    if (state.screen is Screen.Browser) {
-        val screen = if (action.tabId != null) {
-            Screen.Browser(tabId = action.tabId, showTabs = false)
-        } else {
-            Screen.Home
+    val nextScreen =
+        when (val currentScreen = state.screen) {
+            is Screen.Browser ->
+                if (action.tabId != null) {
+                    Screen.Browser(action.tabId, false)
+                } else {
+                    Screen.Home()
+                }
+
+            is Screen.SitePermissionOptionsScreen -> {
+                Screen.Settings(Screen.Settings.Page.SitePermissions)
+            }
+
+            is Screen.Settings -> {
+                if (currentScreen.page == Screen.Settings.Page.Start) {
+                    if (action.tabId != null) Screen.Browser(action.tabId, false) else Screen.Home()
+                } else {
+                    val parentPage = settingsParentMap[currentScreen.page] ?: Screen.Settings.Page.Start
+                    Screen.Settings(parentPage)
+                }
+            }
+
+            else -> currentScreen
         }
-        return state.copy(screen = screen)
-    }
 
-    if (state.screen is Screen.SitePermissionOptionsScreen) {
-        return state.copy(screen = Screen.Settings(page = Screen.Settings.Page.SitePermissions))
-    }
-
-    if (state.screen !is Screen.Settings) {
-        return state
-    }
-
-    val screen = when (state.screen.page) {
-        Screen.Settings.Page.Start -> if (action.tabId != null) {
-            Screen.Browser(tabId = action.tabId, showTabs = false)
-        } else {
-            Screen.Home
-        }
-
-        Screen.Settings.Page.General -> Screen.Settings(page = Screen.Settings.Page.Start)
-        Screen.Settings.Page.Privacy -> Screen.Settings(page = Screen.Settings.Page.Start)
-        Screen.Settings.Page.Search -> Screen.Settings(page = Screen.Settings.Page.Start)
-        Screen.Settings.Page.Advanced -> Screen.Settings(page = Screen.Settings.Page.Start)
-        Screen.Settings.Page.Mozilla -> Screen.Settings(page = Screen.Settings.Page.Start)
-
-        Screen.Settings.Page.PrivacyExceptions -> Screen.Settings(page = Screen.Settings.Page.Privacy)
-        Screen.Settings.Page.PrivacyExceptionsRemove -> Screen.Settings(page = Screen.Settings.Page.PrivacyExceptions)
-        Screen.Settings.Page.SitePermissions -> Screen.Settings(page = Screen.Settings.Page.Privacy)
-        Screen.Settings.Page.SecretSettings -> Screen.Settings(page = Screen.Settings.Page.Advanced)
-
-        Screen.Settings.Page.SearchList -> Screen.Settings(page = Screen.Settings.Page.Search)
-        Screen.Settings.Page.SearchRemove -> Screen.Settings(page = Screen.Settings.Page.SearchList)
-        Screen.Settings.Page.SearchAdd -> Screen.Settings(page = Screen.Settings.Page.SearchList)
-        Screen.Settings.Page.SearchAutocomplete -> Screen.Settings(page = Screen.Settings.Page.Search)
-        Screen.Settings.Page.SearchAutocompleteList -> Screen.Settings(page = Screen.Settings.Page.SearchAutocomplete)
-
-        Screen.Settings.Page.SearchAutocompleteAdd -> Screen.Settings(
-            page = Screen.Settings.Page.SearchAutocompleteList,
-        )
-        Screen.Settings.Page.SearchAutocompleteRemove -> Screen.Settings(
-            page = Screen.Settings.Page.SearchAutocompleteList,
-        )
-        Screen.Settings.Page.About -> Screen.Settings(page = Screen.Settings.Page.Mozilla)
-        Screen.Settings.Page.Licenses -> Screen.Settings(page = Screen.Settings.Page.Mozilla)
-        Screen.Settings.Page.Locale -> Screen.Settings(page = Screen.Settings.Page.General)
-        Screen.Settings.Page.CookieBanner -> Screen.Settings(page = Screen.Settings.Page.Privacy)
-        Screen.Settings.Page.CrashList -> Screen.Settings(page = Screen.Settings.Page.Mozilla)
-    }
-
-    return state.copy(screen = screen)
+    return state.copy(screen = nextScreen)
 }
+
+private val settingsParentMap =
+    mapOf(
+        Screen.Settings.Page.General to Screen.Settings.Page.Start,
+        Screen.Settings.Page.Privacy to Screen.Settings.Page.Start,
+        Screen.Settings.Page.Search to Screen.Settings.Page.Start,
+        Screen.Settings.Page.Advanced to Screen.Settings.Page.Start,
+        Screen.Settings.Page.Mozilla to Screen.Settings.Page.Start,
+        Screen.Settings.Page.PrivacyExceptions to Screen.Settings.Page.Privacy,
+        Screen.Settings.Page.SitePermissions to Screen.Settings.Page.Privacy,
+        Screen.Settings.Page.SecretSettings to Screen.Settings.Page.Advanced,
+        Screen.Settings.Page.SearchList to Screen.Settings.Page.Search,
+        Screen.Settings.Page.SearchAutocomplete to Screen.Settings.Page.Search,
+        Screen.Settings.Page.About to Screen.Settings.Page.Mozilla,
+        Screen.Settings.Page.Licenses to Screen.Settings.Page.Mozilla,
+        Screen.Settings.Page.CrashList to Screen.Settings.Page.Mozilla,
+        Screen.Settings.Page.Locale to Screen.Settings.Page.General,
+        Screen.Settings.Page.PrivacyExceptionsRemove to Screen.Settings.Page.PrivacyExceptions,
+        Screen.Settings.Page.SearchRemove to Screen.Settings.Page.SearchList,
+        Screen.Settings.Page.SearchAdd to Screen.Settings.Page.SearchList,
+        Screen.Settings.Page.SearchAutocompleteList to Screen.Settings.Page.SearchAutocomplete,
+        Screen.Settings.Page.SearchAutocompleteAdd to Screen.Settings.Page.SearchAutocompleteList,
+        Screen.Settings.Page.SearchAutocompleteRemove to Screen.Settings.Page.SearchAutocompleteList,
+    )

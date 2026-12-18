@@ -5,6 +5,7 @@
 """
 Runs the reftest test harness.
 """
+
 import json
 import os
 import platform
@@ -12,6 +13,7 @@ import posixpath
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -52,7 +54,7 @@ except ImportError as e:  # noqa
     Marionette = reraise_
 
 import reftestcommandline
-from output import OutputHandler, ReftestFormatter
+from output import OutputHandler
 
 here = os.path.abspath(os.path.dirname(__file__))
 
@@ -64,6 +66,16 @@ try:
 except ImportError:
     build_obj = None
     from multiprocessing import cpu_count
+
+
+def _get_available_port(preferred):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind(("127.0.0.1", preferred))
+        except OSError:
+            s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
 
 
 def categoriesToRegex(categoryList):
@@ -205,10 +217,21 @@ class ReftestResolver:
         """
         rv = []
         default_manifest = self.defaultManifest(suite)
-        relative_path = None
         if not os.path.isabs(test_file):
-            relative_path = test_file
-            test_file = self.absManifestPath(test_file)
+            if suite == "jstestbrowser" and build_obj:
+                # We must use the pre-processed manifests, so resolve
+                # the path relative to staging directory where these
+                # were created.
+                test_file = os.path.join(
+                    build_obj.topobjdir,
+                    "dist",
+                    "test-stage",
+                    "jsreftest",
+                    "tests",
+                    test_file,
+                )
+            else:
+                test_file = self.absManifestPath(test_file)
 
         if os.path.isdir(test_file):
             for dirpath, dirnames, filenames in os.walk(test_file):
@@ -217,19 +240,6 @@ class ReftestResolver:
                     # We keep recursing into subdirectories which means that in the case
                     # of include directives we get the same manifest multiple times.
                     # However reftest.js will only read each manifest once
-
-            if (
-                len(rv) == 0
-                and relative_path
-                and suite == "jstestbrowser"
-                and build_obj
-            ):
-                # The relative path can be from staging area.
-                staged_js_dir = os.path.join(
-                    build_obj.topobjdir, "dist", "test-stage", "jsreftest"
-                )
-                staged_file = os.path.join(staged_js_dir, "tests", relative_path)
-                return self.findManifest(suite, staged_file, subdirs)
         elif test_file.endswith(".list"):
             if os.path.exists(test_file):
                 rv = [(test_file, None)]
@@ -296,6 +306,7 @@ class RefTest:
         self.outputHandler = None
         self.testDumpFile = os.path.join(tempfile.gettempdir(), "reftests.json")
         self.currentManifest = "No test started"
+        self.currentManifestID = None
         self.gtkTheme = self.getGtkTheme()
 
         self.run_by_manifest = True
@@ -310,17 +321,8 @@ class RefTest:
         if self.log:
             return
 
-        mozlog.commandline.log_formatters["tbpl"] = (
-            ReftestFormatter,
-            "Reftest specific formatter for the"
-            "benefit of legacy log parsers and"
-            "tools such as the reftest analyzer",
-        )
-        fmt_options = {}
-        if not options.log_tbpl_level and os.environ.get("MOZ_REFTEST_VERBOSE"):
-            options.log_tbpl_level = fmt_options["level"] = "debug"
         self.log = mozlog.commandline.setup_logging(
-            "reftest harness", options, {"tbpl": sys.stdout}, fmt_options
+            "reftest harness", options, {"raw": sys.stdout}
         )
 
     def getGtkTheme(self):
@@ -368,15 +370,17 @@ class RefTest:
         locations.add_host(server, scheme="http", port=port)
         locations.add_host(server, scheme="https", port=port)
 
-        sandbox_allowlist_paths = options.sandboxReadWhitelist
+        sandbox_allowlist_paths = [
+            os.path.normpath(p) for p in options.sandboxReadWhitelist
+        ]
         if platform.system() == "Linux" or platform.system() in (
             "Windows",
             "Microsoft",
         ):
             # Trailing slashes are needed to indicate directories on Linux and Windows
-            sandbox_allowlist_paths = map(
-                lambda p: os.path.join(p, ""), sandbox_allowlist_paths
-            )
+            sandbox_allowlist_paths = [
+                os.path.join(p, "") for p in sandbox_allowlist_paths
+            ]
 
         addons = []
         if not self.use_marionette:
@@ -539,9 +543,6 @@ class RefTest:
         if options.suite == "jstestbrowser":
             browserEnv["TZ"] = "PST8PDT"
             browserEnv["LC_ALL"] = "en_US.UTF-8"
-
-        # This should help with consistency
-        browserEnv["GTK_THEME"] = "Adwaita"
 
         for v in options.environment:
             ix = v.find("=")
@@ -709,21 +710,18 @@ class RefTest:
         perProcessArgs = [sys.argv[:] for i in range(0, totalJobs)]
 
         host = "localhost"
-        port = 2828
-        if options.marionette:
-            host, port = options.marionette.split(":")
 
         # First job is only needs-focus tests.  Remaining jobs are
         # non-needs-focus and chunked.
         perProcessArgs[0].insert(-1, "--focus-filter-mode=needs-focus")
         for chunkNumber, jobArgs in enumerate(perProcessArgs[1:], start=1):
+            port = _get_available_port(2828)
             jobArgs[-1:-1] = [
                 "--focus-filter-mode=non-needs-focus",
                 "--total-chunks=%d" % jobsWithoutFocus,
                 "--this-chunk=%d" % chunkNumber,
                 "--marionette=%s:%d" % (host, port),
             ]
-            port += 1
 
         for jobArgs in perProcessArgs:
             try:
@@ -766,12 +764,10 @@ class RefTest:
 
         print("REFTEST INFO | Result summary:")
         for summaryObj, (text, categories) in zip(summaryObjects, summaryLines):
-            details = ", ".join(
-                [
-                    "%d %s" % (summaryObj[attribute], description)
-                    for (attribute, description) in categories
-                ]
-            )
+            details = ", ".join([
+                "%d %s" % (summaryObj[attribute], description)
+                for (attribute, description) in categories
+            ])
             print(
                 "REFTEST INFO | "
                 + text
@@ -847,6 +843,8 @@ class RefTest:
         valgrindPath=None,
         valgrindArgs=None,
         valgrindSuppFiles=None,
+        checkLeaks=False,
+        leakScope=None,
         **profileArgs,
     ):
         if cmdargs is None:
@@ -872,7 +870,8 @@ class RefTest:
             debug_args = [debuggerInfo.path] + debuggerInfo.args
 
         def record_last_test(message):
-            """Records the last test seen by this harness for the benefit of crash logging."""
+            """Records the last test seen by this harness for crash logging and
+            sanitizer reports."""
 
             def testid(test):
                 if " " in test:
@@ -886,6 +885,7 @@ class RefTest:
                     self.lastTestSeen = self.currentManifest
                 else:
                     self.lastTestSeen = "{} (finished)".format(testid(message["test"]))
+            self.outputHandler.lastTestSeen = self.lastTestSeen
 
         self.log.add_handler(record_last_test)
 
@@ -937,6 +937,11 @@ class RefTest:
                 host, port = options.marionette.split(":")
                 marionette_args["host"] = host
                 marionette_args["port"] = int(port)
+            else:
+                marionette_port = _get_available_port(preferred=2828)
+                if marionette_port != 2828:
+                    marionette_args["port"] = marionette_port
+                    profile.set_preferences({"marionette.port": marionette_port})
 
             try:
                 marionette = Marionette(**marionette_args)
@@ -960,16 +965,17 @@ class RefTest:
         status = runner.wait()
         runner.process_handler = None
         self.outputHandler.proc_name = None
+        self.outputHandler.finish()
 
         crashed = mozcrash.log_crashes(
             self.log,
             os.path.join(profile.profile, "minidumps"),
             options.symbolsPath,
             test=self.lastTestSeen,
+            group=self.currentManifestID,
         )
 
         if crashed:
-            # log suite_end to wrap up, this is usually done with in in-browser harness
             if not self.outputHandler.results:
                 # TODO: while .results is a defaultdict(int), it is proxied via log_actions as data, not type
                 self.outputHandler.results = {
@@ -987,7 +993,11 @@ class RefTest:
                     "Skip": 0,
                     "Slow": 0,
                 }
-            self.log.suite_end(extra={"results": self.outputHandler.results})
+            # When running by manifest, runSerialTests logs suite_end after the
+            # last manifest. Logging it here would end the suite early.
+            if not self.run_by_manifest:
+                # log suite_end to wrap up, this is usually done with in in-browser harness
+                self.log.suite_end(extra={"results": self.outputHandler.results})
 
         if not status and crashed:
             status = 1
@@ -995,6 +1005,18 @@ class RefTest:
         if status and not crashed:
             msg = "application terminated with exit code %s" % (status)
             self.log.shutdown_failure(group=self.lastTestSeen, message=msg)
+
+        # The leak logs live in the profile, so process them before removing it.
+        # Do not process them when we crash/assert.
+        if checkLeaks and status == 0:
+            mozleak.process_leak_log(
+                self.leakLogFile,
+                leak_thresholds=options.leakThresholds,
+                stack_fixer=get_stack_fixer_function(
+                    options.utilityPath, options.symbolsPath
+                ),
+                scope=leakScope or options.suite,
+            )
 
         runner.cleanup()
         self.cleanup(profile.profile)
@@ -1071,18 +1093,9 @@ class RefTest:
                 timeout=options.timeout + 70.0,
                 debuggerInfo=debuggerInfo,
                 symbolsPath=options.symbolsPath,
+                checkLeaks=True,
                 **kwargs,
             )
-
-            # do not process leak log when we crash/assert
-            if status == 0:
-                mozleak.process_leak_log(
-                    self.leakLogFile,
-                    leak_thresholds=options.leakThresholds,
-                    stack_fixer=get_stack_fixer_function(
-                        options.utilityPath, options.symbolsPath
-                    ),
-                )
             return status
 
         if not self.run_by_manifest:
@@ -1110,10 +1123,17 @@ class RefTest:
                 )
                 return 1
 
+            manifest_id = tests[0]["manifestID"]
+            self.log.group_start(name=manifest_id)
             self.log.info(f"Running tests in {manifest}")
             self.currentManifest = manifest
-            status = run(tests=tests)
+            self.currentManifestID = manifest_id
+            self.lastTestSeen = manifest
+            self.outputHandler.lastTestSeen = self.lastTestSeen
+            self.outputHandler.scope = manifest_id
+            status = run(tests=tests, leakScope=manifest_id)
             overall = overall or status
+            self.log.group_end(name=manifest_id)
         if status == -1:
             # we didn't run anything
             overall = 1

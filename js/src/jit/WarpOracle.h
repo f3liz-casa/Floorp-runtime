@@ -1,6 +1,4 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*-
- * vim: set ts=8 sts=2 et sw=2 tw=80:
- * This Source Code Form is subject to the terms of the Mozilla Public
+/* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
@@ -12,9 +10,19 @@
 #include "jit/WarpSnapshot.h"
 
 namespace js {
+
+class ObjectFuse;
+class Scope;
+
 namespace jit {
 
 class MIRGenerator;
+
+struct ObjectFuseInfo {
+  ObjectFuse* fuse;
+  uint32_t generation;
+  uint32_t propSlot;
+};
 
 // WarpOracle creates a WarpSnapshot data structure that's used by WarpBuilder
 // to generate the MIR graph off-thread.
@@ -47,6 +55,15 @@ class MOZ_STACK_CLASS WarpOracle {
       HashMap<gc::Cell*, uint32_t, DefaultHasher<gc::Cell*>, SystemAllocPolicy>;
   NurseryValuesMap nurseryValuesMap_;
 
+  // The first environment object slot for a scope's immutable bindings. These
+  // bindings are stored last, so every slot >= FirstImmutableSlot::slot is
+  // immutable.
+  struct FirstImmutableSlot {
+    Scope* scope;
+    uint32_t slot;
+  };
+  Vector<FirstImmutableSlot, 4, SystemAllocPolicy> firstImmutableSlots_;
+
  public:
   WarpOracle(JSContext* cx, MIRGenerator& mirGen, HandleScript outerScript);
   ~WarpOracle() { scriptSnapshots_.clear(); }
@@ -60,8 +77,11 @@ class MOZ_STACK_CLASS WarpOracle {
 
   [[nodiscard]] bool snapshotJitZoneStub(JitZone::StubKind kind);
 
-  [[nodiscard]] bool addFuseDependency(RealmFuses::FuseIndex fuseIndex,
-                                       bool* stillValid);
+  bool isImmutableEnvironmentSlot(Scope* scope, uint32_t slot);
+
+  [[nodiscard]] bool addFuseDependency(RealmFuses::FuseIndex fuseIndex);
+  [[nodiscard]] bool addFuseDependency(RuntimeFuses::FuseIndex fuseIndex);
+  [[nodiscard]] bool addFuseDependency(const ObjectFuseInfo& info);
 
   AbortReasonOr<WarpSnapshot*> createSnapshot();
 

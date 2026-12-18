@@ -14,7 +14,7 @@ XPCOMUtils.defineLazyServiceGetter(
   lazy,
   "mimeHeader",
   "@mozilla.org/network/mime-hdrparam;1",
-  "nsIMIMEHeaderParam"
+  Ci.nsIMIMEHeaderParam
 );
 
 const BinaryInputStream = Components.Constructor(
@@ -115,22 +115,6 @@ class Headers extends Map {
 
     return null;
   }
-}
-
-/**
- * Creates a new Object with a corresponding property for every
- * key-value pair in the given Map.
- *
- * @param {Map} map
- *        The map to convert.
- * @returns {object}
- */
-function mapToObject(map) {
-  let result = {};
-  for (let [key, value] of map) {
-    result[key] = value;
-  }
-  return result;
 }
 
 /**
@@ -401,10 +385,10 @@ function parseFormData(stream, channel, lenient = false) {
     let contentType = channel.getRequestHeader("Content-Type");
 
     switch (Headers.getParam(contentType, "")) {
-      case "multipart/form-data":
+      case "multipart/form-data": {
         let boundary = Headers.getParam(contentType, "boundary");
         return parseMultiPart(stream, `\r\n--${boundary}`);
-
+      }
       case "application/x-www-form-urlencoded":
         return parseUrlEncoded(stream);
     }
@@ -427,10 +411,9 @@ function parseFormData(stream, channel, lenient = false) {
  * Parses the form data of the given stream as either multipart/form-data or
  * x-www-form-urlencoded, and returns a map of its fields.
  *
- * Returns null if the stream is not seekable.
- *
- * @param {nsIMultiplexInputStream|nsIInputStream} stream
- *        The (possibly multi-part) stream from which to create the form data.
+ * @param {nsIMultiplexInputStream|nsISeekableStream} stream
+ *        The (possibly multi-part) seekable stream from which to create the
+ *        form data.
  * @param {nsIChannel} channel
  *        The channel to which the stream belongs.
  * @param {boolean} [lenient = false]
@@ -439,14 +422,10 @@ function parseFormData(stream, channel, lenient = false) {
  * @returns {Map<string, Array<string>> | null}
  */
 function createFormData(stream, channel, lenient) {
-  if (!(stream instanceof Ci.nsISeekableStream)) {
-    return null;
-  }
-
   try {
     let formData = parseFormData(stream, channel, lenient);
     if (formData) {
-      return mapToObject(formData);
+      return Object.fromEntries(formData);
     }
   } catch (e) {
     Cu.reportError(e);
@@ -524,16 +503,14 @@ WebRequestUpload = {
       return null;
     }
 
-    if (
-      channel instanceof Ci.nsIUploadChannel2 &&
-      channel.uploadStreamHasHeaders
-    ) {
-      return { error: "Upload streams with headers are unsupported" };
+    let stream = channel.uploadStream;
+    // Streaming uploads (e.g. a fetch() ReadableStream body) cannot be
+    // rewound, so reading them would take the data away from the request.
+    if (!(stream instanceof Ci.nsISeekableStream)) {
+      return { error: "The request body is streamed and cannot be read" };
     }
 
     try {
-      let stream = channel.uploadStream;
-
       let formData = createFormData(stream, channel);
       if (formData) {
         return { formData };

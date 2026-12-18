@@ -1,44 +1,52 @@
-/* -*- Mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
-#include <numeric>
-#include <vector>
 #include <algorithm>
+#include <vector>
 
 #include <sys/socket.h>
 #include <sys/sysctl.h>
 
+#include <arpa/inet.h>
+#include <ifaddrs.h>
 #include <net/if.h>
 #include <net/if_dl.h>
 #include <net/if_types.h>
 #include <net/route.h>
-#include <netinet/in.h>
 #include <netinet/if_ether.h>
-#include <arpa/inet.h>
-#include <ifaddrs.h>
+#include <netinet/in.h>
 #include <resolv.h>
 
-#include "nsCOMPtr.h"
-#include "nsIObserverService.h"
-#include "nsServiceManagerUtils.h"
-#include "nsString.h"
-#include "nsCRT.h"
-#include "nsNetCID.h"
-#include "nsThreadUtils.h"
-#include "mozilla/AppShutdown.h"
-#include "mozilla/Components.h"
-#include "mozilla/Logging.h"
-#include "mozilla/StaticPrefs_network.h"
-#include "mozilla/SHA1.h"
-#include "mozilla/Base64.h"
-#include "mozilla/ScopeExit.h"
-#include "mozilla/Services.h"
-#include "mozilla/glean/NetwerkMetrics.h"
-#include "nsNetworkLinkService.h"
+#ifdef MOZ_ENTERPRISE
+#  include <net/if_media.h>
+#  include <sys/ioctl.h>
+#  include <sys/sockio.h>
+#endif
+
 #include "../../base/IPv6Utils.h"
 #include "../LinkServiceCommon.h"
 #include "../NetworkLinkServiceDefines.h"
+#include "mozilla/AppShutdown.h"
+#include "mozilla/Base64.h"
+#include "mozilla/Components.h"
+#include "mozilla/Logging.h"
+#include "mozilla/SHA1.h"
+#include "mozilla/ScopeExit.h"
+#include "mozilla/Services.h"
+#include "mozilla/StaticPrefs_network.h"
+#include "mozilla/glean/NetwerkMetrics.h"
+#include "nsCOMPtr.h"
+#include "nsCRT.h"
+#include "nsIObserverService.h"
+#include "nsNetCID.h"
+#include "nsNetworkLinkService.h"
+#include "nsServiceManagerUtils.h"
+#include "nsString.h"
+#include "nsThreadUtils.h"
+
+#ifdef MOZ_ENTERPRISE
+#  include "nsNetworkInterface_mac.h"
+#endif
 
 #import <Cocoa/Cocoa.h>
 #import <netinet/in.h>
@@ -135,6 +143,23 @@ nsNetworkLinkService::GetNetworkID(nsACString& aNetworkID) {
 }
 
 NS_IMETHODIMP
+nsNetworkLinkService::GetNetworkIDSeed(nsACString& aSeed) {
+  aSeed = GetNetworkIdSeed();
+  return NS_OK;
+}
+
+NS_IMETHODIMP
+nsNetworkLinkService::MatchNetworkID(const nsACString& aNetworkID,
+                                     const nsACString& aSeed,
+                                     nsACString& aMatchingNetworkID,
+                                     bool* aResult) {
+  MutexAutoLock lock(mMutex);
+  *aResult = MatchNetworkId(aNetworkID, aSeed, mUnseededNetworkId, mNetworkId,
+                            aMatchingNetworkID);
+  return NS_OK;
+}
+
+NS_IMETHODIMP
 nsNetworkLinkService::GetPlatformDNSIndications(
     uint32_t* aPlatformDNSIndications) {
   return NS_ERROR_NOT_IMPLEMENTED;
@@ -162,7 +187,14 @@ void nsNetworkLinkService::GetDnsSuffixListInternal() {
       LOG(("DNS search domain from [%s]\n", res.dnsrch[i]));
       result.AppendElement(nsCString(res.dnsrch[i]));
     }
-    res_nclose(&res);
+    // Calls to res_ninit() should be matched with calls to res_ndestroy()
+    // when available, as it is on macOS. This resolves bug 2039387. On
+    // macOS 26.5 (and up?) a call to res_ninit() always triggers a call to
+    // notify_register_check(). But only res_ndestroy() triggers a
+    // corresponding call to notify_cancel(). res_nclose() doesn't. So
+    // calling only res_nclose() here leaks resources on macOS 26.5. And it
+    // eventually crashes our app when a "registration limit" is exceeded.
+    res_ndestroy(&res);
   }
 
   MutexAutoLock lock(mMutex);
@@ -254,7 +286,7 @@ static bool scanArp(char* ip, char* mac, size_t maclen) {
       return nullptr;
     }
 
-    return MakeUnique<char[]>(needed);
+    return std::make_unique<char[]>(needed);
   };
 
   UniquePtr<char[]> buf = allocateBuf();
@@ -378,7 +410,11 @@ static bool parseHashKey(struct rt_msghdr* rtm,
 // It detects the IP of the default gateways in the routing table, then the MAC
 // address of that IP in the ARP table before it hashes that string (to avoid
 // information leakage).
-bool nsNetworkLinkService::RoutingTable(nsTArray<nsCString>& aHash) {
+template <typename T>
+bool nsNetworkLinkService::RoutingTable(T& aTarget,
+                                        bool (*rtmParser)(struct rt_msghdr* rtm,
+                                                          T& strings,
+                                                          bool skipDstCheck)) {
   size_t needed;
   int mib[6];
   struct rt_msghdr* rtm;
@@ -413,7 +449,7 @@ bool nsNetworkLinkService::RoutingTable(nsTArray<nsCString>& aHash) {
       break;
     }
 
-    if (parseHashKey(rtm, aHash, false)) {
+    if (rtmParser(rtm, aTarget, false)) {
       rv = true;
     }
   }
@@ -478,7 +514,7 @@ bool nsNetworkLinkService::RoutingFromKernel(nsTArray<nsCString>& aHash) {
 // Figure out the current IPv4 "network identification" string.
 bool nsNetworkLinkService::IPv4NetworkId(SHA1Sum* aSHA1) {
   nsTArray<nsCString> hash;
-  if (!RoutingTable(hash)) {
+  if (!RoutingTable(hash, parseHashKey)) {
     NS_WARNING("IPv4NetworkId: No default gateways");
   }
 
@@ -534,7 +570,7 @@ bool nsNetworkLinkService::IPv6NetworkId(SHA1Sum* sha1) {
     bool hasNonLocalIPv6 = false;
     struct ifaddrs* ifa;
     for (ifa = ifap; ifa; ifa = ifa->ifa_next) {
-      if (ifa->ifa_addr == NULL) {
+      if (ifa->ifa_addr == nullptr) {
         continue;
       }
       if ((AF_INET6 == ifa->ifa_addr->sa_family) &&
@@ -637,6 +673,10 @@ nsNetworkLinkService::GetName(nsACString& aName) {
 
 void nsNetworkLinkService::calculateNetworkIdInternal(void) {
   MOZ_ASSERT(!NS_IsMainThread(), "Should not be called on the main thread");
+#ifdef MOZ_ENTERPRISE
+  UpdateNetworkInterfaces();
+#endif
+
   SHA1Sum sha1;
   bool idChanged = false;
   bool found4 = IPv4NetworkId(&sha1);
@@ -644,6 +684,7 @@ void nsNetworkLinkService::calculateNetworkIdInternal(void) {
 
   if (found4 || found6) {
     nsAutoCString output;
+    SHA1Sum unseeded = sha1;
     SeedNetworkId(sha1);
     uint8_t digest[SHA1Sum::kHashSize];
     sha1.finish(digest);
@@ -653,6 +694,7 @@ void nsNetworkLinkService::calculateNetworkIdInternal(void) {
     MOZ_RELEASE_ASSERT(NS_SUCCEEDED(rv));
     LOG(("networkid: id %s\n", output.get()));
     MutexAutoLock lock(mMutex);
+    mUnseededNetworkId = mozilla::Some(unseeded);
     if (mNetworkId != output) {
       // new id
       if (found4 && !found6) {
@@ -678,19 +720,16 @@ void nsNetworkLinkService::calculateNetworkIdInternal(void) {
       idChanged = true;
       glean::network::id.AccumulateSingleSample(0);
     }
+    mUnseededNetworkId.reset();
   }
 
-  // Don't report network change if this is the first time we calculate the id.
-  static bool initialIDCalculation = true;
-  if (idChanged && !initialIDCalculation) {
+  if (idChanged) {
     RefPtr<nsNetworkLinkService> self = this;
 
     NS_DispatchToMainThread(NS_NewRunnableFunction(
         "nsNetworkLinkService::calculateNetworkIdInternal",
         [self]() { self->OnNetworkIdChanged(); }));
   }
-
-  initialIDCalculation = false;
 }
 
 NS_IMETHODIMP
@@ -711,9 +750,26 @@ void nsNetworkLinkService::NetworkConfigChanged(SCDynamicStoreRef aStoreREf,
 
   bool ipConfigChanged = false;
   bool dnsConfigChanged = false;
+  bool skipOnIPConfigChanged = false;
   for (CFIndex i = 0; i < CFArrayGetCount(aChangedKeys); ++i) {
     CFStringRef key =
         static_cast<CFStringRef>(CFArrayGetValueAtIndex(aChangedKeys, i));
+    // Don't call OnIPConfigChanged() if aChangedKeys contains any EAPOL
+    // notifications. This works around a crash bug deep in macOS system
+    // code. Our observers should still get reachability notifications, so
+    // this shouldn't interfere with network functionality.
+    if (CFStringHasSuffix(key, CFSTR("EAPOL"))) {
+      CFIndex keyMaxLength =
+          CFStringGetMaximumSizeForEncoding(CFStringGetLength(key),
+                                            kCFStringEncodingUTF8) +
+          1;
+      char* keyBuffer = static_cast<char*>(moz_xmalloc(keyMaxLength));
+      keyBuffer[0] = 0;
+      CFStringGetCString(key, keyBuffer, keyMaxLength, kCFStringEncodingUTF8);
+      LOG(("Skipping OnIPConfigChanged() on changed key %s", keyBuffer));
+      free(keyBuffer);
+      skipOnIPConfigChanged = true;
+    }
     if (CFStringHasSuffix(key, kSCEntNetIPv4) ||
         CFStringHasSuffix(key, kSCEntNetIPv6)) {
       ipConfigChanged = true;
@@ -724,7 +780,7 @@ void nsNetworkLinkService::NetworkConfigChanged(SCDynamicStoreRef aStoreREf,
   }
 
   nsNetworkLinkService* service = static_cast<nsNetworkLinkService*>(aInfo);
-  if (ipConfigChanged) {
+  if (ipConfigChanged && !skipOnIPConfigChanged) {
     service->OnIPConfigChanged();
   }
 
@@ -752,7 +808,7 @@ void nsNetworkLinkService::DNSConfigChanged(uint32_t aDelayMs) {
           self->mDNSConfigChangedTimers.RemoveElement(aTimer);
         },
         TimeDuration::FromMilliseconds(aDelayMs), nsITimer::TYPE_ONE_SHOT,
-        "nsNetworkLinkService::GetDnsSuffixListInternal", target));
+        "nsNetworkLinkService::GetDnsSuffixListInternal"_ns, target));
     mDNSConfigChangedTimers.AppendElement(timer);
   } else {
     MOZ_ALWAYS_SUCCEEDS(target->Dispatch(NS_NewRunnableFunction(
@@ -803,7 +859,8 @@ nsresult nsNetworkLinkService::Init(void) {
       ::SCDynamicStoreCreate(nullptr, CFSTR("IPAndDNSChangeCallbackSCF"),
                              NetworkConfigChanged, &storeContext);
 
-  CFStringRef patterns[4] = {nullptr, nullptr, nullptr, nullptr};
+  CFStringRef patterns[6] = {nullptr, nullptr, nullptr,
+                             nullptr, nullptr, nullptr};
   OSStatus err = getErrorCodePtr(mStoreRef);
   if (err == noErr) {
     // This pattern is "State:/Network/Service/[^/]+/IPv4".
@@ -818,7 +875,16 @@ nsresult nsNetworkLinkService::Init(void) {
     // This pattern is "Setup:/Network/Service/[^/]+/DNS".
     patterns[3] = ::SCDynamicStoreKeyCreateNetworkServiceEntity(
         nullptr, kSCDynamicStoreDomainSetup, kSCCompAnyRegex, kSCEntNetDNS);
-    if (!patterns[0] || !patterns[1] || !patterns[2] || !patterns[3]) {
+    // We want to be able to ignore some groups of notifications that contain
+    // "EAPOL" keys. This works around a crash bug deep in macOS system code.
+    // This pattern is "State:/Network/Service/[^/]+/EAPOL".
+    patterns[4] = ::SCDynamicStoreKeyCreateNetworkServiceEntity(
+        nullptr, kSCDynamicStoreDomainState, kSCCompAnyRegex, CFSTR("EAPOL"));
+    // This pattern is "State:/Network/Interface/[^/]+/EAPOL".
+    patterns[5] = ::SCDynamicStoreKeyCreateNetworkInterfaceEntity(
+        nullptr, kSCDynamicStoreDomainState, kSCCompAnyRegex, CFSTR("EAPOL"));
+    if (!patterns[0] || !patterns[1] || !patterns[2] || !patterns[3] ||
+        !patterns[4] || !patterns[5]) {
       err = -1;
     }
   }
@@ -829,7 +895,7 @@ nsresult nsNetworkLinkService::Init(void) {
   // that match that pattern list, then create our run loop
   // source.
   if (err == noErr) {
-    patternList = ::CFArrayCreate(nullptr, (const void**)patterns, 4,
+    patternList = ::CFArrayCreate(nullptr, (const void**)patterns, 6,
                                   &kCFTypeArrayCallBacks);
     if (!patternList) {
       err = -1;
@@ -849,6 +915,8 @@ nsresult nsNetworkLinkService::Init(void) {
   CFReleaseSafe(patterns[1]);
   CFReleaseSafe(patterns[2]);
   CFReleaseSafe(patterns[3]);
+  CFReleaseSafe(patterns[4]);
+  CFReleaseSafe(patterns[5]);
   CFReleaseSafe(patternList);
 
   if (err != noErr) {
@@ -987,6 +1055,104 @@ void nsNetworkLinkService::NotifyObservers(const char* aTopic,
         static_cast<nsINetworkLinkService*>(this), aTopic,
         aData ? NS_ConvertASCIItoUTF16(aData).get() : nullptr);
   }
+}
+
+#ifdef MOZ_ENTERPRISE
+void nsNetworkLinkService::UpdateNetworkInterfaces() {
+  MOZ_ASSERT(!NS_IsMainThread(), "Should not be called on the main thread");
+
+  struct ifaddrs* ifap;
+  if (getifaddrs(&ifap) < 0) {
+    return;
+  }
+  auto freeIfaddrs = mozilla::MakeScopeExit([&] { freeifaddrs(ifap); });
+
+  // getifaddrs() returns one entry per address, so the same interface usually
+  // shows up several times. Collect unique candidate names first so that we
+  // only probe each interface once.
+  nsTArray<nsCString> candidates;
+  for (struct ifaddrs* ifa = ifap; ifa; ifa = ifa->ifa_next) {
+    if (ifa->ifa_addr == NULL) {
+      continue;
+    }
+
+    if (!(ifa->ifa_flags & IFF_UP)) {
+      continue;
+    }
+
+    if (ifa->ifa_flags & IFF_LOOPBACK) {
+      continue;
+    }
+
+    if (!(ifa->ifa_flags & IFF_RUNNING)) {
+      continue;
+    }
+
+    nsDependentCString name(ifa->ifa_name);
+    if (!candidates.Contains(name)) {
+      candidates.AppendElement(name);
+    }
+  }
+
+  nsTArray<nsCString> ifNames;
+  if (!candidates.IsEmpty()) {
+    // SIOCGIFXMEDIA is an interface ioctl and works on any AF_INET datagram
+    // socket regardless of the address families configured on the interface,
+    // so a single socket is enough to probe all of them.
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s < 0) {
+      LOG(("nsNetworkLinkService::UpdateNetworkInterfaces "
+           "socket() failed with %d",
+           errno));
+    } else {
+      auto closeSocket = mozilla::MakeScopeExit([&] { close(s); });
+      for (const auto& name : candidates) {
+        struct ifmediareq ifmr;
+        memset(&ifmr, 0, sizeof(ifmr));
+        strlcpy(ifmr.ifm_name, name.get(), sizeof(ifmr.ifm_name));
+
+        int probe = ioctl(s, SIOCGIFXMEDIA, (caddr_t)&ifmr);
+        if (probe < 0) {
+          LOG(("nsNetworkLinkService::UpdateNetworkInterfaces "
+               "ioctl(SIOCGIFXMEDIA) on %s failed with %d",
+               name.get(), probe));
+          continue;
+        }
+
+        if (!(ifmr.ifm_status & IFM_ACTIVE)) {
+          continue;
+        }
+
+        ifNames.AppendElement(name);
+      }
+    }
+  }
+
+  nsTHashMap<nsCString, nsTArray<std::pair<int, nsCString>>> routes;
+  if (!RoutingTable(routes, getRoutesForNetworkInterfaces)) {
+    NS_WARNING("NetworkInterfaces: no routing table");
+  }
+
+  nsTArray<mozilla::net::NetworkInterface> interfaces;
+  for (const auto& ifName : ifNames) {
+    interfaces.AppendElement(MacNetworkInterface(ifName.get(), routes, ifap));
+  }
+
+  MutexAutoLock lock(mMutex);
+  mNetworkInterfaces = std::move(interfaces);
+}
+#endif
+
+NS_IMETHODIMP
+nsNetworkLinkService::GetNetworkInterfaces(
+    nsTArray<RefPtr<nsINetworkInterface>>& aNetworkInterfaces) {
+#ifdef MOZ_ENTERPRISE
+  MutexAutoLock lock(mMutex);
+  return mozilla::net::nsNetworkInterface::GetNetworkInterfaces(
+      mNetworkInterfaces, aNetworkInterfaces);
+#else
+  return NS_ERROR_NOT_IMPLEMENTED;
+#endif
 }
 
 /* static */

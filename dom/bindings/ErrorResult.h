@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this file,
  * You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -24,8 +22,6 @@
 
 #ifndef mozilla_ErrorResult_h
 #define mozilla_ErrorResult_h
-
-#include <stdarg.h>
 
 #include <new>
 #include <utility>
@@ -204,6 +200,11 @@ class TErrorResult {
 
   explicit TErrorResult(nsresult aRv) : TErrorResult() { AssignErrorCode(aRv); }
 
+  // Not to be implemented, to make sure people always pass this by
+  // reference, not by value.
+  TErrorResult(const TErrorResult&) = delete;
+  void operator=(const TErrorResult&) = delete;
+
   operator ErrorResult&();
   operator const ErrorResult&() const;
   operator OOMReporter&();
@@ -215,6 +216,7 @@ class TErrorResult {
   // informative message and calling the relevant Throw*Error.
   void MOZ_MUST_RETURN_FROM_CALLER_IF_THIS_IS_ARG Throw(nsresult rv) {
     MOZ_ASSERT(NS_FAILED(rv), "Please don't try throwing success");
+    ClearUnionData();
     AssignErrorCode(rv);
   }
 
@@ -226,7 +228,13 @@ class TErrorResult {
   // Use SuppressException when you want to suppress any exception that might be
   // on the TErrorResult.  After this call, the TErrorResult will be back a "no
   // exception thrown" state.
-  void SuppressException();
+  void SuppressException() {
+    WouldReportJSException();
+    MaybeClearUnionData();
+    // We don't use AssignErrorCode, because we want to override existing error
+    // states, which AssignErrorCode is not allowed to do.
+    mResult = NS_OK;
+  }
 
   // Use StealNSResult() when you want to safely convert the TErrorResult to
   // an nsresult that you will then return to a caller.  This will
@@ -235,10 +243,7 @@ class TErrorResult {
     nsresult rv = ErrorCode();
     SuppressException();
     // Don't propagate out our internal error codes that have special meaning.
-    if (rv == NS_ERROR_INTERNAL_ERRORRESULT_TYPEERROR ||
-        rv == NS_ERROR_INTERNAL_ERRORRESULT_RANGEERROR ||
-        rv == NS_ERROR_INTERNAL_ERRORRESULT_JS_EXCEPTION ||
-        rv == NS_ERROR_INTERNAL_ERRORRESULT_DOMEXCEPTION) {
+    if (NS_ERROR_GET_MODULE(rv) == NS_ERROR_MODULE_ERRORRESULT) {
       // What to pick here?
       return NS_ERROR_DOM_INVALID_STATE_ERR;
     }
@@ -381,11 +386,11 @@ class TErrorResult {
                                                                \
   template <int N>                                             \
   void MOZ_MUST_RETURN_FROM_CALLER_IF_THIS_IS_ARG Throw##name( \
-      const char(&aMessage)[N]) {                              \
+      const char (&aMessage)[N]) {                             \
     ThrowDOMException(err, aMessage);                          \
   }
 
-#include "mozilla/dom/DOMExceptionNames.h"
+#include "mozilla/dom/DOMExceptionNames.inc"
 
 #undef DOMEXCEPTION
 
@@ -401,7 +406,7 @@ class TErrorResult {
 
   // Check whether the TErrorResult says to just throw whatever is on
   // the JSContext already.
-  bool IsJSContextException() {
+  bool IsJSContextException() const {
     return ErrorCode() == NS_ERROR_INTERNAL_ERRORRESULT_EXCEPTION_ON_JSCONTEXT;
   }
 
@@ -431,7 +436,10 @@ class TErrorResult {
   // Backwards-compat to make conversion simpler.  We don't call
   // Throw() here because people can easily pass success codes to
   // this.  This operator is deprecated and ideally shouldn't be used.
-  void operator=(nsresult rv) { AssignErrorCode(rv); }
+  void operator=(nsresult rv) {
+    MaybeClearUnionData();
+    AssignErrorCode(rv);
+  }
 
   bool Failed() const { return NS_FAILED(mResult); }
 
@@ -481,11 +489,10 @@ class TErrorResult {
 
   friend struct IPC::ParamTraits<TErrorResult>;
   friend struct IPC::ParamTraits<ErrorResult>;
-  void SerializeMessage(IPC::MessageWriter* aWriter) const;
-  bool DeserializeMessage(IPC::MessageReader* aReader);
+  friend struct IPC::ParamTraits<CopyableErrorResult>;
 
-  void SerializeDOMExceptionInfo(IPC::MessageWriter* aWriter) const;
-  bool DeserializeDOMExceptionInfo(IPC::MessageReader* aReader);
+  void SerializeErrorResult(IPC::MessageWriter* aWriter) const;
+  bool DeserializeErrorResult(IPC::MessageReader* aReader);
 
   // Helper method that creates a new Message for this TErrorResult,
   // and returns the arguments array from that Message.
@@ -543,6 +550,7 @@ class TErrorResult {
   }
 
   void AssignErrorCode(nsresult aRv) {
+    MOZ_ASSERT(mUnionState == HasNothing);
     MOZ_ASSERT(aRv != NS_ERROR_INTERNAL_ERRORRESULT_TYPEERROR,
                "Use ThrowTypeError()");
     MOZ_ASSERT(aRv != NS_ERROR_INTERNAL_ERRORRESULT_RANGEERROR,
@@ -571,6 +579,17 @@ class TErrorResult {
   // reinitialize it or change mResult to something that will not involve us
   // touching the union anymore.
   void ClearUnionData();
+
+  // The union only holds data when mResult is one of our internal failure
+  // codes, so a success result has nothing to clear.
+  MOZ_ALWAYS_INLINE void MaybeClearUnionData() {
+    AssertInOwningThread();
+    if (Failed()) {
+      ClearUnionData();
+    } else {
+      MOZ_ASSERT(mUnionState == HasNothing);
+    }
+  }
 
   // Methods for setting various specific kinds of pending exceptions.  See
   // documentation of MaybeSetPendingException for the "context" argument.
@@ -655,11 +674,6 @@ class TErrorResult {
   // The thread that created this TErrorResult
   NS_DECL_OWNINGTHREAD;
 #endif
-
-  // Not to be implemented, to make sure people always pass this by
-  // reference, not by value.
-  TErrorResult(const TErrorResult&) = delete;
-  void operator=(const TErrorResult&) = delete;
 } JS_HAZ_ROOTED;
 
 struct JustAssertCleanupPolicy {

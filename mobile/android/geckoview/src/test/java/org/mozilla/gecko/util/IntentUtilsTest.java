@@ -6,13 +6,11 @@ package org.mozilla.gecko.util;
 import static org.junit.Assert.*;
 
 import android.net.Uri;
-import android.test.suitebuilder.annotation.SmallTest;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
 
 @RunWith(RobolectricTestRunner.class)
-@SmallTest
 public class IntentUtilsTest {
 
   @Test
@@ -68,5 +66,12 @@ public class IntentUtilsTest {
   public void unsafeFidoUri() {
     final String uri = "fido:/12345678";
     assertFalse(IntentUtils.isUriSafeForScheme(uri));
+
+    final String uriWithScheme = "intent:foo#Intent;package=org.mozilla.fenix;scheme=fido;end;";
+    assertFalse(IntentUtils.isUriSafeForScheme(uriWithScheme));
+
+    final String uriWithSchemeAsUpperCase =
+        "intent:foo#Intent;package=org.mozilla.fenix;scheme=FIDO;end;";
+    assertFalse(IntentUtils.isUriSafeForScheme(uriWithSchemeAsUpperCase));
   }
 }

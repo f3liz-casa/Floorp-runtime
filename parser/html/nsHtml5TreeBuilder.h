@@ -33,7 +33,6 @@
 
 #include "jArray.h"
 #include "mozilla/ImportScanner.h"
-#include "mozilla/Likely.h"
 #include "nsAHtml5TreeBuilderState.h"
 #include "nsAtom.h"
 #include "nsContentUtils.h"
@@ -228,10 +227,6 @@ class nsHtml5TreeBuilder : public nsAHtml5TreeBuilderState {
 
   static const int32_t IN_COLUMN_GROUP = 9;
 
-  static const int32_t IN_SELECT_IN_TABLE = 10;
-
-  static const int32_t IN_SELECT = 11;
-
   static const int32_t AFTER_BODY = 12;
 
   static const int32_t IN_FRAMESET = 13;
@@ -337,6 +332,8 @@ class nsHtml5TreeBuilder : public nsAHtml5TreeBuilderState {
   void doctype(nsAtom* name, nsHtml5String publicIdentifier,
                nsHtml5String systemIdentifier, bool forceQuirks);
   void comment(char16_t* buf, int32_t start, int32_t length);
+  void processingInstruction(nsHtml5String target, char16_t* buf, int32_t start,
+                             int32_t length);
   void characters(const char16_t* buf, int32_t start, int32_t length);
   void zeroOriginatingReplacementCharacter();
   void zeroOrReplacementCharacter();
@@ -357,9 +354,6 @@ class nsHtml5TreeBuilder : public nsAHtml5TreeBuilderState {
   bool isTemplateContents();
   bool isTemplateModeStackEmpty();
   bool isSpecialParentInForeign(nsHtml5StackNode* stackNode);
-  nsIContentHandle* getDeclarativeShadowRoot(nsIContentHandle* currentNode,
-                                             nsIContentHandle* templateNode,
-                                             nsHtml5HtmlAttributes* attributes);
 
  public:
   static nsHtml5String extractCharsetFromContent(nsHtml5String attributeValue,
@@ -413,6 +407,7 @@ class nsHtml5TreeBuilder : public nsAHtml5TreeBuilderState {
   void removeFromStack(int32_t pos);
   void removeFromStack(nsHtml5StackNode* node);
   void removeFromListOfActiveFormattingElements(int32_t pos);
+  void anyOtherEndTagInBody(nsAtom* name);
   bool adoptionAgencyEndTag(nsAtom* name);
   void insertIntoStack(nsHtml5StackNode* node, int32_t position);
   void insertIntoListOfActiveFormattingElements(
@@ -474,6 +469,8 @@ class nsHtml5TreeBuilder : public nsAHtml5TreeBuilderState {
       nsHtml5ElementName* elementName, nsHtml5HtmlAttributes* attributes);
   void appendToCurrentNodeAndPushElement(nsHtml5ElementName* elementName,
                                          nsHtml5HtmlAttributes* attributes);
+  void appendToCurrentNodeAndPushTemplateElement(
+      nsHtml5HtmlAttributes* attributes);
   void appendToCurrentNodeAndPushElementMayFoster(
       nsHtml5ElementName* elementName, nsHtml5HtmlAttributes* attributes);
   void appendToCurrentNodeAndPushElementMayFosterMathML(
@@ -514,6 +511,7 @@ class nsHtml5TreeBuilder : public nsAHtml5TreeBuilderState {
   nsIContentHandle* createHtmlElementSetAsRoot(
       nsHtml5HtmlAttributes* attributes);
   void detachFromParent(nsIContentHandle* element);
+  void optionElementPopped(nsIContentHandle* option);
   bool hasChildren(nsIContentHandle* element);
   void appendElement(nsIContentHandle* child, nsIContentHandle* newParent);
   void appendChildrenToNewParent(nsIContentHandle* oldParent,
@@ -534,6 +532,12 @@ class nsHtml5TreeBuilder : public nsAHtml5TreeBuilderState {
   void appendComment(nsIContentHandle* parent, char16_t* buf, int32_t start,
                      int32_t length);
   void appendCommentToDocument(char16_t* buf, int32_t start, int32_t length);
+  void appendProcessingInstruction(nsIContentHandle* parent,
+                                   nsHtml5String target, char16_t* buf,
+                                   int32_t start, int32_t length);
+  void appendProcessingInstructionToDocument(nsHtml5String target,
+                                             char16_t* buf, int32_t start,
+                                             int32_t length);
   void addAttributesToElement(nsIContentHandle* element,
                               nsHtml5HtmlAttributes* attributes);
   void markMalformedIfScript(nsIContentHandle* elt);
@@ -559,12 +563,22 @@ class nsHtml5TreeBuilder : public nsAHtml5TreeBuilderState {
   nsIContentHandle* currentNode();
 
  public:
-  bool isScriptingEnabled();
-  void setScriptingEnabled(bool scriptingEnabled);
-  void setForceNoQuirks(bool forceNoQuirks);
-  void setIsSrcdocDocument(bool isSrcdocDocument);
-  bool isAllowDeclarativeShadowRoots();
-  void setAllowDeclarativeShadowRoots(bool allow);
+  inline bool isScriptingEnabled() { return scriptingEnabled; }
+  inline void setScriptingEnabled(bool scriptingEnabled) {
+    this->scriptingEnabled = scriptingEnabled;
+  }
+  inline void setForceNoQuirks(bool forceNoQuirks) {
+    this->forceNoQuirks = forceNoQuirks;
+  }
+  inline void setIsSrcdocDocument(bool isSrcdocDocument) {
+    this->setForceNoQuirks(isSrcdocDocument);
+  }
+  inline bool isAllowDeclarativeShadowRoots() {
+    return allowDeclarativeShadowRoots;
+  }
+  inline void setAllowDeclarativeShadowRoots(bool allow) {
+    allowDeclarativeShadowRoots = allow;
+  }
   void flushCharacters();
 
  private:

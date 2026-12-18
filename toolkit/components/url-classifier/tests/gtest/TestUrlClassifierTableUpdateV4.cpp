@@ -1,4 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -6,7 +5,6 @@
 #include "Classifier.h"
 #include "HashStore.h"
 #include "mozilla/Components.h"
-#include "mozilla/Unused.h"
 #include "nsAppDirectoryServiceDefs.h"
 #include "nsICryptoHash.h"
 #include "nsIFile.h"
@@ -118,7 +116,7 @@ static void GenerateUpdateData(bool fullUpdate, PrefixStringMap& add,
   tableUpdate->SetFullUpdate(fullUpdate);
 
   for (const auto& entry : add) {
-    nsCString* pstring = entry.GetWeak();
+    nsCString* pstring = entry.GetRawPtr();
     tableUpdate->NewPrefixes(entry.GetKey(), *pstring);
   }
 
@@ -154,7 +152,7 @@ static void VerifyPrefixSet(PrefixStringMap& expected) {
   lookup->GetPrefixes(prefixesInFile);
 
   for (const auto& entry : expected) {
-    nsCString* expectedPrefix = entry.GetWeak();
+    nsCString* expectedPrefix = entry.GetRawPtr();
     nsCString* resultPrefix = prefixesInFile.Get(entry.GetKey());
 
     ASSERT_TRUE(*resultPrefix == *expectedPrefix);

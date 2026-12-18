@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -8,8 +6,9 @@
 #define LAYOUT_SVG_SVGCLIPPATHFRAME_H_
 
 #include "gfxMatrix.h"
-#include "mozilla/Attributes.h"
 #include "mozilla/SVGContainerFrame.h"
+#include "mozilla/Variant.h"
+#include "mozilla/dom/SVGGeometryElement.h"
 
 class gfxContext;
 
@@ -107,9 +106,32 @@ class SVGClipPathFrame final : public SVGContainerFrame {
   // mask based clipping.
   bool IsTrivial(nsIFrame** aSingleChild = nullptr);
 
+  // The geometry of mElement, which is to be mapped to the clipped frame's
+  // user space with mTransform, filled with mClipRule.
+  struct SimpleClipGeometry {
+    dom::SVGGeometryElement* mElement;
+    gfxMatrix mTransform;
+    StyleFillRule mClipRule;
+  };
+
+  // Either a rounded rect in the clipped frame's user space or some geometry.
+  using SimpleClipShape =
+      Variant<dom::SVGGeometryElement::SimpleShape, SimpleClipGeometry>;
+
+  /**
+   * If this clipPath is trivial, returns its single child as a shape in
+   * aClippedFrame's user space. Children that are an axis aligned rectangle
+   * or rounded rectangle once the clipPathUnits and transforms are applied
+   * are returned as a rounded rect SimpleShape, and, if aAllowGeometry is
+   * true, other geometry elements as a SimpleClipGeometry. A clipPath with no
+   * child to clip with yields an empty rect, which clips everything away.
+   */
+  Maybe<SimpleClipShape> GetSimpleClipShape(nsIFrame* aClippedFrame,
+                                            bool aAllowGeometry);
+
   // nsIFrame interface:
   nsresult AttributeChanged(int32_t aNameSpaceID, nsAtom* aAttribute,
-                            int32_t aModType) override;
+                            AttrModType aModType) override;
 
 #ifdef DEBUG
   void Init(nsIContent* aContent, nsContainerFrame* aParent,
@@ -122,8 +144,10 @@ class SVGClipPathFrame final : public SVGContainerFrame {
   }
 #endif
 
-  SVGBBox GetBBoxForClipPathFrame(const SVGBBox& aBBox,
-                                  const gfxMatrix& aMatrix, uint32_t aFlags);
+  // Returns the bounds of the clip path's children transformed by aMatrix.
+  // If a BBox is given, each child's bounds are intersected with it.
+  SVGBBox GetBBoxForClipPathFrame(const gfxMatrix& aMatrix,
+                                  const SVGBBox* = nullptr);
 
   /**
    * If the clipPath element transforms its children due to
@@ -136,9 +160,6 @@ class SVGClipPathFrame final : public SVGContainerFrame {
  private:
   // SVGContainerFrame methods:
   gfxMatrix GetCanvasTM() override;
-
-  already_AddRefed<DrawTarget> CreateClipMask(gfxContext& aReferenceContext,
-                                              gfx::IntPoint& aOffset);
 
   void PaintFrameIntoMask(nsIFrame* aFrame, nsIFrame* aClippedFrame,
                           gfxContext& aTarget);

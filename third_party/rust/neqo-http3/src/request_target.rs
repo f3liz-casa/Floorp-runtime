@@ -4,125 +4,48 @@
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
 
-use std::fmt::{self, Debug, Formatter};
+use std::fmt::Debug;
 
-use url::{ParseError, Url};
+use http::Uri as Url;
+
+use crate::{Error, Res};
 
 pub trait RequestTarget: Debug {
-    fn scheme(&self) -> &str;
+    fn scheme(&self) -> Res<&str>;
     fn authority(&self) -> &str;
-    fn path(&self) -> &str;
+    fn path(&self) -> Res<&str>;
 }
 
-pub struct RefRequestTarget<'s, 'a, 'p> {
-    scheme: &'s str,
-    authority: &'a str,
-    path: &'p str,
-}
-
-impl RequestTarget for RefRequestTarget<'_, '_, '_> {
-    fn scheme(&self) -> &str {
-        self.scheme
+impl RequestTarget for Url {
+    fn scheme(&self) -> Res<&str> {
+        self.scheme_str().ok_or(Error::InvalidInput)
     }
 
     fn authority(&self) -> &str {
-        self.authority
+        Self::authority(self).map_or("", |a| a.as_str().rsplit('@').next().unwrap_or_default())
     }
 
-    fn path(&self) -> &str {
-        self.path
-    }
-}
-
-impl<'s, 'a, 'p> RefRequestTarget<'s, 'a, 'p> {
-    #[must_use]
-    pub const fn new(scheme: &'s str, authority: &'a str, path: &'p str) -> Self {
-        Self {
-            scheme,
-            authority,
-            path,
+    fn path(&self) -> Res<&str> {
+        if self
+            .path_and_query()
+            .is_some_and(|p| p.as_str().bytes().any(|b| b.is_ascii_control()))
+        {
+            return Err(Error::InvalidInput);
         }
+        Ok(Self::path(self))
     }
 }
 
-impl Debug for RefRequestTarget<'_, '_, '_> {
-    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        write!(f, "{}://{}{}", self.scheme, self.authority, self.path)
-    }
-}
-
-/// `AsRequestTarget` is a trait that produces a `RequestTarget` that
-/// refers to the identified object.
-pub trait AsRequestTarget<'x> {
-    type Target: RequestTarget;
-    type Error;
-    /// Produce a `RequestTarget` that refers to `self`.
-    ///
-    /// # Errors
-    ///
-    /// This method can generate an error of type `Self::Error`
-    /// if the conversion is unsuccessful.
-    fn as_request_target(&'x self) -> Result<Self::Target, Self::Error>;
-}
-
-impl<'x, S, A, P> AsRequestTarget<'x> for (S, A, P)
-where
-    S: AsRef<str> + 'x,
-    A: AsRef<str> + 'x,
-    P: AsRef<str> + 'x,
-{
-    type Target = RefRequestTarget<'x, 'x, 'x>;
-    type Error = ();
-    fn as_request_target(&'x self) -> Result<Self::Target, Self::Error> {
-        Ok(RefRequestTarget::new(
-            self.0.as_ref(),
-            self.1.as_ref(),
-            self.2.as_ref(),
-        ))
-    }
-}
-
-impl<'x> AsRequestTarget<'x> for Url {
-    type Target = RefRequestTarget<'x, 'x, 'x>;
-    type Error = ();
-    fn as_request_target(&'x self) -> Result<Self::Target, Self::Error> {
-        Ok(RefRequestTarget::new(
-            self.scheme(),
-            self.host_str().unwrap_or(""),
-            self.path(),
-        ))
-    }
-}
-
-pub struct UrlRequestTarget {
-    url: Url,
-}
-
-impl RequestTarget for UrlRequestTarget {
-    fn scheme(&self) -> &str {
-        self.url.scheme()
+impl<'s, 'a, 'p> RequestTarget for (&'s str, &'a str, &'p str) {
+    fn scheme(&self) -> Res<&'s str> {
+        Ok(self.0)
     }
 
-    fn authority(&self) -> &str {
-        self.url.host_str().unwrap_or("")
+    fn authority(&self) -> &'a str {
+        self.1
     }
 
-    fn path(&self) -> &str {
-        self.url.path()
-    }
-}
-
-impl Debug for UrlRequestTarget {
-    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        self.url.fmt(f)
-    }
-}
-
-impl<'x> AsRequestTarget<'x> for str {
-    type Target = UrlRequestTarget;
-    type Error = ParseError;
-    fn as_request_target(&'x self) -> Result<Self::Target, Self::Error> {
-        let url = Url::parse(self)?;
-        Ok(UrlRequestTarget { url })
+    fn path(&self) -> Res<&'p str> {
+        Ok(self.2)
     }
 }

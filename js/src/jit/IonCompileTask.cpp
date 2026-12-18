@@ -1,6 +1,4 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*-
- * vim: set ts=8 sts=2 et sw=2 tw=80:
- * This Source Code Form is subject to the terms of the Mozilla Public
+/* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
@@ -21,10 +19,6 @@ using namespace js;
 using namespace js::jit;
 
 void IonCompileTask::runHelperThreadTask(AutoLockHelperThreadState& locked) {
-  // The build is taken by this thread. Unfreeze the LifoAlloc to allow
-  // mutations.
-  alloc().lifoAlloc()->setReadWrite();
-
   {
     AutoUnlockHelperThreadState unlock(locked);
     runTask();
@@ -53,10 +47,7 @@ void IonCompileTask::runTask() {
 }
 
 void IonCompileTask::trace(JSTracer* trc) {
-  if (!mirGen_.runtime->runtimeMatches(trc->runtime())) {
-    return;
-  }
-
+  MOZ_ASSERT(mirGen_.runtime->runtimeMatches(trc->runtime()));
   snapshot_->trace(trc);
 }
 
@@ -106,6 +97,7 @@ static void MoveFinishedTasksToLazyLinkList(
     JSScript* script = task->script();
     MOZ_ASSERT(script->hasBaselineScript());
     script->baselineScript()->setPendingIonCompileTask(rt, script, task);
+    task->removeFrom(rt->jitRuntime()->ionOffThreadList(rt));
     rt->jitRuntime()->ionLazyLinkListAdd(rt, task);
   }
 }
@@ -156,7 +148,7 @@ void jit::AttachFinishedCompilations(JSContext* cx) {
 static UniquePtr<LifoAlloc> FreeIonCompileTask(IonCompileTask* task) {
   // To correctly free compilation dependencies, which may have virtual
   // destructors we need to explicitly empty the MIRGenerator's list here.
-  task->mirGen().tracker.reset();
+  task->mirGen().cleanup();
 
   // The task is allocated into its LifoAlloc, so destroying that will
   // destroy the task and all other data accumulated during compilation,
@@ -208,6 +200,7 @@ void jit::FinishOffThreadTask(JSRuntime* runtime,
                               IonCompileTask* task) {
   MOZ_ASSERT(runtime);
   MOZ_ASSERT(CurrentThreadCanAccessRuntime(runtime));
+  MOZ_RELEASE_ASSERT(!task->isInList());
 
   JSScript* script = task->script();
 
@@ -215,11 +208,6 @@ void jit::FinishOffThreadTask(JSRuntime* runtime,
   if (script->baselineScript()->hasPendingIonCompileTask() &&
       script->baselineScript()->pendingIonCompileTask() == task) {
     script->baselineScript()->removePendingIonCompileTask(runtime, script);
-  }
-
-  // If the task is still in one of the helper thread lists, then remove it.
-  if (task->isInList()) {
-    runtime->jitRuntime()->ionLazyLinkListRemove(runtime, task);
   }
 
   // Clean up if compilation did not succeed.

@@ -1,6 +1,4 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*-
- * vim: set ts=8 sts=2 et sw=2 tw=80:
- * This Source Code Form is subject to the terms of the Mozilla Public
+/* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
@@ -19,26 +17,10 @@
 #include "vm/StringType.h"   // JSString
 #include "vm/SymbolType.h"   // JS::Symbol
 
-static const JS::Value JSVAL_NULL =
-    JS::Value::fromTagAndPayload(JSVAL_TAG_NULL, 0);
-static const JS::Value JSVAL_FALSE =
-    JS::Value::fromTagAndPayload(JSVAL_TAG_BOOLEAN, false);
-static const JS::Value JSVAL_TRUE =
-    JS::Value::fromTagAndPayload(JSVAL_TAG_BOOLEAN, true);
-static const JS::Value JSVAL_VOID =
-    JS::Value::fromTagAndPayload(JSVAL_TAG_UNDEFINED, 0);
 static const mozilla::Maybe<JS::Value> JSVAL_NOTHING;
 
 namespace JS {
 
-const HandleValue NullHandleValue =
-    HandleValue::fromMarkedLocation(&JSVAL_NULL);
-const HandleValue UndefinedHandleValue =
-    HandleValue::fromMarkedLocation(&JSVAL_VOID);
-const HandleValue TrueHandleValue =
-    HandleValue::fromMarkedLocation(&JSVAL_TRUE);
-const HandleValue FalseHandleValue =
-    HandleValue::fromMarkedLocation(&JSVAL_FALSE);
 const Handle<mozilla::Maybe<Value>> NothingHandleValue =
     Handle<mozilla::Maybe<Value>>::fromMarkedLocation(&JSVAL_NOTHING);
 
@@ -81,9 +63,6 @@ void WhyMagicToString(JSWhyMagic why, KnownF known, UnknownF unknown) {
       break;
     case JS_NO_ITER_VALUE:
       known("JS_NO_ITER_VALUE");
-      break;
-    case JS_GENERATOR_CLOSING:
-      known("JS_GENERATOR_CLOSING");
       break;
     case JS_ARG_POISON:
       known("JS_ARG_POISON");

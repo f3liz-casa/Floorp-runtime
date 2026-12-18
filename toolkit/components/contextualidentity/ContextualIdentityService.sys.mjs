@@ -2,11 +2,17 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-// The maximum valid numeric value for the userContextId.
-const MAX_USER_CONTEXT_ID = -1 >>> 0;
-const LAST_CONTAINERS_JSON_VERSION = 5;
 const SAVE_DELAY_MS = 1500;
 const CONTEXTUAL_IDENTITY_ENABLED_PREF = "privacy.userContext.enabled";
+
+// Canonical container colors and icons live in the fxcontainers component.
+// Adding/renaming one there must be mirrored in (kept in sync by
+// browser_container_definitions_in_sync.js):
+//   - usercontext.css: .identity-color-* / .identity-icon-* rules
+//   - the matching content/<icon>.svg file
+//   - toolkit/global/contextual-identity.ftl: user-context-color-* /
+//     user-context-icon-* labels
+//   - enterprisepolicies/schemas/policies-schema.json: Containers.Default enums
 
 const lazy = {};
 
@@ -14,15 +20,47 @@ ChromeUtils.defineLazyGetter(lazy, "l10n", function () {
   return new Localization(["toolkit/global/contextual-identity.ftl"], true);
 });
 
-ChromeUtils.defineLazyGetter(lazy, "gTextDecoder", function () {
-  return new TextDecoder();
-});
-
-ChromeUtils.defineLazyGetter(lazy, "gTextEncoder", function () {
-  return new TextEncoder();
-});
-
 ChromeUtils.defineESModuleGetters(lazy, {
+  ContainerColor:
+    "moz-src:///toolkit/components/uniffi-bindgen-gecko-js/components/generated/RustFxcontainers.sys.mjs",
+  ContainerIcon:
+    "moz-src:///toolkit/components/uniffi-bindgen-gecko-js/components/generated/RustFxcontainers.sys.mjs",
+  ContainerLabel:
+    "moz-src:///toolkit/components/uniffi-bindgen-gecko-js/components/generated/RustFxcontainers.sys.mjs",
+  ContainersCallback:
+    "moz-src:///toolkit/components/uniffi-bindgen-gecko-js/components/generated/RustFxcontainers.sys.mjs",
+  ContainersStore:
+    "moz-src:///toolkit/components/uniffi-bindgen-gecko-js/components/generated/RustFxcontainers.sys.mjs",
+  DefaultIdentity:
+    "moz-src:///toolkit/components/uniffi-bindgen-gecko-js/components/generated/RustFxcontainers.sys.mjs",
+  colorCode:
+    "moz-src:///toolkit/components/uniffi-bindgen-gecko-js/components/generated/RustFxcontainers.sys.mjs",
+  colorFromName:
+    "moz-src:///toolkit/components/uniffi-bindgen-gecko-js/components/generated/RustFxcontainers.sys.mjs",
+  colorGeckoL10nId:
+    "moz-src:///toolkit/components/uniffi-bindgen-gecko-js/components/generated/RustFxcontainers.sys.mjs",
+  colorName:
+    "moz-src:///toolkit/components/uniffi-bindgen-gecko-js/components/generated/RustFxcontainers.sys.mjs",
+  containerColorAliases:
+    "moz-src:///toolkit/components/uniffi-bindgen-gecko-js/components/generated/RustFxcontainers.sys.mjs",
+  containerColors:
+    "moz-src:///toolkit/components/uniffi-bindgen-gecko-js/components/generated/RustFxcontainers.sys.mjs",
+  containerIcons:
+    "moz-src:///toolkit/components/uniffi-bindgen-gecko-js/components/generated/RustFxcontainers.sys.mjs",
+  iconFromName:
+    "moz-src:///toolkit/components/uniffi-bindgen-gecko-js/components/generated/RustFxcontainers.sys.mjs",
+  iconGeckoL10nId:
+    "moz-src:///toolkit/components/uniffi-bindgen-gecko-js/components/generated/RustFxcontainers.sys.mjs",
+  iconName:
+    "moz-src:///toolkit/components/uniffi-bindgen-gecko-js/components/generated/RustFxcontainers.sys.mjs",
+  labelGeckoL10nId:
+    "moz-src:///toolkit/components/uniffi-bindgen-gecko-js/components/generated/RustFxcontainers.sys.mjs",
+  latestVersion:
+    "moz-src:///toolkit/components/uniffi-bindgen-gecko-js/components/generated/RustFxcontainers.sys.mjs",
+  normalizeSite:
+    "moz-src:///toolkit/components/uniffi-bindgen-gecko-js/components/generated/RustFxcontainers.sys.mjs",
+  resolveColor:
+    "moz-src:///toolkit/components/uniffi-bindgen-gecko-js/components/generated/RustFxcontainers.sys.mjs",
   AsyncShutdown: "resource://gre/modules/AsyncShutdown.sys.mjs",
   DeferredTask: "resource://gre/modules/DeferredTask.sys.mjs",
   FileUtils: "resource://gre/modules/FileUtils.sys.mjs",
@@ -58,95 +96,30 @@ function _ContextualIdentityService(path) {
 }
 
 _ContextualIdentityService.prototype = {
-  LAST_CONTAINERS_JSON_VERSION,
+  QueryInterface: ChromeUtils.generateQI([
+    "nsISiteContainerService",
+    "nsIObserver",
+  ]),
 
-  _userIdentities: [
-    {
-      icon: "fingerprint",
-      color: "blue",
-      l10nId: "user-context-personal",
-    },
-    {
-      icon: "briefcase",
-      color: "orange",
-      l10nId: "user-context-work",
-    },
-    {
-      icon: "dollar",
-      color: "green",
-      l10nId: "user-context-banking",
-    },
-    {
-      icon: "cart",
-      color: "pink",
-      l10nId: "user-context-shopping",
-    },
-  ],
-  _systemIdentities: [
-    {
-      public: false,
-      icon: "",
-      color: "",
-      name: "userContextIdInternal.thumbnail",
-      accessKey: "",
-    },
-    // This userContextId is used by ExtensionStorageIDB.sys.mjs to create an IndexedDB database
-    // opened with the extension principal but not directly accessible to the extension code
-    // (do not change the userContextId assigned here, otherwise the installed extensions will
-    // not be able to access the data previously stored with the browser.storage.local API).
-    {
-      userContextId: MAX_USER_CONTEXT_ID,
-      public: false,
-      icon: "",
-      color: "",
-      name: "userContextIdInternal.webextStorageLocal",
-      accessKey: "",
-    },
-  ],
+  get LAST_CONTAINERS_JSON_VERSION() {
+    return lazy.latestVersion();
+  },
 
-  _defaultIdentities: [],
-
-  _identities: null,
-  _openedIdentities: new Set(),
-  _lastUserContextId: 0,
-
+  _store: null,
   _path: null,
-  _dataReady: false,
-
   _saver: null,
+  _saverCallback: null,
 
   init(path) {
     this._path = path;
 
     Services.prefs.addObserver(CONTEXTUAL_IDENTITY_ENABLED_PREF, this);
 
-    // Initialize default identities based on policy if available
-    this._defaultIdentities = [];
-    let userContextId = 1;
-    let policyIdentities =
-      Services.policies?.getActivePolicies()?.Containers?.Default;
-    if (policyIdentities) {
-      for (let identity of policyIdentities) {
-        identity.public = true;
-        identity.userContextId = userContextId;
-        userContextId++;
-        this._defaultIdentities.push(identity);
-      }
-    } else {
-      for (let identity of this._userIdentities) {
-        identity.public = true;
-        identity.userContextId = userContextId;
-        userContextId++;
-        this._defaultIdentities.push(identity);
-      }
-    }
-    for (let identity of this._systemIdentities) {
-      if (!("userContextId" in identity)) {
-        identity.userContextId = userContextId;
-        userContextId++;
-      }
-      this._defaultIdentities.push(identity);
-    }
+    // uniffi reports a callback still registered at xpcom-shutdown as a leak.
+    lazy.AsyncShutdown.profileChangeTeardown.addBlocker(
+      `ContextualIdentityService: releasing the containers callback (${path})`,
+      () => this._store?.unsetCallback()
+    );
   },
 
   async observe(aSubject, aTopic) {
@@ -169,19 +142,13 @@ _ContextualIdentityService.prototype = {
   async load() {
     await IOUtils.read(this._path).then(
       bytes => {
-        // If synchronous loading happened in the meantime, exit now.
-        if (this._dataReady) {
-          return;
-        }
-
-        try {
-          this.parseData(bytes);
-        } catch (error) {
-          this.loadError(error);
-        }
+        this._openStore(bytes);
       },
       error => {
-        this.loadError(error);
+        if (error?.name != "NotFoundError") {
+          console.error(error);
+        }
+        this._openStore(null);
       }
     );
 
@@ -195,45 +162,57 @@ _ContextualIdentityService.prototype = {
     );
   },
 
-  resetDefault() {
-    this._identities = [];
-
-    // Compute the last used context id (excluding the reserved userContextIds
-    // "userContextIdInternal.webextStorageLocal" which has UINT32_MAX as its
-    // userContextId).
-    this._lastUserContextId = this._defaultIdentities
-      .filter(identity => identity.userContextId < MAX_USER_CONTEXT_ID)
-      .map(identity => identity.userContextId)
-      .sort((a, b) => a >= b)
-      .pop();
-
-    // Clone the array
-    for (let identity of this._defaultIdentities) {
-      this._identities.push(Object.assign({}, identity));
-    }
-    this._openedIdentities = new Set();
-
-    this._dataReady = true;
-
-    // Let's delete all the data of any userContextId. 1 is the first valid
-    // userContextId value.
-    this.deleteContainerData();
-
-    this.saveSoon();
-  },
-
-  loadError(error) {
-    if (error != null && error.name != "NotFoundError") {
-      // Let's report the error.
-      console.error(error);
-    }
-
-    // If synchronous loading happened in the meantime, exit now.
-    if (this._dataReady) {
+  _openStore(bytes) {
+    if (this._store) {
       return;
     }
 
+    const service = this;
+    const callback = new (class extends lazy.ContainersCallback {
+      persist() {
+        service.saveSoon();
+      }
+    })();
+
+    const policyIdentities =
+      Services.policies?.getActivePolicies()?.Containers?.Default;
+    const seed = policyIdentities?.map(
+      identity =>
+        new lazy.DefaultIdentity({
+          icon: this._icon(identity.icon),
+          color: this._color(identity.color),
+          label: new lazy.ContainerLabel.Name({ name: identity.name }),
+        })
+    );
+
+    try {
+      this._store = lazy.ContainersStore.init(bytes, seed, callback);
+      // The teardown blocker may already have run. ContainersStore does not
+      // accept a null callback yet (bug 2103825), so release it right away.
+      if (
+        Services.startup.isInOrBeyondShutdownPhase(
+          Ci.nsIAppStartup.SHUTDOWN_PHASE_APPSHUTDOWNTEARDOWN
+        )
+      ) {
+        this._store.unsetCallback();
+      }
+      return;
+    } catch (error) {
+      if (!bytes) {
+        throw error;
+      }
+      console.error(error);
+    }
+
     this.resetDefault();
+  },
+
+  resetDefault() {
+    this._store?.unsetCallback();
+    this._store = null;
+    this._openStore(null);
+    this.deleteContainerData();
+    this.saveSoon();
   },
 
   saveSoon() {
@@ -258,83 +237,91 @@ _ContextualIdentityService.prototype = {
     this._saver = null;
     this._saverCallback = null;
 
-    let object = {
-      version: LAST_CONTAINERS_JSON_VERSION,
-      lastUserContextId: this._lastUserContextId,
-      identities: this._identities,
-    };
-
-    let bytes = lazy.gTextEncoder.encode(JSON.stringify(object));
-    return IOUtils.write(this._path, bytes, {
+    return IOUtils.write(this._path, this._store.serialize(), {
       tmpPath: this._path + ".tmp",
     });
   },
 
   create(name, icon, color) {
     this.ensureDataReady();
+    this._requireName(name);
 
-    // Retrieve the next userContextId available.
-    let userContextId = ++this._lastUserContextId;
+    const identity = this._toIdentity(
+      this._store.create(name, this._icon(icon), this._color(color))
+    );
 
-    // Throw an error if the next userContextId available is invalid (the one associated to
-    // MAX_USER_CONTEXT_ID is already reserved to "userContextIdInternal.webextStorageLocal", which
-    // is also the last valid userContextId available, because its userContextId is equal to UINT32_MAX).
-    if (userContextId >= MAX_USER_CONTEXT_ID) {
-      throw new Error(
-        `Unable to create a new userContext with id '${userContextId}'`
-      );
-    }
-
-    if (!name.trim()) {
-      throw new Error(
-        "Contextual identity names cannot contain only whitespace."
-      );
-    }
-
-    let identity = {
-      userContextId,
-      public: true,
-      icon,
-      color,
-      name,
-    };
-
-    this._identities.push(identity);
     this.saveSoon();
+
     Services.obs.notifyObservers(
       this.getIdentityObserverOutput(identity),
       "contextual-identity-created"
     );
 
     Glean.containers.containerCreated.record({
-      container_id: userContextId.toString(),
+      container_id: identity.userContextId.toString(),
     });
 
     return Cu.cloneInto(identity, {});
   },
 
-  update(userContextId, name, icon, color) {
+  createForPolicy(policyId) {
     this.ensureDataReady();
 
-    let identity = this._identities.find(
-      identity => identity.userContextId == userContextId && identity.public
-    );
+    const identity = this._toIdentity(this._store.createForPolicy(policyId));
+    this.saveSoon();
 
-    if (!name.trim()) {
-      throw new Error(
-        "Contextual identity names cannot contain only whitespace."
+    return Cu.cloneInto(identity, {});
+  },
+
+  removePolicyIdentity(userContextId) {
+    this.ensureDataReady();
+
+    userContextId = this._containerId(userContextId);
+    if (userContextId == null) {
+      return false;
+    }
+
+    if (!this._store.removePolicyIdentity(userContextId)) {
+      return false;
+    }
+
+    this.saveSoon();
+    Services.clearData.deleteDataFromOriginAttributesPattern({ userContextId });
+
+    return true;
+  },
+
+  getPolicyIdentities() {
+    this.ensureDataReady();
+
+    return Cu.cloneInto(
+      this._store
+        .policyIdentities()
+        .map(container => this._toIdentity(container)),
+      {}
+    );
+  },
+
+  update(userContextId, name, icon, color) {
+    this.ensureDataReady();
+    this._requireName(name);
+
+    const id = this._containerId(userContextId);
+
+    let container = null;
+    if (id != null) {
+      container = this._store.update(
+        id,
+        name,
+        this._icon(icon),
+        this._color(color)
       );
     }
 
-    if (identity && name) {
-      identity.name = name;
-      identity.color = color;
-      identity.icon = icon;
-      delete identity.l10nId;
-
+    if (container) {
       this.saveSoon();
       Services.obs.notifyObservers(
-        this.getIdentityObserverOutput(identity),
+        this.getIdentityObserverOutput(this._toIdentity(container)),
         "contextual-identity-updated"
       );
     }
@@ -343,59 +330,54 @@ _ContextualIdentityService.prototype = {
       container_id: userContextId.toString(),
     });
 
-    return !!identity;
+    return !!container;
   },
 
   move(userContextIds, position) {
     this.ensureDataReady();
 
-    if (position < -1) {
-      return false;
-    }
-    let movedIdentities = this._identities.filter(
-      identity =>
-        identity.public && userContextIds.includes(identity.userContextId)
-    );
+    const ids = userContextIds
+      .map(id => this._containerId(id))
+      .filter(id => id != null);
 
-    if (movedIdentities.length) {
-      if (position === -1) {
-        position = this._identities.length;
-      }
-      // Shift position by preceding non-public identities
-      position = this._identities.reduce(
-        (dest, identity, idx) =>
-          dest + (!identity.public && dest >= idx ? 1 : 0),
-        position
-      );
-      this._identities = this._identities.filter(
-        identity =>
-          !identity.public || !userContextIds.includes(identity.userContextId)
-      );
-      this._identities.splice(position, 0, ...movedIdentities);
+    const moved = this._store.moveContainers(ids, position);
+
+    if (moved) {
       this.saveSoon();
+      Services.obs.notifyObservers(null, "contextual-identity-reordered");
     }
 
-    return !!movedIdentities.length;
+    return moved;
   },
 
   remove(userContextId) {
     this.ensureDataReady();
 
-    let index = this._identities.findIndex(
-      i => i.userContextId == userContextId && i.public
-    );
-    if (index == -1) {
+    userContextId = this._containerId(userContextId);
+    if (userContextId == null) {
       return false;
     }
 
+    const container = this._store.publicIdentityFromId(userContextId);
+    if (!container) {
+      return false;
+    }
+    const deletedOutput = this.getIdentityObserverOutput(
+      this._toIdentity(container)
+    );
+
+    // The component drops the container and any site bound to it, and reports
+    // which sites those were; clearing the data it held is this service's job.
+    const before = this._store.getSiteAssociations(userContextId);
+    this._store.remove(userContextId);
+
+    this.saveSoon();
     Services.clearData.deleteDataFromOriginAttributesPattern({ userContextId });
 
-    let deletedOutput = this.getIdentityObserverOutput(
-      this.getPublicIdentityFromId(userContextId)
-    );
-    this._identities.splice(index, 1);
-    this._openedIdentities.delete(userContextId);
-    this.saveSoon();
+    for (const association of before) {
+      this._notifySiteAssociationChanged(association.site, null);
+    }
+
     Services.obs.notifyObservers(deletedOutput, "contextual-identity-deleted");
 
     Glean.containers.containerDeleted.record({
@@ -403,6 +385,109 @@ _ContextualIdentityService.prototype = {
     });
 
     return true;
+  },
+
+  // The normalized host (lower case, IDN-encoded) for `site`, or null if
+  // `site` can never match a navigation. Delegated so that what observers are
+  // told matches what the component actually stored.
+  normalizeSite(site) {
+    return lazy.normalizeSite(site);
+  },
+
+  _notifySiteAssociationChanged(site, userContextId) {
+    Services.obs.notifyObservers(
+      { wrappedJSObject: { site, userContextId } },
+      "contextual-identity-site-association-changed"
+    );
+  },
+
+  setSiteAssociation(site, userContextId) {
+    this.ensureDataReady();
+
+    if (!Number.isInteger(userContextId)) {
+      throw new Error(
+        `Invalid container id for site association: ${userContextId}`
+      );
+    }
+
+    if (!this.getPublicIdentityFromId(userContextId)) {
+      throw new Error(
+        `Cannot associate a site to unknown container ${userContextId}`
+      );
+    }
+
+    const host = this.normalizeSite(site);
+    if (!host) {
+      throw new Error("Invalid site for container association.");
+    }
+
+    if (this._store.getSiteAssociation(host) === userContextId) {
+      return;
+    }
+
+    this._store.setSiteAssociation(host, userContextId);
+    this.saveSoon();
+    this._notifySiteAssociationChanged(host, userContextId);
+  },
+
+  removeSiteAssociation(site) {
+    this.ensureDataReady();
+
+    const host = this.normalizeSite(site);
+    if (!host || !this._store.getSiteAssociation(host)) {
+      return;
+    }
+
+    this._store.removeSiteAssociation(host);
+    this.saveSoon();
+    this._notifySiteAssociationChanged(host, null);
+  },
+
+  getSiteAssociation(site) {
+    this.ensureDataReady();
+
+    return this._store.getSiteAssociation(site);
+  },
+
+  getSiteAssociations(userContextId = 0) {
+    this.ensureDataReady();
+
+    let id = null;
+    if (userContextId) {
+      id = this._containerId(userContextId);
+      if (id == null) {
+        return [];
+      }
+    }
+
+    return this._store
+      .getSiteAssociations(id)
+      .map(({ site, userContextId: owner }) => ({
+        site,
+        userContextId: owner,
+      }));
+  },
+
+  lookup(host) {
+    return this.getSiteAssociation(host);
+  },
+
+  containerForNavigation(uri, baselineUserContextId) {
+    let host;
+    try {
+      host = uri.asciiHost;
+    } catch (e) {
+      return baselineUserContextId;
+    }
+
+    try {
+      let policyContainer = Services.policies?.getContainerForURI(uri);
+      if (policyContainer) {
+        return policyContainer;
+      }
+    } catch (e) {}
+
+    return this.getSiteAssociation(host) || baselineUserContextId;
   },
 
   getIdentityObserverOutput(identity) {
@@ -416,135 +501,134 @@ _ContextualIdentityService.prototype = {
     return { wrappedJSObject };
   },
 
-  parseData(bytes) {
-    let data = JSON.parse(lazy.gTextDecoder.decode(bytes));
-    if (data.version == 1) {
-      this.resetDefault();
-      return;
-    }
-
-    let saveNeeded = false;
-
-    if (data.version == 2) {
-      data = this.migrate2to3(data);
-      saveNeeded = true;
-    }
-
-    if (data.version == 3) {
-      data = this.migrate3to4(data);
-      saveNeeded = true;
-    }
-
-    if (data.version == 4) {
-      data = this.migrate4to5(data);
-      saveNeeded = true;
-    }
-
-    if (data.version != LAST_CONTAINERS_JSON_VERSION) {
-      dump(
-        "ERROR - ContextualIdentityService - Unknown version found in " +
-          this._path +
-          "\n"
-      );
-      this.loadError(null);
-      return;
-    }
-
-    this._identities = data.identities;
-    this._lastUserContextId = data.lastUserContextId;
-
-    // If we had a migration, let's force the saving of the file.
-    if (saveNeeded) {
-      this.saveSoon();
-    }
-
-    this._dataReady = true;
-  },
-
   ensureDataReady() {
-    if (this._dataReady) {
+    if (this._store) {
       return;
     }
 
+    let bytes = null;
     try {
-      // Check if the containers.json file exists before attempting to read
-      // from it (to avoid a warning in the console). If the file is missing,
-      // reset the service to its default state and return early.
-      let file = new lazy.FileUtils.File(this._path);
-      if (!file.exists()) {
-        this.resetDefault();
-        return;
-      }
-      // This reads the file and automatically detects the UTF-8 encoding.
-      let inputStream = Cc[
-        "@mozilla.org/network/file-input-stream;1"
-      ].createInstance(Ci.nsIFileInputStream);
-      inputStream.init(
-        file,
-        lazy.FileUtils.MODE_RDONLY,
-        lazy.FileUtils.PERMS_FILE,
-        0
-      );
-      try {
-        let bytes = lazy.NetUtil.readInputStream(
-          inputStream,
-          inputStream.available()
+      // Check whether the file exists before reading, to avoid a warning in
+      // the console when it does not.
+      const file = new lazy.FileUtils.File(this._path);
+      if (file.exists()) {
+        const inputStream = Cc[
+          "@mozilla.org/network/file-input-stream;1"
+        ].createInstance(Ci.nsIFileInputStream);
+        inputStream.init(
+          file,
+          lazy.FileUtils.MODE_RDONLY,
+          lazy.FileUtils.PERMS_FILE,
+          0
         );
-        this.parseData(bytes);
-      } finally {
-        inputStream.close();
+        try {
+          bytes = new Uint8Array(
+            lazy.NetUtil.readInputStream(inputStream, inputStream.available())
+          );
+        } finally {
+          inputStream.close();
+        }
       }
     } catch (error) {
-      this.loadError(error);
+      console.error(error);
     }
+
+    this._openStore(bytes);
+  },
+
+  _requireName(name) {
+    if (!name.trim()) {
+      throw new Error(
+        "Contextual identity names cannot contain only whitespace."
+      );
+    }
+  },
+
+  _containerId(value) {
+    const id = Number(value);
+    return Number.isInteger(id) && id >= 0 && id <= 0xffffffff ? id : null;
+  },
+
+  // A container always carries one of the component's fixed icons and colors,
+  // so the callers that pass neither -- the WebDriver user contexts -- and the
+  // ones that pass a name from an older Firefox still get something storable.
+  _icon(name) {
+    return lazy.iconFromName(name ?? "") ?? lazy.ContainerIcon.CIRCLE;
+  },
+
+  _color(name) {
+    return (
+      lazy.colorFromName(lazy.resolveColor(name ?? "")) ??
+      lazy.ContainerColor.GRAY
+    );
+  },
+
+  _toIdentity(container) {
+    const identity = {
+      userContextId: container.userContextId,
+      public: container.isPublic,
+    };
+
+    if (container.icon != null) {
+      identity.icon = lazy.iconName(container.icon);
+    }
+
+    if (container.color != null) {
+      identity.color = lazy.colorName(container.color);
+    }
+
+    if (container.label instanceof lazy.ContainerLabel.Name) {
+      identity.name = container.label.name;
+    }
+
+    if (container.policyId != null) {
+      identity.policy = true;
+      identity.policyId = container.policyId;
+    }
+
+    return identity;
   },
 
   getPublicUserContextIds() {
-    return this._identities
-      .filter(identity => identity.public)
-      .map(identity => identity.userContextId);
+    this.ensureDataReady();
+    return this._store.publicUserContextIds();
   },
 
   getPrivateUserContextIds() {
-    return this._identities
-      .filter(identity => !identity.public)
-      .map(identity => identity.userContextId);
+    this.ensureDataReady();
+    return this._store.privateUserContextIds();
   },
 
   getPublicIdentities() {
     this.ensureDataReady();
     return Cu.cloneInto(
-      this._identities.filter(info => info.public),
+      this._store
+        .publicIdentities()
+        .map(container => this._toIdentity(container)),
       {}
     );
   },
 
   getPrivateIdentity(name) {
     this.ensureDataReady();
-    return Cu.cloneInto(
-      this._identities.find(info => !info.public && info.name == name),
-      {}
-    );
-  },
-
-  // getDefaultPrivateIdentity is similar to getPrivateIdentity but it only looks in the
-  // default identities (e.g. it is used in the data migration methods to retrieve a new default
-  // private identity and add it to the containers data stored on file).
-  getDefaultPrivateIdentity(name) {
-    return Cu.cloneInto(
-      this._defaultIdentities.find(info => !info.public && info.name == name),
-      {}
-    );
+    const container = this._store.privateIdentity(name);
+    return container
+      ? Cu.cloneInto(this._toIdentity(container), {})
+      : undefined;
   },
 
   getPublicIdentityFromId(userContextId) {
     this.ensureDataReady();
-    return Cu.cloneInto(
-      this._identities.find(
-        info => info.userContextId == userContextId && info.public
-      ),
-      {}
-    );
+
+    const id = this._containerId(userContextId);
+    if (id == null) {
+      return undefined;
+    }
+
+    const container = this._store.publicIdentityFromId(id);
+    return container
+      ? Cu.cloneInto(this._toIdentity(container), {})
+      : undefined;
   },
 
   formatContextLabel(l10nId) {
@@ -558,18 +642,85 @@ _ContextualIdentityService.prototype = {
   },
 
   getUserContextLabel(userContextId) {
-    let identity = this.getPublicIdentityFromId(userContextId);
+    this.ensureDataReady();
 
-    // We cannot localize the user-created identity names.
-    if (identity?.name) {
-      return identity.name;
+    const id = this._containerId(userContextId);
+    if (id == null) {
+      return "";
     }
 
-    if (identity?.l10nId) {
-      return this.formatContextLabel(identity.l10nId);
+    const container = this._store.publicIdentityFromId(id);
+    if (!container) {
+      return "";
     }
 
-    return "";
+    if (container.label instanceof lazy.ContainerLabel.Name) {
+      return container.label.name;
+    }
+
+    const l10nId = lazy.labelGeckoL10nId(container.label);
+    return l10nId ? this.formatContextLabel(l10nId) : "";
+  },
+
+  get containerColors() {
+    return lazy.containerColors().map(color => lazy.colorName(color));
+  },
+
+  get containerIcons() {
+    return lazy.containerIcons().map(icon => lazy.iconName(icon));
+  },
+
+  // Legacy color names accepted at the contextualIdentities WebExtension API
+  // boundary, as a Map from each one to the canonical name that replaced it.
+  get containerColorAliases() {
+    return lazy.containerColorAliases();
+  },
+
+  // Maps a possibly-legacy color name to its canonical name. Unknown and
+  // already-canonical names are returned as-is.  Only the contextualIdentities
+  // WebExtension API should need this; internal callers always pass canonical
+  // names.
+  resolveContainerColor(color) {
+    return lazy.resolveColor(color);
+  },
+
+  getContainerColorCode(color) {
+    const value = lazy.colorFromName(color);
+    if (value == null) {
+      return null;
+    }
+    return lazy.colorCode(
+      value,
+      Services.prefs.getBoolPref("browser.nova.enabled", false)
+    );
+  },
+
+  getContainerIconURL(icon) {
+    const value = lazy.iconFromName(icon);
+    if (value == null) {
+      return null;
+    }
+    return `resource://usercontext-content/${lazy.iconName(value)}.svg`;
+  },
+
+  getContainerColorL10nId(color) {
+    const value = lazy.colorFromName(color);
+    return value == null ? null : lazy.colorGeckoL10nId(value);
+  },
+
+  getContainerIconL10nId(icon) {
+    const value = lazy.iconFromName(icon);
+    return value == null ? null : lazy.iconGeckoL10nId(value);
+  },
+
+  getContainerColorLabel(color) {
+    let l10nId = this.getContainerColorL10nId(color);
+    return l10nId ? this.formatContextLabel(l10nId) : "";
+  },
+
+  getContainerIconLabel(icon) {
+    let l10nId = this.getContainerIconL10nId(icon);
+    return l10nId ? this.formatContextLabel(l10nId) : "";
   },
 
   setTabStyle(tab) {
@@ -580,15 +731,20 @@ _ContextualIdentityService.prototype = {
     let userContextId = tab.getAttribute("usercontextid");
     let identity = this.getPublicIdentityFromId(userContextId);
 
-    let prefix = "identity-color-";
-    /* Remove the existing container color highlight if it exists */
-    for (let className of tab.classList) {
-      if (className.startsWith(prefix)) {
+    /* Remove any existing container color/icon classes. */
+    for (let className of [...tab.classList]) {
+      if (
+        className.startsWith("identity-color-") ||
+        className.startsWith("identity-icon-")
+      ) {
         tab.classList.remove(className);
       }
     }
-    if (identity && identity.color) {
-      tab.classList.add(prefix + identity.color);
+    if (identity?.color) {
+      tab.classList.add("identity-color-" + identity.color);
+    }
+    if (identity?.icon) {
+      tab.classList.add("identity-icon-" + identity.icon);
     }
   },
 
@@ -607,7 +763,7 @@ _ContextualIdentityService.prototype = {
         let frameLoader = tab.linkedBrowser.frameLoader;
 
         // We don't have remoteTab in non-e10s mode.
-        if (frameLoader.remoteTab) {
+        if (frameLoader?.remoteTab) {
           remoteTabIds.add(frameLoader.remoteTab.tabId);
         }
 
@@ -624,14 +780,9 @@ _ContextualIdentityService.prototype = {
   },
 
   notifyAllContainersCleared() {
-    for (let identity of this._identities) {
-      // Don't clear the data related to private identities (e.g. the one used internally
-      // for the thumbnails and the one used for the storage.local IndexedDB backend).
-      if (!identity.public) {
-        continue;
-      }
+    for (const userContextId of this.getPublicUserContextIds()) {
       Services.clearData.deleteDataFromOriginAttributesPattern({
-        userContextId: identity.userContextId,
+        userContextId,
       });
     }
   },
@@ -688,64 +839,6 @@ _ContextualIdentityService.prototype = {
       });
     }
   },
-
-  migrate2to3(data) {
-    // migrating from 2 to 3 is basically just increasing the version id.
-    // This migration was needed for bug 1419591. See bug 1419591 to know more.
-    data.version = 3;
-
-    return data;
-  },
-
-  migrate3to4(data) {
-    // Migrating from 3 to 4 is:
-    // - adding the reserver userContextId used by the webextension storage.local API
-    // - add the keepData property to all the existent identities
-    // - increasing the version id.
-    //
-    // This migration was needed for Bug 1406181. See bug 1406181 for rationale.
-    const webextStorageLocalIdentity = this.getDefaultPrivateIdentity(
-      "userContextIdInternal.webextStorageLocal"
-    );
-
-    data.identities.push(webextStorageLocalIdentity);
-
-    data.version = 4;
-
-    return data;
-  },
-
-  migrate4to5(data) {
-    // Migrating from 4 to 5 is:
-    // - replacing the StringBundle l10nID with a Fluent l10nId for default identities
-    // - dropping the accessKey property
-    // - increasing the version id.
-    //
-    // This migration was needed for Bug 1814969. See bug 1814969 for rationale.
-
-    for (let identity of data.identities) {
-      switch (identity.l10nID) {
-        case "userContextPersonal.label":
-          identity.l10nId = "user-context-personal";
-          break;
-        case "userContextWork.label":
-          identity.l10nId = "user-context-work";
-          break;
-        case "userContextBanking.label":
-          identity.l10nId = "user-context-banking";
-          break;
-        case "userContextShopping.label":
-          identity.l10nId = "user-context-shopping";
-          break;
-      }
-      delete identity.l10nID;
-      delete identity.accessKey;
-    }
-
-    data.version = 5;
-
-    return data;
-  },
 };
 
 let path = PathUtils.join(
@@ -753,3 +846,7 @@ let path = PathUtils.join(
   "containers.json"
 );
 export var ContextualIdentityService = new _ContextualIdentityService(path);
+
+export function SiteContainerService() {
+  return ContextualIdentityService;
+}

@@ -1,21 +1,21 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#include "xpcprivate.h"
-#include "xpc_make_class.h"
-
-#include "nsContentUtils.h"
-#include "SystemGlobal.h"
-#include "mozilla/Result.h"
 #include "mozilla/dom/BindingUtils.h"
-#include "mozilla/dom/WebIDLGlobalNameHash.h"
 #include "mozilla/dom/IndexedDatabaseManager.h"
+#include "mozilla/dom/WebIDLGlobalNameHash.h"
 #include "mozilla/ipc/BackgroundUtils.h"
 #include "mozilla/ipc/PBackgroundSharedTypes.h"
 #include "mozilla/net/CookieJarSettings.h"
+#include "mozilla/Result.h"
+
+#include "nsContentUtils.h"
+#include "SystemGlobal.h"
+#include "xpc_make_class.h"
+#include "xpcprivate.h"
+
+#include "js/loader/ModuleLoaderBase.h"
 
 using namespace mozilla::dom;
 
@@ -27,6 +27,14 @@ SystemGlobal::SystemGlobal()
       mPrincipal(nsContentUtils::GetSystemPrincipal()),
       mCookieJarSettings(mozilla::net::CookieJarSettings::Create(mPrincipal)),
       mWrapper(nullptr) {}
+
+SystemGlobal::~SystemGlobal() = default;
+
+void SystemGlobal::InitModuleLoader(
+    JS::loader::ModuleLoaderBase* aModuleLoader) {
+  MOZ_ASSERT(!mModuleLoader);
+  mModuleLoader = aModuleLoader;
+}
 // XXX(nika): It appears we don't have support for mayresolve hooks in
 // nsIXPCScriptable, and I don't really want to add it because I'd rather just
 // kill nsIXPCScriptable alltogether, so we don't use it here.
@@ -111,6 +119,12 @@ SystemGlobal::Resolve(nsIXPConnectWrappedNative* wrapper, JSContext* cx,
       return NS_ERROR_FAILURE;
     }
     *resolvedp = true;
+  } else if (id == xpccx->GetStringID(XPCJSContext::IDX_STORAGE)) {
+    *_retval = xpc::SandboxCreateStorage(cx, obj);
+    if (!*_retval) {
+      return NS_ERROR_FAILURE;
+    }
+    *resolvedp = true;
   }
 
   return NS_OK;
@@ -129,7 +143,8 @@ SystemGlobal::NewEnumerate(nsIXPConnectWrappedNative* wrapper, JSContext* cx,
       !properties.append(xpccx->GetStringID(XPCJSContext::IDX_INDEXEDDB)) ||
       !properties.append(
           xpccx->GetStringID(XPCJSContext::IDX_STRUCTUREDCLONE)) ||
-      !properties.append(xpccx->GetStringID(XPCJSContext::IDX_LOCKS))) {
+      !properties.append(xpccx->GetStringID(XPCJSContext::IDX_LOCKS)) ||
+      !properties.append(xpccx->GetStringID(XPCJSContext::IDX_STORAGE))) {
     return NS_ERROR_FAILURE;
   }
 

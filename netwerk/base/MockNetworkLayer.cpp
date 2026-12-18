@@ -1,14 +1,13 @@
-/* -*- Mode: C++; tab-width: 2; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim:set ts=2 sw=2 sts=2 et cindent: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "MockNetworkLayer.h"
+
 #include "MockNetworkLayerController.h"
 #include "nsSocketTransportService2.h"
-#include "prmem.h"
 #include "prio.h"
+#include "prmem.h"
 
 namespace mozilla::net {
 
@@ -16,10 +15,12 @@ static PRDescIdentity sMockNetworkLayerIdentity;
 static PRIOMethods sMockNetworkLayeyMethods;
 static PRIOMethods* sMockNetworkLayeyMethodsPtr = nullptr;
 
-// Not used for now.
 class MockNetworkSecret {
  public:
   MockNetworkSecret() = default;
+
+  // The address the socket was asked to connect to.
+  NetAddr mPeerAddr;
 };
 
 static PRStatus MockNetworkConnect(PRFileDesc* fd, const PRNetAddr* addr,
@@ -31,6 +32,19 @@ static PRStatus MockNetworkConnect(PRFileDesc* fd, const PRNetAddr* addr,
   netAddr.ToAddrPortString(addrPort);
   SOCKET_LOG(
       ("MockNetworkConnect %p connect to [%s]\n", secret, addrPort.get()));
+  secret->mPeerAddr = netAddr;
+  if (FindBlockedTCPConnect(netAddr)) {
+    SOCKET_LOG(("MockNetworkConnect %p connect to [%s] blocked\n", secret,
+                addrPort.get()));
+    PR_SetError(PR_CONNECT_REFUSED_ERROR, 0);
+    return PR_FAILURE;
+  }
+  if (FindPausedTCPConnect(netAddr)) {
+    SOCKET_LOG(("MockNetworkConnect %p connect to [%s] paused\n", secret,
+                addrPort.get()));
+    PR_SetError(PR_IN_PROGRESS_ERROR, 0);
+    return PR_FAILURE;
+  }
   mozilla::net::NetAddr redirected;
   if (FindNetAddrOverride(netAddr, redirected)) {
     redirected.ToAddrPortString(addrPort);
@@ -52,6 +66,12 @@ static PRInt32 MockNetworkSend(PRFileDesc* fd, const void* buf, PRInt32 amount,
 
   MockNetworkSecret* secret = reinterpret_cast<MockNetworkSecret*>(fd->secret);
   SOCKET_LOG(("MockNetworkSend %p\n", secret));
+
+  if (FindPausedTCPWrite(secret->mPeerAddr)) {
+    SOCKET_LOG(("MockNetworkSend %p write paused\n", secret));
+    PR_SetError(PR_WOULD_BLOCK_ERROR, 0);
+    return -1;
+  }
 
   PRInt32 rv =
       (fd->lower->methods->send)(fd->lower, buf, amount, flags, timeout);
@@ -77,6 +97,19 @@ static PRInt32 MockNetworkRecv(PRFileDesc* fd, void* buf, PRInt32 amount,
 
 static PRInt32 MockNetworkRead(PRFileDesc* fd, void* buf, PRInt32 amount) {
   return MockNetworkRecv(fd, buf, amount, 0, PR_INTERVAL_NO_WAIT);
+}
+
+static PRInt16 MockNetworkPoll(PRFileDesc* fd, PRInt16 in_flags,
+                               PRInt16* out_flags) {
+  MOZ_RELEASE_ASSERT(fd->identity == sMockNetworkLayerIdentity);
+
+  // Don't report a socket with paused writes as writable, or the caller would
+  // keep trying to write.
+  MockNetworkSecret* secret = reinterpret_cast<MockNetworkSecret*>(fd->secret);
+  if (FindPausedTCPWrite(secret->mPeerAddr)) {
+    in_flags &= ~PR_POLL_WRITE;
+  }
+  return fd->lower->methods->poll(fd->lower, in_flags, out_flags);
 }
 
 static PRStatus MockNetworkClose(PRFileDesc* fd) {
@@ -107,6 +140,30 @@ static PRInt32 MockNetworkSendTo(PRFileDesc* fd, const void* buf,
   MockNetworkSecret* secret = reinterpret_cast<MockNetworkSecret*>(fd->secret);
   SOCKET_LOG(("MockNetworkSendTo %p", secret));
   mozilla::net::NetAddr netAddr(addr);
+  if (FindFailedUDPAddr(netAddr)) {
+    nsAutoCString addrPort;
+    netAddr.ToAddrPortString(addrPort);
+    SOCKET_LOG(
+        ("MockNetworkSendTo %p addr [%s] failed", secret, addrPort.get()));
+    PR_SetError(PR_CONNECT_REFUSED_ERROR, 0);
+    return -1;
+  }
+  if (FindResetUDPAddr(netAddr)) {
+    nsAutoCString addrPort;
+    netAddr.ToAddrPortString(addrPort);
+    SOCKET_LOG(
+        ("MockNetworkSendTo %p addr [%s] reset", secret, addrPort.get()));
+    PR_SetError(PR_CONNECT_RESET_ERROR, 0);
+    return -1;
+  }
+  if (FindWouldBlockUDPAddr(netAddr)) {
+    nsAutoCString addrPort;
+    netAddr.ToAddrPortString(addrPort);
+    SOCKET_LOG(
+        ("MockNetworkSendTo %p addr [%s] would block", secret, addrPort.get()));
+    PR_SetError(PR_WOULD_BLOCK_ERROR, 0);
+    return -1;
+  }
   if (FindBlockedUDPAddr(netAddr)) {
     nsAutoCString addrPort;
     netAddr.ToAddrPortString(addrPort);
@@ -147,6 +204,7 @@ nsresult AttachMockNetworkLayer(PRFileDesc* fd) {
     sMockNetworkLayeyMethods.write = MockNetworkWrite;
     sMockNetworkLayeyMethods.recv = MockNetworkRecv;
     sMockNetworkLayeyMethods.read = MockNetworkRead;
+    sMockNetworkLayeyMethods.poll = MockNetworkPoll;
     sMockNetworkLayeyMethods.close = MockNetworkClose;
     sMockNetworkLayeyMethods.sendto = MockNetworkSendTo;
     sMockNetworkLayeyMethods.recvfrom = MockNetworkRecvFrom;

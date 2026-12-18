@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -152,6 +150,13 @@ nsresult LocalStorageManager::GetStorageInternal(
   nsAutoCString originKey;
   nsAutoCString quotaKey;
 
+  // Throw if this process shouldn't have local storage access for this origin.
+  if (!mozilla::ipc::BackgroundChild::ValidatePrincipal(aStoragePrincipal,
+                                                        {})) {
+    MOZ_ASSERT_UNREACHABLE("ValidatePrincipal failure in GetStorageInternal");
+    return NS_ERROR_NOT_AVAILABLE;
+  }
+
   aStoragePrincipal->OriginAttributesRef().CreateSuffix(originAttrSuffix);
 
   nsresult rv = aStoragePrincipal->GetStorageOriginKey(originKey);
@@ -199,13 +204,6 @@ nsresult LocalStorageManager::GetStorageInternal(
       return NS_ERROR_FAILURE;
     }
 
-    ::mozilla::ipc::PrincipalInfo principalInfo;
-    rv = mozilla::ipc::PrincipalToPrincipalInfo(aStoragePrincipal,
-                                                &principalInfo);
-    if (NS_WARN_IF(NS_FAILED(rv))) {
-      return rv;
-    }
-
     uint32_t privateBrowsingId;
     rv = aStoragePrincipal->GetPrivateBrowsingId(&privateBrowsingId);
     if (NS_WARN_IF(NS_FAILED(rv))) {
@@ -226,7 +224,8 @@ nsresult LocalStorageManager::GetStorageInternal(
 
     MOZ_ALWAYS_TRUE(
         backgroundActor->SendPBackgroundLocalStorageCacheConstructor(
-            actor, principalInfo, originKey, privateBrowsingId));
+            actor, WrapNotNull(aStoragePrincipal), originKey,
+            privateBrowsingId));
 
     cache->SetActor(actor);
 #endif
@@ -342,7 +341,7 @@ void LocalStorageManager::ClearCaches(uint32_t aUnloadFlags,
       continue;
     }
 
-    CacheOriginHashtable* table = cacheEntry.GetWeak();
+    CacheOriginHashtable* table = cacheEntry.GetRawPtr();
 
     for (auto iter2 = table->Iter(); !iter2.Done(); iter2.Next()) {
       LocalStorageCache* cache = iter2.Get()->cache();
@@ -376,7 +375,8 @@ nsresult LocalStorageManager::Observe(const char* aTopic,
     return NS_OK;
   }
 
-  if (!strcmp(aTopic, "browser:purge-sessionStorage")) {
+  if (!strcmp(aTopic, "browser:purge-sessionStorage") ||
+      !strcmp(aTopic, "extension:purge-sessionStorage")) {
     // This is only meant for SessionStorageManager.
     return NS_OK;
   }

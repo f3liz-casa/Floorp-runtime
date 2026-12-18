@@ -1,5 +1,4 @@
-/* -*- Mode: Java; c-basic-offset: 4; tab-width: 20; indent-tabs-mode: nil; -*-
- * This Source Code Form is subject to the terms of the Mozilla Public
+/* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this file,
  * You can obtain one at http://mozilla.org/MPL/2.0/. */
 
@@ -42,6 +41,8 @@ public final class XPCOMEventTarget extends JNIObject implements IXPCOMEventTarg
   /**
    * Runs the provided runnable on the launcher thread. If this method is called from the launcher
    * thread itself, the runnable will be executed immediately and synchronously.
+   *
+   * @param runnable the runnable to run
    */
   public static void runOnLauncherThread(@NonNull final Runnable runnable) {
     final IXPCOMEventTarget launcherThread = launcherThread();

@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -73,21 +71,20 @@ static void PrintDisplayItemTo(nsDisplayListBuilder* aBuilder,
     string.Append('-');
     string.AppendInt((uint64_t)aItem);
     aStream << nsPrintfCString("<a href=\"javascript:ViewImage('%s')\">",
-                               string.BeginReading());
+                               string.get());
   }
 #endif
 
   aStream << nsPrintfCString(
       "%s p=0x%p f=0x%p(%s) key=%d %sbounds(%d,%d,%d,%d) "
-      "componentAlpha(%d,%d,%d,%d) clip(%s) asr(%s) clipChain(%s)%s ",
+      "componentAlpha(%d,%d,%d,%d) clip(%s) asr(%s) clipChain(%s) ",
       aItem->Name(), aItem, (void*)f, NS_ConvertUTF16toUTF8(contentData).get(),
       aItem->GetPerFrameKey(),
       (aItem->ZIndex() ? nsPrintfCString("z=%d ", aItem->ZIndex()).get() : ""),
       rect.x, rect.y, rect.width, rect.height, component.x, component.y,
       component.width, component.height, clip.ToString().get(),
       ActiveScrolledRoot::ToString(aItem->GetActiveScrolledRoot()).get(),
-      DisplayItemClipChain::ToString(aItem->GetClipChain()).get(),
-      (aBuilder && aItem->IsUniform(aBuilder)) ? " uniform" : "");
+      DisplayItemClipChain::ToString(aItem->GetClipChain()).get());
 
   for (auto iter = opaque.RectIter(); !iter.Done(); iter.Next()) {
     const nsRect& r = iter.Get();
@@ -164,7 +161,7 @@ static void PrintDisplayItemTo(nsDisplayListBuilder* aBuilder,
     nsCString string(aItem->Name());
     string.Append('-');
     string.AppendInt((uint64_t)aItem);
-    aStream << nsPrintfCString("<br><img id=\"%s\">\n", string.BeginReading());
+    aStream << nsPrintfCString("<br><img id=\"%s\">\n", string.get());
   }
 #endif
 

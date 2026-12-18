@@ -1,18 +1,17 @@
-/* -*- Mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim:set et sw=2 ts=4: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#include "nsIObserverService.h"
 #include "nsNetworkLinkService.h"
-#include "nsString.h"
-#include "mozilla/Logging.h"
-#include "mozilla/IntegerPrintfMacros.h"
-#include "nsNetAddr.h"
 
-#include "mozilla/StaticPrefs_network.h"
+#include "../LinkServiceCommon.h"
+#include "mozilla/IntegerPrintfMacros.h"
+#include "mozilla/Logging.h"
 #include "mozilla/Services.h"
+#include "mozilla/StaticPrefs_network.h"
+#include "nsIObserverService.h"
+#include "nsNetAddr.h"
+#include "nsString.h"
 
 using namespace mozilla;
 
@@ -55,6 +54,25 @@ nsNetworkLinkService::GetNetworkID(nsACString& aNetworkID) {
   }
 
   mNetlinkSvc->GetNetworkID(aNetworkID);
+  return NS_OK;
+}
+
+NS_IMETHODIMP
+nsNetworkLinkService::GetNetworkIDSeed(nsACString& aSeed) {
+  aSeed = GetNetworkIdSeed();
+  return NS_OK;
+}
+
+NS_IMETHODIMP
+nsNetworkLinkService::MatchNetworkID(const nsACString& aNetworkID,
+                                     const nsACString& aSeed,
+                                     nsACString& aMatchingNetworkID,
+                                     bool* aResult) {
+  if (!mNetlinkSvc) {
+    return NS_ERROR_NOT_AVAILABLE;
+  }
+
+  *aResult = mNetlinkSvc->MatchNetworkID(aNetworkID, aSeed, aMatchingNetworkID);
   return NS_OK;
 }
 
@@ -214,4 +232,14 @@ void nsNetworkLinkService::NotifyObservers(const char* aTopic,
 // static
 bool nsINetworkLinkService::HasNonLocalIPv6Address() {
   return mozilla::net::NetlinkService::HasNonLocalIPv6Address();
+}
+
+NS_IMETHODIMP
+nsNetworkLinkService::GetNetworkInterfaces(
+    nsTArray<RefPtr<nsINetworkInterface>>& aNetworkInterfaces) {
+  if (!mNetlinkSvc) {
+    return NS_ERROR_NOT_AVAILABLE;
+  }
+
+  return mNetlinkSvc->GetNetworkInterfaces(aNetworkInterfaces);
 }

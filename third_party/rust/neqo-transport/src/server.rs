@@ -9,6 +9,7 @@
 use std::{
     cell::RefCell,
     cmp::min,
+    collections::VecDeque,
     fmt::{self, Display, Formatter},
     num::NonZeroUsize,
     ops::{Deref, DerefMut},
@@ -17,23 +18,22 @@ use std::{
     time::Instant,
 };
 
-use neqo_common::{
-    event::Provider as _, hex, qdebug, qerror, qinfo, qlog::Qlog, qtrace, qwarn, Datagram, Role,
-    Tos,
-};
-use neqo_crypto::{
-    encode_ech_config, AntiReplay, Cipher, PrivateKey, PublicKey, ZeroRttCheckResult,
-    ZeroRttChecker,
+use neqo_common::{Datagram, Role, Tos, event::Provider as _, hex::Hex, qlog::Qlog};
+use nss::{
+    AntiReplay, Cipher, PrivateKey, PublicKey, ZeroRttCheckResult, ZeroRttChecker,
+    encode_ech_config,
 };
 use rustc_hash::FxHashSet as HashSet;
+use tracing::{debug, error, info, trace, warn};
 
 pub use crate::addr_valid::ValidateAddress;
 use crate::{
+    ConnectionParameters, OutputBatch, Res, Version,
     addr_valid::{AddressValidation, AddressValidationResult},
     cid::{ConnectionId, ConnectionIdGenerator, ConnectionIdRef},
     connection::{Connection, Output, State},
-    packet::{self, MIN_INITIAL_PACKET_SIZE},
-    ConnectionParameters, OutputBatch, Res, Version,
+    packet::{self, MIN_INITIAL_PACKET_SIZE, Public},
+    saved::SavedDatagram,
 };
 
 /// A `ServerZeroRttChecker` is a simple wrapper around a single checker.
@@ -67,7 +67,7 @@ struct InitialDetails {
 }
 
 impl InitialDetails {
-    fn new(packet: &packet::Public) -> Self {
+    fn new(packet: &Public) -> Self {
         Self {
             src_cid: ConnectionId::from(packet.scid()),
             dst_cid: ConnectionId::from(packet.dcid()),
@@ -121,6 +121,12 @@ pub struct Server {
     qlog_dir: Option<PathBuf>,
     /// Encrypted client hello (ECH) configuration.
     ech_config: Option<EchConfig>,
+    /// Remaining datagrams of a batch of datagrams provided via
+    /// [`Server::process_multiple`]. An earlier datagram in the batch required
+    /// an immediate return without further processing of the remaining
+    /// datagrams. To be processed on consecutive calls to
+    /// [`Server::process_multiple`].
+    saved_datagrams: VecDeque<SavedDatagram>,
 }
 
 impl Server {
@@ -158,6 +164,7 @@ impl Server {
             address_validation: Rc::new(RefCell::new(validation)),
             qlog_dir: None,
             ech_config: None,
+            saved_datagrams: VecDeque::new(),
         })
     }
 
@@ -195,13 +202,36 @@ impl Server {
         self.ech_config.as_ref().map_or(&[], |cfg| &cfg.encoded)
     }
 
+    /// Writes address validation fuzzing corpus data.
+    #[cfg(feature = "build-fuzzing-corpus")]
+    fn write_addr_valid_corpus(peer: std::net::SocketAddr, token: &[u8]) {
+        let mut d = Vec::new();
+        match peer.ip() {
+            std::net::IpAddr::V4(ip) => {
+                let bytes = ip.octets();
+                d.push(u8::try_from(bytes.len()).expect("IP address len fits in u8"));
+                d.extend_from_slice(&bytes);
+            }
+            std::net::IpAddr::V6(ip) => {
+                let bytes = ip.octets();
+                d.push(u8::try_from(bytes.len()).expect("IP address len fits in u8"));
+                d.extend_from_slice(&bytes);
+            }
+        }
+        d.extend_from_slice(&peer.port().to_be_bytes());
+        d.extend_from_slice(token);
+        neqo_common::write_item_to_fuzzing_corpus("addr_valid", &d);
+    }
+
     fn handle_initial(
         &mut self,
         initial: InitialDetails,
         dgram: Datagram<impl AsRef<[u8]> + AsMut<[u8]>>,
         now: Instant,
     ) -> Output {
-        qdebug!("[{self}] Handle initial");
+        debug!("[{self}] Handle initial");
+        #[cfg(feature = "build-fuzzing-corpus")]
+        Self::write_addr_valid_corpus(dgram.source(), &initial.token);
         let res = self
             .address_validation
             .borrow()
@@ -213,7 +243,18 @@ impl Server {
                 self.accept_connection(initial, dgram, Some(orig_dcid), now)
             }
             AddressValidationResult::Validate => {
-                qinfo!("[{self}] Send retry for {:?}", initial.dst_cid);
+                info!("[{self}] Send retry for {:?}", initial.dst_cid);
+
+                // > This Destination Connection ID MUST be at least 8 bytes in length.
+                //
+                // <https://www.rfc-editor.org/rfc/rfc9000.html#section-7.2>
+                if initial.dst_cid.len() < 8 {
+                    error!(
+                        "[{self}] DCID too short ({} bytes), dropping packet",
+                        initial.dst_cid.len()
+                    );
+                    return Output::None;
+                }
 
                 let res = self.address_validation.borrow().generate_retry_token(
                     &initial.dst_cid,
@@ -221,7 +262,7 @@ impl Server {
                     now,
                 );
                 let Ok(token) = res else {
-                    qerror!("[{self}] unable to generate token, dropping packet");
+                    error!("[{self}] unable to generate token, dropping packet");
                     return Output::None;
                 };
                 if let Some(new_dcid) = self.cid_generator.borrow_mut().generate_cid() {
@@ -234,11 +275,11 @@ impl Server {
                     );
                     packet.map_or_else(
                         |_| {
-                            qerror!("[{self}] unable to encode retry, dropping packet");
+                            error!("[{self}] unable to encode retry, dropping packet");
                             Output::None
                         },
                         |p| {
-                            qdebug!(
+                            debug!(
                                 "[{self}] type={:?} path:{} {}->{} {:?} len {}",
                                 packet::Type::Retry,
                                 initial.dst_cid,
@@ -256,14 +297,14 @@ impl Server {
                         },
                     )
                 } else {
-                    qerror!("[{self}] no connection ID for retry, dropping packet");
+                    error!("[{self}] no connection ID for retry, dropping packet");
                     Output::None
                 }
             }
         }
     }
 
-    fn create_qlog_trace(&self, odcid: ConnectionIdRef<'_>) -> Qlog {
+    fn create_qlog_trace(&self, odcid: ConnectionIdRef<'_>, now: Instant) -> Qlog {
         self.qlog_dir
             .as_ref()
             .map_or_else(Qlog::disabled, |qlog_dir| {
@@ -273,9 +314,10 @@ impl Server {
                     Some("Neqo server qlog".to_string()),
                     Some("Neqo server qlog".to_string()),
                     format!("server-{odcid}"),
+                    now,
                 )
                 .unwrap_or_else(|e| {
-                    qerror!("failed to create Qlog: {e}");
+                    error!("failed to create Qlog: {e}");
                     Qlog::disabled()
                 })
             })
@@ -286,24 +328,28 @@ impl Server {
         c: &mut Connection,
         initial: InitialDetails,
         orig_dcid: Option<ConnectionId>,
-    ) {
+        now: Instant,
+    ) -> Res<()> {
         let zcheck = self.zero_rtt_checker.clone();
         if c.server_enable_0rtt(&self.anti_replay, zcheck).is_err() {
-            qwarn!("[{self}] Unable to enable 0-RTT");
+            warn!("[{self}] Unable to enable 0-RTT");
+        }
+        if !self.ciphers.is_empty() {
+            c.set_ciphers(&self.ciphers)?;
         }
         if let Some(odcid) = &orig_dcid {
             // There was a retry, so set the connection IDs for.
             c.set_retry_cids(odcid, initial.src_cid, &initial.dst_cid);
         }
         c.set_validation(&self.address_validation);
-        c.set_qlog(self.create_qlog_trace(orig_dcid.unwrap_or(initial.dst_cid).as_cid_ref()));
-        if let Some(cfg) = &self.ech_config {
-            if c.server_enable_ech(cfg.config, &cfg.public_name, &cfg.sk, &cfg.pk)
+        c.set_qlog(self.create_qlog_trace(orig_dcid.unwrap_or(initial.dst_cid).as_cid_ref(), now));
+        if let Some(cfg) = &self.ech_config
+            && c.server_enable_ech(cfg.config, &cfg.public_name, &cfg.sk, &cfg.pk)
                 .is_err()
-            {
-                qwarn!("[{self}] Unable to enable ECH");
-            }
+        {
+            warn!("[{self}] Unable to enable ECH");
         }
+        Ok(())
     }
 
     fn accept_connection(
@@ -313,7 +359,7 @@ impl Server {
         orig_dcid: Option<ConnectionId>,
         now: Instant,
     ) -> Output {
-        qinfo!(
+        info!(
             "[{self}] Accept connection {:?}",
             orig_dcid.as_ref().unwrap_or(&initial.dst_cid)
         );
@@ -331,16 +377,22 @@ impl Server {
 
         match sconn {
             Ok(mut c) => {
-                self.setup_connection(&mut c, initial, orig_dcid);
+                if let Err(e) = self.setup_connection(&mut c, initial, orig_dcid, now) {
+                    warn!("[{self}] Unable to set up connection: {e}");
+                    return Output::None;
+                }
                 let out = c.process(Some(dgram), now);
                 self.connections.push(Rc::new(RefCell::new(c)));
                 out
             }
             Err(e) => {
-                qwarn!("[{self}] Unable to create connection");
+                warn!("[{self}] Unable to create connection");
                 if e == crate::Error::VersionNegotiation {
                     crate::qlog::server_version_information_failed(
-                        &self.create_qlog_trace(orig_dcid.unwrap_or(initial.dst_cid).as_cid_ref()),
+                        &mut self.create_qlog_trace(
+                            orig_dcid.unwrap_or(initial.dst_cid).as_cid_ref(),
+                            now,
+                        ),
                         self.conn_params.get_versions().all(),
                         initial.version.wire_version(),
                         now,
@@ -351,113 +403,157 @@ impl Server {
         }
     }
 
-    fn process_input(
+    /// Process new input datagrams on the connection.
+    pub fn process_multiple_input<
+        A: AsRef<[u8]> + AsMut<[u8]>,
+        I: IntoIterator<Item = Datagram<A>>,
+    >(
         &mut self,
-        mut dgram: Datagram<impl AsRef<[u8]> + AsMut<[u8]>>,
+        dgrams: I,
         now: Instant,
-        max_datagrams: NonZeroUsize,
     ) -> OutputBatch {
-        qtrace!("Process datagram: {}", hex(&dgram[..]));
-
-        // This is only looking at the first packet header in the datagram.
-        // All packets in the datagram are routed to the same connection.
-        let len = dgram.len();
-        let destination = dgram.destination();
-        let source = dgram.source();
-        let res = packet::Public::decode(&mut dgram[..], self.cid_generator.borrow().as_decoder());
-        let Ok((packet, _remainder)) = res else {
-            qtrace!("[{self}] Discarding {dgram:?}");
-            return OutputBatch::None;
-        };
-
-        // Finding an existing connection. Should be the most common case.
-        if let Some(c) = self
-            .connections
-            .iter_mut()
-            .find(|c| c.borrow().is_valid_local_cid(packet.dcid()))
-        {
-            return c
-                .borrow_mut()
-                .process_multiple(Some(dgram), now, max_datagrams);
+        // Process input datagrams from previous call.
+        while let Some(SavedDatagram { d, t }) = self.saved_datagrams.pop_front() {
+            if let OutputBatch::DatagramBatch(b) = self.process_input(std::iter::once(d), t) {
+                self.saved_datagrams
+                    .extend(dgrams.into_iter().map(|d| SavedDatagram {
+                        d: d.to_owned(),
+                        t: now,
+                    }));
+                return OutputBatch::DatagramBatch(b);
+            }
         }
 
-        if packet.packet_type() == packet::Type::Short {
-            // TODO send a stateless reset here.
-            qtrace!("[{self}] Short header packet for an unknown connection");
-            return OutputBatch::None;
+        // Process input datagrams from this call.
+        if let o @ OutputBatch::DatagramBatch(_) = self.process_input(dgrams, now) {
+            return o;
         }
 
-        if packet.packet_type() == packet::Type::OtherVersion
-            || (packet.packet_type() == packet::Type::Initial
-                && !self
-                    .conn_params
-                    .get_versions()
-                    .all()
-                    .contains(&packet.version().expect("packet has version")))
-        {
-            if len < MIN_INITIAL_PACKET_SIZE {
-                qdebug!("[{self}] Unsupported version: too short");
-                return OutputBatch::None;
+        OutputBatch::None
+    }
+
+    // Process a new input datagram on the connection.
+    fn process_input<A: AsRef<[u8]> + AsMut<[u8]>, I: IntoIterator<Item = Datagram<A>>>(
+        &mut self,
+        dgrams: I,
+        now: Instant,
+    ) -> OutputBatch {
+        let mut dgrams = dgrams.into_iter();
+        while let Some(mut dgram) = dgrams.next() {
+            trace!("Process datagram: {}", Hex::new(&dgram[..]));
+
+            // This is only looking at the first packet header in the datagram.
+            // All packets in the datagram are routed to the same connection.
+            let len = dgram.len();
+            let destination = dgram.destination();
+            let source = dgram.source();
+            let res = Public::decode_server(&mut dgram[..], &*self.cid_generator.borrow());
+            let Ok((packet, _remainder)) = res else {
+                trace!("[{self}] Discarding {dgram:?}");
+                continue;
+            };
+
+            // Finding an existing connection. Should be the most common case.
+            if let Some(c) = self
+                .connections
+                .iter_mut()
+                .find(|c| c.borrow().is_valid_local_cid(packet.dcid()))
+            {
+                c.borrow_mut().process_input(dgram, now);
+                continue;
             }
 
-            qdebug!("[{self}] Unsupported version: {:x}", packet.wire_version());
-            let vn = packet::Builder::version_negotiation(
-                &packet.scid()[..],
-                &packet.dcid()[..],
-                packet.wire_version(),
-                self.conn_params.get_versions().all(),
-            );
-            qdebug!(
-                "[{self}] type={:?} path:{} {}->{} {:?} len {}",
-                packet::Type::VersionNegotiation,
-                packet.dcid(),
-                destination,
-                source,
-                Tos::default(),
-                vn.len(),
-            );
+            if packet.packet_type() == packet::Type::Short {
+                // TODO send a stateless reset here.
+                trace!("[{self}] Short header packet for an unknown connection");
+                continue;
+            }
 
-            crate::qlog::server_version_information_failed(
-                &self.create_qlog_trace(packet.dcid()),
-                self.conn_params.get_versions().all(),
-                packet.wire_version(),
-                now,
-            );
-
-            return OutputBatch::DatagramBatch(
-                Datagram::new(destination, source, Tos::default(), vn).into(),
-            );
-        }
-
-        match packet.packet_type() {
-            packet::Type::Initial => {
+            if packet.packet_type() == packet::Type::OtherVersion
+                || (packet.packet_type() == packet::Type::Initial
+                    && !self
+                        .conn_params
+                        .get_versions()
+                        .all()
+                        .contains(&packet.version().expect("packet has version")))
+            {
                 if len < MIN_INITIAL_PACKET_SIZE {
-                    qdebug!("[{self}] Drop initial: too short");
-                    return OutputBatch::None;
+                    debug!("[{self}] Unsupported version: too short");
+                    continue;
                 }
-                // Copy values from `packet` because they are currently still borrowing from
-                // `dgram`.
-                let initial = InitialDetails::new(&packet);
-                self.handle_initial(initial, dgram, now).into()
-            }
-            packet::Type::ZeroRtt => {
-                qdebug!(
-                    "[{self}] Dropping 0-RTT for unknown connection {}",
-                    ConnectionId::from(packet.dcid())
+
+                debug!("[{self}] Unsupported version: {:x}", packet.wire_version());
+                let vn = packet::Builder::version_negotiation(
+                    &packet.scid()[..],
+                    &packet.dcid()[..],
+                    packet.wire_version(),
+                    self.conn_params.get_versions().all(),
                 );
-                OutputBatch::None
+                debug!(
+                    "[{self}] type={:?} path:{} {destination}->{source} {:?} len {}",
+                    packet::Type::VersionNegotiation,
+                    packet.dcid(),
+                    Tos::default(),
+                    vn.len(),
+                );
+
+                crate::qlog::server_version_information_failed(
+                    &mut self.create_qlog_trace(packet.dcid(), now),
+                    self.conn_params.get_versions().all(),
+                    packet.wire_version(),
+                    now,
+                );
+
+                self.saved_datagrams.extend(dgrams.map(|d| SavedDatagram {
+                    d: d.to_owned(),
+                    t: now,
+                }));
+
+                return OutputBatch::DatagramBatch(
+                    Datagram::new(destination, source, Tos::default(), vn).into(),
+                );
             }
-            packet::Type::OtherVersion => unreachable!(),
-            _ => {
-                qtrace!("[{self}] Not an initial packet");
-                OutputBatch::None
+
+            match packet.packet_type() {
+                packet::Type::Initial => {
+                    if len < MIN_INITIAL_PACKET_SIZE {
+                        debug!("[{self}] Drop initial: too short");
+                        continue;
+                    }
+                    // Copy values from `packet` because they are currently still borrowing from
+                    // `dgram`.
+                    let initial = InitialDetails::new(&packet);
+                    if let o @ Output::Datagram(_) = self.handle_initial(initial, dgram, now) {
+                        self.saved_datagrams.extend(dgrams.map(|d| SavedDatagram {
+                            d: d.to_owned(),
+                            t: now,
+                        }));
+                        return o.into();
+                    }
+                }
+                packet::Type::ZeroRtt => {
+                    debug!(
+                        "[{self}] Dropping 0-RTT for unknown connection {}",
+                        ConnectionId::from(packet.dcid())
+                    );
+                }
+                packet::Type::OtherVersion => unreachable!(),
+                _ => {
+                    trace!("[{self}] Not an initial packet");
+                }
             }
         }
+
+        OutputBatch::None
     }
 
     /// Iterate through the pending connections looking for any that might want
     /// to send a datagram.  Stop at the first one that does.
     fn process_next_output(&mut self, now: Instant, max_datagrams: NonZeroUsize) -> OutputBatch {
+        assert!(
+            self.saved_datagrams.is_empty(),
+            "Always process all inbound datagrams first."
+        );
         let mut callback = None;
 
         for connection in &mut self.connections {
@@ -487,33 +583,39 @@ impl Server {
     /// datagram only.
     #[expect(clippy::missing_panics_doc, reason = "see expect()")]
     #[must_use]
-    pub fn process<A: AsRef<[u8]> + AsMut<[u8]>>(
+    pub fn process<A: AsRef<[u8]> + AsMut<[u8]>, I: IntoIterator<Item = Datagram<A>>>(
         &mut self,
-        dgram: Option<Datagram<A>>,
+        dgrams: I,
         now: Instant,
     ) -> Output {
-        self.process_multiple(dgram, now, 1.try_into().expect(">0"))
+        self.process_multiple(dgrams, now, NonZeroUsize::MIN)
             .try_into()
             .expect("max_datagrams is 1")
     }
 
-    pub fn process_multiple(
+    pub fn process_multiple<A: AsRef<[u8]> + AsMut<[u8]>, I: IntoIterator<Item = Datagram<A>>>(
         &mut self,
-        dgram: Option<Datagram<impl AsRef<[u8]> + AsMut<[u8]>>>,
+        dgrams: I,
         now: Instant,
         max_datagrams: NonZeroUsize,
     ) -> OutputBatch {
-        let out = dgram
-            .map_or(OutputBatch::None, |d| {
-                self.process_input(d, now, max_datagrams)
-            })
-            .or_else(|| self.process_next_output(now, max_datagrams));
+        if let o @ OutputBatch::DatagramBatch(_) = self.process_multiple_input(dgrams, now) {
+            // Return immediately. Do any maintenance on next call.
+            return o;
+        }
+
+        // Process output datagrams.
+        let maybe_callback = match self.process_next_output(now, max_datagrams) {
+            // Return immediately. Do any maintenance on next call.
+            o @ OutputBatch::DatagramBatch(_) => return o,
+            o @ (OutputBatch::Callback(_) | OutputBatch::None) => o,
+        };
 
         // Clean-up closed connections.
         self.connections
             .retain(|c| !matches!(c.borrow().state(), State::Closed(_)));
 
-        out
+        maybe_callback
     }
 
     /// This lists the connections that have received new events

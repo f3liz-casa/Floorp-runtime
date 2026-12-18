@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 2; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim:set ts=2 sw=2 sts=2 et cindent: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -81,8 +79,7 @@ class SendShutdownToWorkerThread : public MainThreadWorkerControlRunnable {
 
   void DispatchToWorker() {
     MOZ_ASSERT(mTarget);
-    Unused << NS_WARN_IF(
-        NS_FAILED(mTarget->Dispatch(this, NS_DISPATCH_NORMAL)));
+    (void)NS_WARN_IF(NS_FAILED(mTarget->Dispatch(this, NS_DISPATCH_NORMAL)));
     mTarget = nullptr;
   }
 
@@ -232,13 +229,26 @@ static already_AddRefed<DataSourceSurface> CropAndCopyDataSourceSurface(
   }
 
   // Calculate the size of the new SourceSurface.
-  // We cannot keep using aSurface->GetFormat() to create new DataSourceSurface,
-  // since it might be SurfaceFormat::B8G8R8X8 which does not handle opacity,
-  // however the specification explicitly define that "If any of the pixels on
-  // this rectangle are outside the area where the input bitmap was placed, then
-  // they will be transparent black in output."
-  // So, instead, we force the output format to be SurfaceFormat::B8G8R8A8.
-  const SurfaceFormat format = SurfaceFormat::B8G8R8A8;
+  // We cannot keep using an opaque format like SurfaceFormat::B8G8R8X8 to
+  // create new DataSourceSurface, since it does not handle opacity, however the
+  // specification explicitly define that "If any of the pixels on this
+  // rectangle are outside the area where the input bitmap was placed, then they
+  // will be transparent black in output."
+  // So, instead, we use the format with alpha in the same channel order.
+  SurfaceFormat format = aSurface->GetFormat();
+  switch (format) {
+    case SurfaceFormat::B8G8R8X8:
+      format = SurfaceFormat::B8G8R8A8;
+      break;
+    case SurfaceFormat::R8G8B8X8:
+      format = SurfaceFormat::R8G8B8A8;
+      break;
+    case SurfaceFormat::X8R8G8B8:
+      format = SurfaceFormat::A8R8G8B8;
+      break;
+    default:
+      break;
+  }
   const int bytesPerPixel = BytesPerPixel(format);
   const IntSize dstSize =
       IntSize(positiveCropRect.width, positiveCropRect.height);
@@ -307,37 +317,28 @@ static already_AddRefed<DataSourceSurface> ScaleDataSourceSurface(
   const int bytesPerPixel = BytesPerPixel(format);
 
   const IntSize srcSize = aSurface->GetSize();
-  int32_t tmp;
-
-  CheckedInt<int32_t> checked;
-  CheckedInt<int32_t> dstWidth(
-      aOptions.mResizeWidth.WasPassed() ? aOptions.mResizeWidth.Value() : 0);
-  CheckedInt<int32_t> dstHeight(
-      aOptions.mResizeHeight.WasPassed() ? aOptions.mResizeHeight.Value() : 0);
-
-  if (!dstWidth.isValid() || !dstHeight.isValid()) {
+  Maybe<int32_t> resizeWidth;
+  Maybe<int32_t> resizeHeight;
+  if (aOptions.mResizeWidth.WasPassed()) {
+    CheckedInt<int32_t> checked(aOptions.mResizeWidth.Value());
+    if (!checked.isValid()) {
+      return nullptr;
+    }
+    resizeWidth.emplace(checked.value());
+  }
+  if (aOptions.mResizeHeight.WasPassed()) {
+    CheckedInt<int32_t> checked(aOptions.mResizeHeight.Value());
+    if (!checked.isValid()) {
+      return nullptr;
+    }
+    resizeHeight.emplace(checked.value());
+  }
+  Maybe<IntSize> maybeDstSize =
+      nsLayoutUtils::ComputeResizedSize(srcSize, resizeWidth, resizeHeight);
+  if (!maybeDstSize) {
     return nullptr;
   }
-
-  if (!dstWidth.value()) {
-    checked = srcSize.width * dstHeight;
-    if (!checked.isValid()) {
-      return nullptr;
-    }
-
-    tmp = ceil(checked.value() / double(srcSize.height));
-    dstWidth = tmp;
-  } else if (!dstHeight.value()) {
-    checked = srcSize.height * dstWidth;
-    if (!checked.isValid()) {
-      return nullptr;
-    }
-
-    tmp = ceil(checked.value() / double(srcSize.width));
-    dstHeight = tmp;
-  }
-
-  const IntSize dstSize(dstWidth.value(), dstHeight.value());
+  const IntSize dstSize = *maybeDstSize;
   const int32_t dstStride = dstSize.width * bytesPerPixel;
 
   // Create a new SourceSurface.
@@ -359,9 +360,24 @@ static already_AddRefed<DataSourceSurface> ScaleDataSourceSurface(
   uint8_t* srcBufferPtr = srcMap.GetData();
   uint8_t* dstBufferPtr = dstMap.GetData();
 
-  bool res = Scale(srcBufferPtr, srcSize.width, srcSize.height,
-                   srcMap.GetStride(), dstBufferPtr, dstSize.width,
-                   dstSize.height, dstMap.GetStride(), aSurface->GetFormat());
+  SamplingFilter filter = SamplingFilter::LINEAR;
+  switch (aOptions.mResizeQuality) {
+    case ResizeQuality::Pixelated:
+      filter = SamplingFilter::POINT;
+      break;
+    case ResizeQuality::Medium:
+    case ResizeQuality::High:
+      filter = SamplingFilter::GOOD;
+      break;
+    case ResizeQuality::Low:
+    default:
+      break;
+  }
+
+  bool res =
+      Scale(srcBufferPtr, srcSize.width, srcSize.height, srcMap.GetStride(),
+            dstBufferPtr, dstSize.width, dstSize.height, dstMap.GetStride(),
+            aSurface->GetFormat(), filter);
   if (!res) {
     return nullptr;
   }
@@ -642,7 +658,7 @@ static already_AddRefed<SourceSurface> GetSurfaceFromElement(
 
   RefPtr<SourceSurface> surface = res.GetSourceSurface();
   if (NS_WARN_IF(!surface)) {
-    aRv.Throw(NS_ERROR_DOM_INVALID_STATE_ERR);
+    aRv.ThrowInvalidStateError("The source image could not be decoded");
     return nullptr;
   }
 
@@ -724,7 +740,7 @@ SurfaceFromElementResult ImageBitmap::SurfaceFrom(uint32_t aSurfaceFlags) {
 
   IntSize imageSize(mData->GetSize());
   IntRect imageRect(IntPoint(0, 0), imageSize);
-  bool hasCropRect = mPictureRect.IsEqualEdges(imageRect);
+  bool hasCropRect = !mPictureRect.IsEqualEdges(imageRect);
 
   bool wantExactSize =
       bool(aSurfaceFlags & nsLayoutUtils::SFE_EXACT_SIZE_SURFACE);
@@ -732,25 +748,45 @@ SurfaceFromElementResult ImageBitmap::SurfaceFrom(uint32_t aSurfaceFlags) {
       bool(aSurfaceFlags & nsLayoutUtils::SFE_ALLOW_NON_PREMULT);
   bool allowUncropped =
       bool(aSurfaceFlags & nsLayoutUtils::SFE_ALLOW_UNCROPPED_UNSCALED);
-  bool requiresPremult =
-      !allowNonPremult && mAlphaType == gfxAlphaType::NonPremult;
+  enum class Premultiplication { NotNeeded, Required, Skipped };
+  Premultiplication premultiplication = Premultiplication::NotNeeded;
+  if (mAlphaType == gfxAlphaType::NonPremult) {
+    premultiplication = allowNonPremult ? Premultiplication::Skipped
+                                        : Premultiplication::Required;
+  }
   bool requiresCrop = !allowUncropped && hasCropRect;
-  if (wantExactSize || requiresPremult || requiresCrop || mSurface) {
-    RefPtr<DrawTarget> dt = Factory::CreateDrawTarget(
-        BackendType::SKIA, IntSize(1, 1), SurfaceFormat::B8G8R8A8);
-    sfer.mSourceSurface = PrepareForDrawTarget(dt);
+  if (wantExactSize || requiresCrop ||
+      premultiplication == Premultiplication::Required) {
+    if (premultiplication == Premultiplication::Skipped) {
+      RefPtr<SourceSurface> surface = mData->GetAsSourceSurface();
+      RefPtr<DataSourceSurface> dataSurface =
+          surface ? surface->GetDataSurface() : nullptr;
+      if (dataSurface && hasCropRect) {
+        dataSurface = CropAndCopyDataSourceSurface(dataSurface, mPictureRect);
+      }
+      sfer.mSourceSurface = std::move(dataSurface);
+    } else {
+      RefPtr<DrawTarget> dt = Factory::CreateDrawTarget(
+          BackendType::SKIA, IntSize(1, 1), SurfaceFormat::B8G8R8A8);
+      sfer.mSourceSurface = PrepareForDrawTarget(dt);
+    }
 
     if (!sfer.mSourceSurface) {
       return sfer;
     }
 
-    MOZ_ASSERT(mSurface);
+    // mSurface caches the premultiplied result of PrepareForDrawTarget().
+    MOZ_ASSERT(premultiplication == Premultiplication::Skipped || mSurface);
 
     sfer.mSize = sfer.mIntrinsicSize = sfer.mSourceSurface->GetSize();
     sfer.mHasSize = true;
-    sfer.mAlphaType = IsOpaque(sfer.mSourceSurface->GetFormat())
-                          ? gfxAlphaType::Opaque
-                          : gfxAlphaType::Premult;
+    if (premultiplication == Premultiplication::Skipped) {
+      sfer.mAlphaType = gfxAlphaType::NonPremult;
+    } else {
+      sfer.mAlphaType = IsOpaque(sfer.mSourceSurface->GetFormat())
+                            ? gfxAlphaType::Opaque
+                            : gfxAlphaType::Premult;
+    }
     return sfer;
   }
 
@@ -799,7 +835,8 @@ already_AddRefed<SourceSurface> ImageBitmap::PrepareForDrawTarget(
   // PersistentBufferProvider for the canvas, and not for individual
   // SourceSurfaceRecording objects. In such situations, the only thing we can
   // do is clear our cache and extract a new SourceSurface from mData.
-  if (mSurface && mSurface->GetType() == gfx::SurfaceType::RECORDING &&
+  if (mSurface &&
+      mSurface->GetUnderlyingType() == gfx::SurfaceType::RECORDING &&
       !aTarget->IsRecording()) {
     RefPtr<gfx::DataSourceSurface> dataSurface = mSurface->GetDataSurface();
     if (!dataSurface) {
@@ -826,11 +863,6 @@ already_AddRefed<SourceSurface> ImageBitmap::PrepareForDrawTarget(
   // Check if we still need to crop our surface
   if (!mPictureRect.IsEqualEdges(surfRect)) {
     IntRect surfPortion = surfRect.Intersect(mPictureRect);
-
-    // the crop lies entirely outside the surface area, nothing to draw
-    if (surfPortion.IsEmpty()) {
-      return nullptr;
-    }
 
     IntPoint dest(std::max(0, surfPortion.X() - mPictureRect.X()),
                   std::max(0, surfPortion.Y() - mPictureRect.Y()));
@@ -864,7 +896,11 @@ already_AddRefed<SourceSurface> ImageBitmap::PrepareForDrawTarget(
       return nullptr;
     }
 
-    cropped->CopySurface(surface, surfPortion, dest);
+    // A crop that lies entirely outside the surface area leaves the target
+    // transparent black.
+    if (!surfPortion.IsEmpty()) {
+      cropped->CopySurface(surface, surfPortion, dest);
+    }
     surface = cropped->GetBackingSurface();
     hasCopied = true;
     if (NS_WARN_IF(!surface)) {
@@ -967,7 +1003,7 @@ UniquePtr<ImageBitmapCloneData> ImageBitmap::ToCloneData() const {
     return nullptr;
   }
 
-  auto result = MakeUnique<ImageBitmapCloneData>();
+  auto result = std::make_unique<ImageBitmapCloneData>();
   result->mPictureRect = mPictureRect;
   result->mAlphaType = mAlphaType;
   result->mSurface = std::move(dataSurface);
@@ -1065,14 +1101,16 @@ already_AddRefed<ImageBitmap> ImageBitmap::CreateImageBitmapInternal(
   bool willModify = aOptions.mImageOrientation == ImageOrientation::FlipY ||
                     requiresPremultiply || requiresUnpremultiply;
   if ((willModify && !aAllocatedImageData) ||
-      (aOptions.mImageOrientation == ImageOrientation::FlipY &&
+      ((aOptions.mImageOrientation == ImageOrientation::FlipY ||
+        aOptions.mResizeWidth.WasPassed() ||
+        aOptions.mResizeHeight.WasPassed()) &&
        aCropRect.isSome()) ||
       aMustCopy) {
     dataSurface = surface->GetDataSurface();
 
     dataSurface = CropAndCopyDataSourceSurface(dataSurface, cropRect);
     if (NS_WARN_IF(!dataSurface)) {
-      aRv.Throw(NS_ERROR_DOM_INVALID_STATE_ERR);
+      aRv.ThrowInvalidStateError("Failed to crop source image");
       return nullptr;
     }
 
@@ -1150,7 +1188,7 @@ already_AddRefed<ImageBitmap> ImageBitmap::CreateInternal(
     ErrorResult& aRv) {
   // Check if the image element is completely available or not.
   if (!aImageEl.Complete()) {
-    aRv.Throw(NS_ERROR_DOM_INVALID_STATE_ERR);
+    aRv.ThrowInvalidStateError("Passed-in image has not finished loading");
     return nullptr;
   }
 
@@ -1205,7 +1243,7 @@ already_AddRefed<ImageBitmap> ImageBitmap::CreateInternal(
 
   // Check network state.
   if (aVideoEl.NetworkState() == NETWORK_EMPTY) {
-    aRv.Throw(NS_ERROR_DOM_INVALID_STATE_ERR);
+    aRv.ThrowInvalidStateError("Passed-in video has not loaded any data");
     return nullptr;
   }
 
@@ -1213,7 +1251,7 @@ already_AddRefed<ImageBitmap> ImageBitmap::CreateInternal(
   // Cannot be HTMLMediaElement::HAVE_NOTHING or
   // HTMLMediaElement::HAVE_METADATA.
   if (aVideoEl.ReadyState() <= HAVE_METADATA) {
-    aRv.Throw(NS_ERROR_DOM_INVALID_STATE_ERR);
+    aRv.ThrowInvalidStateError("Passed-in video does not have enough data");
     return nullptr;
   }
 
@@ -1250,8 +1288,13 @@ already_AddRefed<ImageBitmap> ImageBitmap::CreateInternal(
     nsIGlobalObject* aGlobal, HTMLCanvasElement& aCanvasEl,
     const Maybe<IntRect>& aCropRect, const ImageBitmapOptions& aOptions,
     ErrorResult& aRv) {
-  if (aCanvasEl.Width() == 0 || aCanvasEl.Height() == 0) {
-    aRv.Throw(NS_ERROR_DOM_INVALID_STATE_ERR);
+  if (aCanvasEl.Width() == 0) {
+    aRv.ThrowInvalidStateError("Passed-in canvas has width 0");
+    return nullptr;
+  }
+
+  if (aCanvasEl.Height() == 0) {
+    aRv.ThrowInvalidStateError("Passed-in canvas has height 0");
     return nullptr;
   }
 
@@ -1423,7 +1466,7 @@ already_AddRefed<ImageBitmap> ImageBitmap::CreateInternal(
     return nullptr;
   }
 
-  window->GetExtantDoc()->WarnOnceAbout(
+  window->GetExtantDoc()->WarnOnceAndReportAbout(
       DeprecatedOperations::eCreateImageBitmapCanvasRenderingContext2D);
 
   // Check write-only mode.
@@ -1439,7 +1482,7 @@ already_AddRefed<ImageBitmap> ImageBitmap::CreateInternal(
 
   const IntSize surfaceSize = surface->GetSize();
   if (surfaceSize.width == 0 || surfaceSize.height == 0) {
-    aRv.Throw(NS_ERROR_DOM_INVALID_STATE_ERR);
+    aRv.ThrowInvalidStateError("Passed-in canvas has width 0 or height 0");
     return nullptr;
   }
 
@@ -1456,7 +1499,8 @@ already_AddRefed<ImageBitmap> ImageBitmap::CreateInternal(
     const Maybe<IntRect>& aCropRect, const ImageBitmapOptions& aOptions,
     ErrorResult& aRv) {
   if (!aImageBitmap.mData) {
-    aRv.Throw(NS_ERROR_DOM_INVALID_STATE_ERR);
+    aRv.ThrowInvalidStateError(
+        "Passed-in ImageBitmap has been closed or transferred");
     return nullptr;
   }
 
@@ -1758,7 +1802,8 @@ static void AsyncCreateImageBitmapFromBlob(Promise* aPromise,
   RefPtr<CreateImageBitmapFromBlob> task = CreateImageBitmapFromBlob::Create(
       aPromise, aGlobal, aBlob, aCropRect, mainThreadEventTarget, aOptions);
   if (NS_WARN_IF(!task)) {
-    aPromise->MaybeReject(NS_ERROR_DOM_INVALID_STATE_ERR);
+    aPromise->MaybeRejectWithInvalidStateError(
+        "Failed to create blob decoding task");
     return;
   }
 
@@ -2334,7 +2379,8 @@ void CreateImageBitmapFromBlob::
   });
 
   if (NS_WARN_IF(NS_FAILED(aStatus))) {
-    mPromise->MaybeReject(NS_ERROR_DOM_INVALID_STATE_ERR);
+    mPromise->MaybeRejectWithInvalidStateError(
+        "The image could not be decoded");
     return;
   }
 

@@ -1,6 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set sw=2 ts=8 et tw=80 : */
-
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -8,12 +5,14 @@
 #ifndef mozilla_net_HttpBackgroundChannelParent_h
 #define mozilla_net_HttpBackgroundChannelParent_h
 
-#include "mozilla/net/PHttpBackgroundChannelParent.h"
 #include "mozilla/Atomics.h"
 #include "mozilla/Mutex.h"
+#include "mozilla/dom/ipc/IdType.h"
+#include "mozilla/net/PHttpBackgroundChannelParent.h"
 #include "nsID.h"
 #include "nsISupportsImpl.h"
 
+class nsIInputStream;
 class nsISerialEventTarget;
 
 namespace mozilla {
@@ -27,9 +26,14 @@ class HttpBackgroundChannelParent final : public PHttpBackgroundChannelParent {
 
   NS_INLINE_DECL_THREADSAFE_REFCOUNTING(HttpBackgroundChannelParent, final)
 
-  // Try to find associated HttpChannelParent with the same
-  // channel Id.
-  nsresult Init(const uint64_t& aChannelId);
+  // Try to find associated HttpChannelParent with the same content process
+  // and channel Id.
+  nsresult Init(const dom::ContentParentId& aCpId, const uint64_t& aChannelId);
+
+  // The content process that opened this background channel. Used by
+  // BackgroundChannelRegistrar to ensure the channel is only linked to a
+  // HttpChannelParent belonging to the same process.
+  dom::ContentParentId GetContentParentId() const { return mContentParentId; }
 
   // Callbacks for BackgroundChannelRegistrar to notify
   // the associated HttpChannelParent is found.
@@ -44,7 +48,7 @@ class HttpBackgroundChannelParent final : public PHttpBackgroundChannelParent {
                       const bool& aUseResponseHead,
                       const nsHttpHeaderArray& aRequestHeaders,
                       const HttpChannelOnStartRequestArgs& aArgs,
-                      const nsCOMPtr<nsICacheEntry>& aCacheEntry,
+                      const nsCOMPtr<nsIInputStream>& aAltDataStream,
                       TimeStamp aOnStartRequestStart);
 
   // To send OnTransportAndData message over background channel.
@@ -60,10 +64,6 @@ class HttpBackgroundChannelParent final : public PHttpBackgroundChannelParent {
                      const nsHttpHeaderArray& aResponseTrailers,
                      const nsTArray<ConsoleReportCollected>& aConsoleReports,
                      TimeStamp aOnStopRequestStart);
-
-  // When ODA and OnStopRequest are sending from socket process to child
-  // process, this is the last IPC message sent from parent process.
-  bool OnConsoleReport(const nsTArray<ConsoleReportCollected>& aConsoleReports);
 
   // To send OnAfterLastPart message over background channel.
   bool OnAfterLastPart(const nsresult aStatus);
@@ -110,9 +110,14 @@ class HttpBackgroundChannelParent final : public PHttpBackgroundChannelParent {
   Atomic<bool> mIPCOpened;
 
   // Used to ensure atomicity of mBackgroundThread
-  Mutex mBgThreadMutex MOZ_UNANNOTATED;
+  Mutex mBgThreadMutex;
 
-  nsCOMPtr<nsISerialEventTarget> mBackgroundThread;
+  nsCOMPtr<nsISerialEventTarget> mBackgroundThread
+      MOZ_GUARDED_BY(mBgThreadMutex);
+
+  // The content process that opened this background channel, set once in Init
+  // before the actor is registered.
+  dom::ContentParentId mContentParentId;
 
   // associated HttpChannelParent for generating the channel events
   RefPtr<HttpChannelParent> mChannelParent;

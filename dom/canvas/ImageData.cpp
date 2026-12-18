@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 2; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim:set ts=2 sw=2 et tw=78: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this file,
  * You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -15,7 +13,9 @@
 #include "mozilla/ErrorResult.h"
 #include "mozilla/HoldDropJSObjects.h"
 #include "mozilla/RefPtr.h"
+#include "mozilla/StaticPrefs_gfx.h"
 #include "mozilla/dom/BindingDeclarations.h"
+#include "mozilla/dom/CanvasRenderingContext2DBinding.h"
 #include "mozilla/dom/ImageDataBinding.h"
 #include "nsCycleCollectionNoteChild.h"
 
@@ -61,11 +61,16 @@ NS_IMPL_CYCLE_COLLECTION_CAN_SKIP_THIS_BEGIN(ImageData)
   return tmp->HasKnownLiveWrapper();
 NS_IMPL_CYCLE_COLLECTION_CAN_SKIP_THIS_END
 
+static PredefinedColorSpace GetColorSpaceFromSettings(
+    const ImageDataSettings& aSettings) {
+  return aSettings.mColorSpace.WasPassed() ? aSettings.mColorSpace.Value()
+                                           : PredefinedColorSpace::Srgb;
+}
+
 // static
-already_AddRefed<ImageData> ImageData::Constructor(const GlobalObject& aGlobal,
-                                                   const uint32_t aWidth,
-                                                   const uint32_t aHeight,
-                                                   ErrorResult& aRv) {
+already_AddRefed<ImageData> ImageData::Constructor(
+    const GlobalObject& aGlobal, const uint32_t aWidth, const uint32_t aHeight,
+    const ImageDataSettings& aSettings, ErrorResult& aRv) {
   if (aWidth == 0 || aHeight == 0) {
     aRv.Throw(NS_ERROR_DOM_INDEX_SIZE_ERR);
     return nullptr;
@@ -84,8 +89,11 @@ already_AddRefed<ImageData> ImageData::Constructor(const GlobalObject& aGlobal,
   if (aRv.Failed()) {
     return nullptr;
   }
+
+  PredefinedColorSpace colorSpace = GetColorSpaceFromSettings(aSettings);
+
   RefPtr<ImageData> imageData =
-      new ImageData(aGlobal.GetAsSupports(), aWidth, aHeight, data);
+      new ImageData(aGlobal.GetAsSupports(), aWidth, aHeight, colorSpace, data);
   return imageData.forget();
 }
 
@@ -93,7 +101,7 @@ already_AddRefed<ImageData> ImageData::Constructor(const GlobalObject& aGlobal,
 already_AddRefed<ImageData> ImageData::Constructor(
     const GlobalObject& aGlobal, const Uint8ClampedArray& aData,
     const uint32_t aWidth, const Optional<uint32_t>& aHeight,
-    ErrorResult& aRv) {
+    const ImageDataSettings& aSettings, ErrorResult& aRv) {
   Maybe<uint32_t> maybeLength = aData.ProcessData(
       [&](const Span<uint8_t>& aData, JS::AutoCheckCannotGC&& nogc) {
         return Some(aData.Length());
@@ -115,9 +123,11 @@ already_AddRefed<ImageData> ImageData::Constructor(
     return nullptr;
   }
 
+  PredefinedColorSpace colorSpace = GetColorSpaceFromSettings(aSettings);
+
   JS::Rooted<JSObject*> dataObj(aGlobal.Context(), aData.Obj());
-  RefPtr<ImageData> imageData =
-      new ImageData(aGlobal.GetAsSupports(), aWidth, height, dataObj);
+  RefPtr<ImageData> imageData = new ImageData(aGlobal.GetAsSupports(), aWidth,
+                                              height, colorSpace, dataObj);
   return imageData.forget();
 }
 
@@ -140,16 +150,63 @@ already_AddRefed<ImageData> ImageData::ReadStructuredClone(
     JSContext* aCx, nsIGlobalObject* aGlobal,
     JSStructuredCloneReader* aReader) {
   // Read the information out of the stream.
+
+  PredefinedColorSpace colorSpace = PredefinedColorSpace::Srgb;
   uint32_t width, height;
+  uint32_t cs, reserved;
   JS::Rooted<JS::Value> dataArray(aCx);
-  if (!JS_ReadUint32Pair(aReader, &width, &height) ||
-      !JS_ReadTypedArray(aReader, &dataArray)) {
+
+  if (!JS_ReadUint32Pair(aReader, &width, &height)) {
     return nullptr;
   }
-  MOZ_ASSERT(dataArray.isObject());
 
-  JS::Rooted<JSObject*> arrayObj(aCx, &dataArray.toObject());
-  RefPtr<ImageData> imageData = new ImageData(aGlobal, width, height, arrayObj);
+  // As this might be serialized with older Firefox versions, be a little less
+  // demanding on expecting the color space information to be present
+  // as a newly added peek is used to avoid advancing the read offset
+  uint32_t peekTag, peekData;
+  if (!JS_PeekUint32Pair(aReader, &peekTag, &peekData)) {
+    return nullptr;
+  }
+
+  const bool newFormat =
+      peekTag <=
+          uint32_t(MaxContiguousEnumValue<PredefinedColorSpace>::value) &&
+      peekData == 0;
+
+  if (newFormat) {
+    if (!JS_ReadUint32Pair(aReader, &cs, &reserved) || reserved != 0) {
+      return nullptr;
+    }
+    colorSpace = static_cast<PredefinedColorSpace>(cs);
+  }
+
+  if (!JS_ReadTypedArray(aReader, &dataArray)) {
+    return nullptr;
+  }
+
+  JS::Rooted<JSObject*> dataObj(aCx, &dataArray.toObject());
+  RootedSpiderMonkeyInterface<Uint8ClampedArray> data(aCx);
+  if (!data.Init(dataObj)) {
+    return nullptr;
+  }
+
+  Maybe<size_t> maybeLength = data.ProcessData(
+      [&](const Span<uint8_t>& aData, JS::AutoCheckCannotGC&& nogc) {
+        return Some(aData.Length());
+      });
+  if (maybeLength.isNothing()) {
+    return nullptr;
+  }
+
+  CheckedInt<uint32_t> calculatedLength =
+      CheckedInt<uint32_t>(width) * height * 4;
+  if (!calculatedLength.isValid() ||
+      size_t(calculatedLength.value()) != maybeLength.value()) {
+    return nullptr;
+  }
+
+  RefPtr<ImageData> imageData =
+      new ImageData(aGlobal, width, height, colorSpace, dataObj);
   return imageData.forget();
 }
 
@@ -161,6 +218,7 @@ bool ImageData::WriteStructuredClone(JSContext* aCx,
   }
 
   return JS_WriteUint32Pair(aWriter, Width(), Height()) &&
+         JS_WriteUint32Pair(aWriter, static_cast<uint32_t>(mColorSpace), 0) &&
          JS_WriteTypedArray(aWriter, arrayValue);
 }
 

@@ -13,8 +13,24 @@ from typing import Dict, List, Optional
 
 from . import util
 
+# These are not real pings, but used to handle Glean SDK-internal data.
+INTERNAL_RESERVED_PING_NAMES = [
+    "all-pings",
+    "glean_client_info",
+    "glean_internal_info",
+]
 
-RESERVED_PING_NAMES = ["baseline", "metrics", "events", "deletion-request", "default"]
+RESERVED_PING_NAMES = [
+    "baseline",
+    "metrics",
+    "events",
+    "deletion-request",
+    "default",
+    "server-deletion-request",
+    "tags",
+    "pings",
+    "health",
+]
 
 
 class Ping:
@@ -48,7 +64,9 @@ class Ping:
         self.metadata = metadata
         self.precise_timestamps = self.metadata.get("precise_timestamps", True)
         self.include_info_sections = self.metadata.get("include_info_sections", True)
-        self.follows_collection_enabled = self.metadata.get("follows_collection_enabled", True)
+        self.follows_collection_enabled = self.metadata.get(
+            "follows_collection_enabled", True
+        )
         if enabled is None:
             enabled = True
         self.enabled = enabled

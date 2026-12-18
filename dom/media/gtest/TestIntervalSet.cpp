@@ -1,4 +1,3 @@
-/* -*- Mode: C++; tab-width: 2; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -817,4 +816,19 @@ TEST(IntervalSet, Substraction)
   EXPECT_EQ(4, i0[0].mEnd);
   EXPECT_EQ(6, i0[1].mStart);
   EXPECT_EQ(10, i0[1].mEnd);
+}
+
+TEST(IntervalSet, AddBeforeShortLastIntervalWithFuzz)
+{
+  IntIntervals i0;
+  i0 += IntInterval(0, 5);
+  i0 += IntInterval(387, 390, 1);
+  i0 += IntInterval(385, 386, 5);
+
+  EXPECT_EQ(2u, i0.Length());
+  EXPECT_EQ(0, i0[0].mStart);
+  EXPECT_EQ(5, i0[0].mEnd);
+  EXPECT_EQ(385, i0[1].mStart);
+  EXPECT_EQ(390, i0[1].mEnd);
+  EXPECT_EQ(390, i0.GetEnd());
 }

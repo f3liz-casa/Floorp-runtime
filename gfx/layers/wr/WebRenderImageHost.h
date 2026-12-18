@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -12,7 +10,6 @@
 
 #include "CompositableHost.h"               // for CompositableHost
 #include "mozilla/layers/ImageComposite.h"  // for ImageComposite
-#include "mozilla/WeakPtr.h"
 #include "mozilla/webrender/RenderTextureHost.h"
 
 namespace mozilla {
@@ -52,7 +49,11 @@ class WebRenderImageHost : public CompositableHost, public ImageComposite {
                                 const base::ProcessId aForPid,
                                 const gfx::IntSize aSize,
                                 const TextureFlags aFlags);
-  void UseRemoteTexture();
+  void UseRemoteTexture(bool aCalledInCallback);
+
+  // If a remote texture ready check is pending, wait for the texture to be
+  // ready and use it. Returns true if it did.
+  bool WaitForPendingRemoteTexture();
 
   TextureHost* GetAsTextureHostForComposite(
       AsyncImagePipelineManager* aAsyncImageManager);
@@ -82,6 +83,9 @@ class WebRenderImageHost : public CompositableHost, public ImageComposite {
 
   void SetCurrentTextureHost(TextureHost* aTexture);
 
+  // Drops the pending remote textures and any ready check waiting for them.
+  void ClearPendingRemoteTextures();
+
   std::unordered_map<uint64_t, RefPtr<WebRenderBridgeParentRef>> mWrBridges;
 
   AsyncImagePipelineManager* mCurrentAsyncImageManager;
@@ -90,6 +94,10 @@ class WebRenderImageHost : public CompositableHost, public ImageComposite {
 
   std::deque<CompositableTextureHostRef> mPendingRemoteTextureWrappers;
   bool mWaitingReadyCallback = false;
+  // Identifies the pending ready check, so that stale callbacks are ignored.
+  uint64_t mReadyCallbackGeneration = 0;
+  RemoteTextureOwnerId mReadyCallbackOwnerId;
+  base::ProcessId mReadyCallbackForPid = 0;
   bool mWaitForRemoteTextureOwner = true;
 
   RefPtr<wr::RenderTextureHostUsageInfo> mRenderTextureHostUsageInfo;

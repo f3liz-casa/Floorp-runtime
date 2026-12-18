@@ -1,17 +1,16 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
-#ifndef gfx_src_DriverCrashGuard_h__
-#define gfx_src_DriverCrashGuard_h__
+#ifndef gfx_src_DriverCrashGuard_h_
+#define gfx_src_DriverCrashGuard_h_
 
-#include "nsCOMPtr.h"
-#include "nsIGfxInfo.h"
-#include "nsIFile.h"
-#include "nsString.h"
 #include <functional>
 #include <string>
+
+#include "nsCOMPtr.h"
+#include "nsIFile.h"
+#include "nsIGfxInfo.h"
+#include "nsString.h"
 
 namespace mozilla {
 
@@ -63,7 +62,8 @@ class DriverCrashGuard {
   bool Crashed();
   void NotifyCrashed();
 
-  // These are the values reported to Telemetry (GRAPHICS_DRIVER_STARTUP_TEST).
+  // These are the values reported to Telemetry
+  // (gfx.graphics_driver_startup_test).
   // Values should not change; add new values to the end.
   enum class TelemetryState {
     Okay = 0,
@@ -169,4 +169,4 @@ class WMFVPXVideoCrashGuard final : public DriverCrashGuard {
 }  // namespace gfx
 }  // namespace mozilla
 
-#endif  // gfx_src_DriverCrashGuard_h__
+#endif  // gfx_src_DriverCrashGuard_h_

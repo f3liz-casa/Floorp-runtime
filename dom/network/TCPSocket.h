@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this file,
  * You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -75,7 +73,7 @@ class TCPSocket final : public DOMEventTargetHelper,
                         public nsIProtocolProxyCallback {
  public:
   TCPSocket(nsIGlobalObject* aGlobal, const nsAString& aHost, uint16_t aPort,
-            bool aSsl, bool aUseArrayBuffers);
+            bool aSsl, bool aUseArrayBuffers, uint32_t aConnectionFlags = 0);
 
   NS_DECL_ISUPPORTS_INHERITED
   NS_DECL_CYCLE_COLLECTION_SCRIPT_HOLDER_CLASS_INHERITED(TCPSocket,
@@ -144,6 +142,10 @@ class TCPSocket final : public DOMEventTargetHelper,
   // Inform this socket that a buffered send() has completed sending.
   void NotifyCopyComplete(nsresult aStatus);
 
+  // Complete the "open" transition once the TLS handshake has finished.
+  // Called by TCPSocketTlsHandshakeListener on the main thread.
+  void HandshakeDoneOnMainThread();
+
   // Initialize this socket from a low-level connection that hasn't connected
   // yet (called from RecvOpenBind() in TCPSocketParent).
   nsresult InitWithUnconnectedTransport(nsISocketTransport* aTransport);
@@ -170,6 +172,13 @@ class TCPSocket final : public DOMEventTargetHelper,
   void ActivateTLSHelper();
   // Enable TLS on this socket, dispatch to STSThread if necessary.
   void ActivateTLS();
+  // Discard received data that has not been delivered yet.
+  void DiscardPendingInput();
+  // Register/clear this socket as the transport's TLS handshake-completion
+  // listener. Dispatched to the socket thread, per nsITLSSocketControl's
+  // threading contract.
+  void RegisterHandshakeCallbackListener();
+  void ClearHandshakeCallbackListener();
   // Dispatch an error event if necessary, then dispatch a "close" event.
   nsresult MaybeReportErrorAndCloseIfOpen(nsresult status);
 
@@ -188,6 +197,8 @@ class TCPSocket final : public DOMEventTargetHelper,
   uint16_t mPort;
   // Whether this socket is using a secure transport.
   bool mSsl;
+  // nsISocketTransport connection flags to apply before connecting.
+  uint32_t mConnectionFlags;
 
   // The associated IPC actor in a child process.
   RefPtr<TCPSocketChild> mSocketBridgeChild;

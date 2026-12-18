@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 2; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim:set ts=2 sw=2 sts=2 et cindent: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -10,6 +8,8 @@
 #include "AudioParam.h"
 #include "AudioScheduledSourceNode.h"
 #include "PeriodicWave.h"
+#include "mozilla/StateMirroring.h"
+#include "mozilla/StateWatching.h"
 #include "mozilla/dom/OscillatorNodeBinding.h"
 
 namespace mozilla::dom {
@@ -17,8 +17,7 @@ namespace mozilla::dom {
 class AudioContext;
 struct OscillatorOptions;
 
-class OscillatorNode final : public AudioScheduledSourceNode,
-                             public MainThreadMediaTrackListener {
+class OscillatorNode final : public AudioScheduledSourceNode {
  public:
   static already_AddRefed<OscillatorNode> Create(
       AudioContext& aAudioContext, const OscillatorOptions& aOptions,
@@ -66,8 +65,6 @@ class OscillatorNode final : public AudioScheduledSourceNode,
     SendTypeToTrack();
   }
 
-  void NotifyMainThreadTrackEnded() override;
-
   const char* NodeType() const override { return "OscillatorNode"; }
 
   size_t SizeOfExcludingThis(MallocSizeOf aMallocSizeOf) const override;
@@ -79,12 +76,15 @@ class OscillatorNode final : public AudioScheduledSourceNode,
 
   void SendTypeToTrack();
   void SendPeriodicWaveToTrack();
+  void OnTrackEnded();
 
   OscillatorType mType;
   RefPtr<PeriodicWave> mPeriodicWave;
   RefPtr<AudioParam> mFrequency;
   RefPtr<AudioParam> mDetune;
   bool mStartCalled;
+  WatchManager<OscillatorNode> mWatchManager;
+  Mirror<bool> mTrackEnded;
 };
 
 }  // namespace mozilla::dom

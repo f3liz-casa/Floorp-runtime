@@ -133,6 +133,7 @@ pass_f_d:
  #	bne	t0, FFI_ARGS_F_D, call_it
 	l.s	$f12, 0*FFI_SIZEOF_ARG($sp)	# load $fp regs from args
 	l.d	$f14, 2*FFI_SIZEOF_ARG($sp)	# passing double and float
+
 #endif
 
 call_it:	
@@ -146,7 +147,8 @@ call_it:
 	REG_L	t1, SIZEOF_FRAME + 4*FFI_SIZEOF_ARG($fp)
 	beqz	t1, noretval
 
-	bne     t2, FFI_TYPE_INT, retlonglong
+	and     t1, t2, ((1<<4)-1)
+	bne     t1, FFI_TYPE_INT, retlonglong
 	jalr	t9
 	REG_L	t0, SIZEOF_FRAME + 4*FFI_SIZEOF_ARG($fp)
 	REG_S	v0, 0(t0)
@@ -154,7 +156,7 @@ call_it:
 
 retlonglong:
 	# Really any 64-bit int, signed or not.
-	bne	t2, FFI_TYPE_UINT64, retfloat
+	bne	t1, FFI_TYPE_UINT64, retfloat
 	jalr	t9
 	REG_L	t0, SIZEOF_FRAME + 4*FFI_SIZEOF_ARG($fp)
 	REG_S	v1, 4(t0)
@@ -162,7 +164,7 @@ retlonglong:
 	b	epilogue
 
 retfloat:
-	bne     t2, FFI_TYPE_FLOAT, retdouble
+	bne     t1, FFI_TYPE_FLOAT, retdouble
 	jalr	t9
 	REG_L	t0, SIZEOF_FRAME + 4*FFI_SIZEOF_ARG($fp)
 #ifndef __mips_soft_float
@@ -173,7 +175,7 @@ retfloat:
 	b	epilogue
 
 retdouble:	
-	bne	t2, FFI_TYPE_DOUBLE, noretval
+	bne	t1, FFI_TYPE_DOUBLE, retcomplex
 	jalr	t9
 	REG_L	t0, SIZEOF_FRAME + 4*FFI_SIZEOF_ARG($fp)
 #ifndef __mips_soft_float
@@ -184,6 +186,65 @@ retdouble:
 #endif
 	b	epilogue
 	
+retcomplex:
+	# mask out the complex elements type.
+	# the struct of flags (bits):
+	# 0-1: arg0
+	# 2-3: arg1
+	# 4-7: return type
+	# 8-11: rtype elements type: for complex
+	# Note here: t2 is flags>>4
+	bne	t1, FFI_TYPE_COMPLEX, noretval
+	jalr	t9
+	REG_L	t0, SIZEOF_FRAME + 4*FFI_SIZEOF_ARG($fp)
+	REG_L	t1, A3_OFF($fp)		# load the flags word
+	SRL	t1, t1, 8
+	li	t3, 3
+	beq	t1, t3, 3f # double
+	li	t3, 2
+	beq	t1, t3, 2f # float
+	# FIXME: long double
+	slti	t3, t1, 5
+	beqz	t3, 5f     # (u)int8/16/32/64
+2:
+#ifndef __mips_soft_float
+	s.s	$f0, 0(t0)
+	s.s	$f2, 4(t0)
+#else
+	# FIXME: do nothing can pass all of the testsuite
+#endif
+	b	epilogue
+3:
+#ifndef __mips_soft_float
+	s.d	$f0, 0(t0)
+	s.d	$f2, 8(t0)
+#else
+	# FIXME: do nothing can pass all of the testsuite
+#endif
+	b	epilogue
+
+5:
+	# Integer complex values: a _Complex char is returned right-justified
+	# in v0, a _Complex short in v0, a _Complex int in v0/v1 and a
+	# _Complex long long in v0/v1/a0/a1.
+	slti	t3, t1, FFI_TYPE_UINT16
+	bnez	t3, 6f
+	slti	t3, t1, FFI_TYPE_UINT32
+	bnez	t3, 7f
+	REG_S	v1, 4(t0)
+	REG_S	v0, 0(t0)
+	slti	t3, t1, FFI_TYPE_UINT64
+	bnez	t3, epilogue
+	REG_S	a1, 12(t0)
+	REG_S	a0, 8(t0)
+	b	epilogue
+6:
+	sh	v0, 0(t0)
+	b	epilogue
+7:
+	REG_S	v0, 0(t0)
+	b	epilogue
+
 noretval:	
 	jalr	t9
 	
@@ -282,9 +343,11 @@ $LCFI12:
 	li	$13, 1		# FFI_O32
 	bne	$16, $13, 1f	# Skip fp save if FFI_O32_SOFT_FLOAT
 	
+#ifndef __mips_soft_float
 	# Store all possible float/double registers.
 	s.d	$f12, FA_0_0_OFF2($fp)
 	s.d	$f14, FA_1_0_OFF2($fp)
+#endif
 1:
 	# prepare arguments for ffi_closure_mips_inner_O32
 	REG_L	a0, 4($15)	 # cif 
@@ -362,11 +425,13 @@ $do_closure:
 
 	# Load the return value into the appropriate register.
 	move	$8, $2
+	SRL	$3, $8, (FFI_FLAG_BITS * 2)
+	and	$8, ((1 << (FFI_FLAG_BITS * 2)) - 1)
 	li	$9, FFI_TYPE_VOID
 	beq	$8, $9, closure_done
 
 	li	$13, 1		# FFI_O32
-	bne	$16, $13, 1f	# Skip fp restore if FFI_O32_SOFT_FLOAT
+	bne	$16, $13, 2f	# Skip fp restore if FFI_O32_SOFT_FLOAT
 
 #ifndef __mips_soft_float
 	li	$9, FFI_TYPE_FLOAT
@@ -376,7 +441,36 @@ $do_closure:
 	li	$9, FFI_TYPE_DOUBLE
 	l.d	$f0, V0_OFF2($fp)
 	beq	$8, $9, closure_done
+
+	li      $9, FFI_TYPE_COMPLEX
+	bne     $8, $9, 1f
+
+	li      $9, 8
+	REG_L	$2, FA_0_0_OFF2($fp)
+	mtc1	$2, $f0
+	REG_L	$2, FA_0_1_OFF2($fp)
+	mtc1	$2, $f2
+	beq     $3, $9, closure_done
+
+	li      $9, 16
+	l.d	$f0, FA_0_0_OFF2($fp)
+	l.d	$f2, FA_1_0_OFF2($fp)
+	beq     $3, $9, closure_done
 #endif
+	b	1f
+
+2:
+	# FFI_O32_SOFT_FLOAT returns complex values in up to four GPRs.
+	# ffi_closure_mips_inner_O32 stored them in the space for the
+	# FP argument registers.
+	li	$9, FFI_TYPE_COMPLEX
+	bne	$8, $9, 1f
+	REG_L	$2, FA_0_0_OFF2($fp)
+	REG_L	$3, FA_0_1_OFF2($fp)
+	REG_L	$4, FA_1_0_OFF2($fp)
+	REG_L	$5, FA_1_1_OFF2($fp)
+	b	closure_done
+
 1:	
 	REG_L	$3, V1_OFF2($fp)
 	REG_L	$2, V0_OFF2($fp)
@@ -499,4 +593,8 @@ $LASFDE2:
 	.align	2
 $LEFDE2:
 
+#endif
+
+#if defined __ELF__ && defined __linux__
+	.section .note.GNU-stack,"",%progbits
 #endif

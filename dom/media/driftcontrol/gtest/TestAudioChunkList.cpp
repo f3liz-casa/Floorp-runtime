@@ -1,4 +1,3 @@
-/* -*- Mode: C++; tab-width: 2; indent-tabs-mode: nil; c-basic-offset: 2 -*-*/
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this file,
  * You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -11,8 +10,7 @@ using namespace mozilla;
 
 TEST(TestAudioChunkList, Basic1)
 {
-  const PrincipalHandle testPrincipal =
-      MakePrincipalHandle(nsContentUtils::GetSystemPrincipal());
+  const PrincipalHandle testPrincipal(nsContentUtils::GetSystemPrincipal());
   AudioChunkList list(256, 2, testPrincipal);
   list.SetSampleFormat(AUDIO_FORMAT_FLOAT32);
   EXPECT_EQ(list.ChunkCapacity(), 128u);
@@ -45,8 +43,7 @@ TEST(TestAudioChunkList, Basic1)
 
 TEST(TestAudioChunkList, Basic2)
 {
-  const PrincipalHandle testPrincipal =
-      MakePrincipalHandle(nsContentUtils::GetSystemPrincipal());
+  const PrincipalHandle testPrincipal(nsContentUtils::GetSystemPrincipal());
   AudioChunkList list(256, 2, testPrincipal);
   list.SetSampleFormat(AUDIO_FORMAT_S16);
   EXPECT_EQ(list.ChunkCapacity(), 256u);

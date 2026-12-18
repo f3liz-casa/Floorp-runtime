@@ -1,12 +1,10 @@
-/* -*- Mode: C++; tab-width: 2; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
-#ifndef nsTableColFrame_h__
-#define nsTableColFrame_h__
+#ifndef nsTableColFrame_h_
+#define nsTableColFrame_h_
 
 #include "celldata.h"
-#include "mozilla/Attributes.h"
 #include "mozilla/WritingModes.h"
 #include "nsContainerFrame.h"
 #include "nsTArray.h"
@@ -82,9 +80,6 @@ class nsTableColFrame final : public nsSplittableFrame {
 
   /** return the number of the columns the col represents.  always >= 1 */
   int32_t GetSpan();
-
-  /** convenience method, calls into cellmap */
-  int32_t Count() const;
 
   nscoord GetIStartBorderWidth() const { return mIStartBorderWidth; }
   nscoord GetIEndBorderWidth() const { return mIEndBorderWidth; }

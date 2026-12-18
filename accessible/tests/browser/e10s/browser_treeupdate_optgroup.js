@@ -8,7 +8,7 @@
 loadScripts({ name: "role.js", dir: MOCHITESTS_DIR });
 
 addAccessibleTask(
-  '<select id="select"></select>',
+  '<select id="select" size="5"></select>',
   async function (browser, accDoc) {
     let select = findAccessibleChildByID(accDoc, "select");
 
@@ -37,20 +37,15 @@ addAccessibleTask(
     let option1Node = findAccessibleChildByID(event.accessible, "option1Node");
 
     let tree = {
-      COMBOBOX: [
+      LISTBOX: [
         {
-          COMBOBOX_LIST: [
-            {
-              GROUPING: [{ COMBOBOX_OPTION: [] }, { COMBOBOX_OPTION: [] }],
-            },
-            {
-              COMBOBOX_OPTION: [],
-            },
-            {
-              COMBOBOX_OPTION: [],
-            },
+          GROUPING: [
+            { OPTION: [{ TEXT_LEAF: [] }] },
+            { OPTION: [{ TEXT_LEAF: [] }] },
           ],
         },
+        { OPTION: [] },
+        { OPTION: [] },
       ],
     };
     testAccessibleTree(select, tree);
@@ -65,11 +60,7 @@ addAccessibleTask(
     await onEvent;
 
     tree = {
-      COMBOBOX: [
-        {
-          COMBOBOX_LIST: [{ COMBOBOX_OPTION: [] }, { COMBOBOX_OPTION: [] }],
-        },
-      ],
+      LISTBOX: [{ OPTION: [] }, { OPTION: [] }],
     };
     testAccessibleTree(select, tree);
     ok(
@@ -88,11 +79,7 @@ addAccessibleTask(
     await onEvent;
 
     tree = {
-      COMBOBOX: [
-        {
-          COMBOBOX_LIST: [],
-        },
-      ],
+      LISTBOX: [],
     };
     testAccessibleTree(select, tree);
   },

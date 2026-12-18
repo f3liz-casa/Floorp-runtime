@@ -32,6 +32,8 @@ support-files = [
   "WorkerDebugger_sharedWorker.js",
   "WorkerDebugger_suspended_debugger.js",
   "WorkerDebugger_suspended_worker.js",
+  "WorkerDebugger_terminate_in_onNewScript_debugger.js",
+  "WorkerDebugger_terminate_in_onNewScript_worker.js",
   "WorkerDebugger_worker.js",
   "WorkerTest.sys.mjs",
   "WorkerTest_subworker.js",
@@ -81,6 +83,8 @@ support-files = [
 
 ["test_WorkerDebugger_suspended.xhtml"]
 
+["test_WorkerDebugger_terminate_in_onNewScript.xhtml"]
+
 ["test_bug1062920.xhtml"]
 
 ["test_chromeWorker.xhtml"]
@@ -106,6 +110,7 @@ support-files = [
 ["test_fileSubWorker.xhtml"]
 
 ["test_readableStream_when_closing.html"]
+support-files = ["file_readableStream_when_closing_worker.js"]
 
 ["test_sharedWorker_privateBrowsing.html"]
 
@@ -113,4 +118,3 @@ support-files = [
 support-files = ["worker_shutdownCheck.js"]
 
 ["test_sourcemap_header.html"]
-skip-if = ["os == 'linux' && os_version == '24.04' && processor == 'x86_64' && display == 'x11' && ccov"]

@@ -1,37 +1,33 @@
-/* -*- Mode: C++; tab-width: 2; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "AccessibleWrap.h"
 
-#include "LocalAccessible-inl.h"
 #include "AccAttributes.h"
 #include "ApplicationAccessibleWrap.h"
-#include "InterfaceInitFuncs.h"
-#include "nsAccUtils.h"
-#include "mozilla/a11y/PDocAccessible.h"
-#include "OuterDocAccessible.h"
-#include "RemoteAccessible.h"
 #include "DocAccessibleParent.h"
-#include "RootAccessible.h"
-#include "mozilla/a11y/TableAccessible.h"
-#include "mozilla/a11y/TableCellAccessible.h"
-#include "nsMai.h"
-#include "nsMaiHyperlink.h"
-#include "nsString.h"
-#include "nsStateMap.h"
-#include "mozilla/a11y/Platform.h"
+#include "InterfaceInitFuncs.h"
+#include "LocalAccessible-inl.h"
+#include "OuterDocAccessible.h"
 #include "Relation.h"
+#include "RemoteAccessible.h"
 #include "RootAccessible.h"
 #include "States.h"
-#include "nsISimpleEnumerator.h"
-
-#include "mozilla/ArrayUtils.h"
 #include "mozilla/Sprintf.h"
+#include "mozilla/a11y/PDocAccessible.h"
+#include "mozilla/a11y/Platform.h"
+#include "mozilla/a11y/TableAccessible.h"
+#include "mozilla/a11y/TableCellAccessible.h"
+#include "nsAccUtils.h"
 #include "nsAccessibilityService.h"
 #include "nsComponentManagerUtils.h"
+#include "nsIAccessibleAnnouncementEvent.h"
+#include "nsISimpleEnumerator.h"
+#include "nsMai.h"
+#include "nsMaiHyperlink.h"
+#include "nsStateMap.h"
+#include "nsString.h"
 
 using namespace mozilla;
 using namespace mozilla::a11y;
@@ -293,7 +289,9 @@ static uint16_t CreateMaiInterfaces(Accessible* aAccessible) {
     interfaces |= 1 << MAI_INTERFACE_TABLE_CELL;
   }
 
-  if (aAccessible->IsImage()) {
+  const nsRoleMapEntry* roleMapEntry = aAccessible->ARIARoleMap();
+  if (aAccessible->IsImage() ||
+      (roleMapEntry && roleMapEntry->role == roles::GRAPHIC)) {
     interfaces |= 1 << MAI_INTERFACE_IMAGE;
   }
 
@@ -305,16 +303,9 @@ static uint16_t CreateMaiInterfaces(Accessible* aAccessible) {
     interfaces |= 1 << MAI_INTERFACE_SELECTION;
   }
 
-  if (aAccessible->IsRemote()) {
-    if (aAccessible->IsActionable()) {
-      interfaces |= 1 << MAI_INTERFACE_ACTION;
-    }
-  } else {
-    // XXX: Harmonize this with remote accessibles
-    if (aAccessible->ActionCount()) {
-      interfaces |= 1 << MAI_INTERFACE_ACTION;
-    }
-  }
+  // XXX: Always include the action interface because aria-actions
+  // can define actions mid-life.
+  interfaces |= 1 << MAI_INTERFACE_ACTION;
 
   return interfaces;
 }
@@ -592,46 +583,75 @@ AtkRole getRoleCB(AtkObject* aAtkObj) {
     aAtkObj->role = atkRole;                                                \
     break;
 
-  switch (acc->Role()) {
-#include "RoleMap.h"
+  role geckoRole = acc->Role();
+
+  switch (geckoRole) {
+#include "RoleMap.inc"
     default:
       MOZ_CRASH("Unknown role.");
   }
 
 #undef ROLE
 
-  if (aAtkObj->role == ATK_ROLE_LIST_BOX && !IsAtkVersionAtLeast(2, 1)) {
-    aAtkObj->role = ATK_ROLE_LIST;
-  } else if (aAtkObj->role == ATK_ROLE_TABLE_ROW &&
-             !IsAtkVersionAtLeast(2, 1)) {
-    aAtkObj->role = ATK_ROLE_LIST_ITEM;
-  } else if (aAtkObj->role == ATK_ROLE_MATH && !IsAtkVersionAtLeast(2, 12)) {
-    aAtkObj->role = ATK_ROLE_SECTION;
-  } else if (aAtkObj->role == ATK_ROLE_COMMENT && !IsAtkVersionAtLeast(2, 12)) {
-    aAtkObj->role = ATK_ROLE_SECTION;
-  } else if (aAtkObj->role == ATK_ROLE_LANDMARK &&
-             !IsAtkVersionAtLeast(2, 12)) {
-    aAtkObj->role = ATK_ROLE_SECTION;
-  } else if (aAtkObj->role == ATK_ROLE_FOOTNOTE &&
-             !IsAtkVersionAtLeast(2, 25, 2)) {
-    aAtkObj->role = ATK_ROLE_SECTION;
-  } else if (aAtkObj->role == ATK_ROLE_STATIC && !IsAtkVersionAtLeast(2, 16)) {
-    aAtkObj->role = ATK_ROLE_TEXT;
-  } else if ((aAtkObj->role == ATK_ROLE_MATH_FRACTION ||
-              aAtkObj->role == ATK_ROLE_MATH_ROOT) &&
-             !IsAtkVersionAtLeast(2, 16)) {
-    aAtkObj->role = ATK_ROLE_SECTION;
-  } else if (aAtkObj->role == ATK_ROLE_MARK && !IsAtkVersionAtLeast(2, 36)) {
-    aAtkObj->role = ATK_ROLE_TEXT;
-  } else if (aAtkObj->role == ATK_ROLE_SUGGESTION &&
-             !IsAtkVersionAtLeast(2, 36)) {
-    aAtkObj->role = ATK_ROLE_SECTION;
-  } else if (aAtkObj->role == ATK_ROLE_COMMENT && !IsAtkVersionAtLeast(2, 36)) {
-    aAtkObj->role = ATK_ROLE_SECTION;
-  } else if ((aAtkObj->role == ATK_ROLE_CONTENT_DELETION ||
-              aAtkObj->role == ATK_ROLE_CONTENT_INSERTION) &&
-             !IsAtkVersionAtLeast(2, 34)) {
-    aAtkObj->role = ATK_ROLE_SECTION;
+  // Transform some gecko roles to more specific ATK roles
+
+  if (geckoRole == role::DIALOG) {
+    if (acc->IsARIARole(nsGkAtoms::alertdialog)) {
+      aAtkObj->role = ATK_ROLE_ALERT;
+    }
+  }
+
+  // Fallback to generic roles for backward compat. We expect host systems to
+  // have ATK 2.14 or higher, since the minimum GTK version is 3.14 which was
+  // released in the same cycle as ATK 2.14.
+
+  if (!IsAtkVersionAtLeast(2, 16)) {
+    switch (aAtkObj->role) {
+      case ATK_ROLE_STATIC:
+        aAtkObj->role = ATK_ROLE_TEXT;
+        break;
+      case ATK_ROLE_MATH_FRACTION:
+      case ATK_ROLE_MATH_ROOT:
+        aAtkObj->role = ATK_ROLE_SECTION;
+        break;
+      default:
+        break;
+    }
+  }
+
+  if (!IsAtkVersionAtLeast(2, 26)) {
+    switch (aAtkObj->role) {
+      case ATK_ROLE_FOOTNOTE:
+        aAtkObj->role = ATK_ROLE_SECTION;
+        break;
+      default:
+        break;
+    }
+  }
+
+  if (!IsAtkVersionAtLeast(2, 34)) {
+    switch (aAtkObj->role) {
+      case ATK_ROLE_CONTENT_DELETION:
+      case ATK_ROLE_CONTENT_INSERTION:
+        aAtkObj->role = ATK_ROLE_SECTION;
+        break;
+      default:
+        break;
+    }
+  }
+
+  if (!IsAtkVersionAtLeast(2, 36)) {
+    switch (aAtkObj->role) {
+      case ATK_ROLE_MARK:
+        aAtkObj->role = ATK_ROLE_TEXT;
+        break;
+      case ATK_ROLE_SUGGESTION:
+      case ATK_ROLE_COMMENT:
+        aAtkObj->role = ATK_ROLE_SECTION;
+        break;
+      default:
+        break;
+    }
   }
 
   return aAtkObj->role;
@@ -664,6 +684,13 @@ static AtkAttributeSet* ConvertToAtkAttributeSet(AccAttributes* aAttributes) {
   return objAttributeSet;
 }
 
+// Whether the value of aAcc should be exposed via the valuetext object
+// attribute. We don't want to expose traditional Value() information such as
+// URLs on links and documents, or text in an input or editable combobox.
+static bool ShouldExposeValueText(Accessible* aAcc) {
+  return aAcc->HasNumericValue() || (aAcc->IsCombobox() && !aAcc->IsEditable());
+}
+
 AtkAttributeSet* getAttributesCB(AtkObject* aAtkObj) {
   Accessible* acc = GetInternalObj(aAtkObj);
   if (!acc) {
@@ -671,6 +698,15 @@ AtkAttributeSet* getAttributesCB(AtkObject* aAtkObj) {
   }
   RefPtr<AccAttributes> attributes = acc->Attributes();
   nsAccUtils::SetAccGroupAttrs(attributes, acc);
+  // ATK has no way to retrieve a textual value, so expose it via the valuetext
+  // object attribute.
+  if (ShouldExposeValueText(acc)) {
+    nsString value;
+    acc->Value(value);
+    // This is exposed as "valuetext" because AccAttributes::NameAsString
+    // strips the "aria-" prefix.
+    attributes->SetAttribute(nsGkAtoms::aria_valuetext, std::move(value));
+  }
   return ConvertToAtkAttributeSet(attributes);
 }
 
@@ -757,24 +793,31 @@ gint getIndexInParentCB(AtkObject* aAtkObj) {
 
 static void TranslateStates(uint64_t aState, roles::Role aRole,
                             AtkStateSet* aStateSet) {
-  // atk doesn't have a read only state so read only things shouldn't be
-  // editable. However, we don't do this for list items because Gecko always
-  // exposes those as read only.
-  if ((aState & states::READONLY) && aRole != roles::LISTITEM) {
-    aState &= ~states::EDITABLE;
+  // https://w3c.github.io/aria/core-aam/#ariaReadonlyTrue
+  if ((aState & states::READONLY)) {
+    // If an accessible is read-only it should not have an editable state.
+    if (aRole != roles::LISTITEM) {
+      // ...however, we don't do this for list items because Gecko always
+      // exposes those as read only.
+      aState &= ~states::EDITABLE;
+    } else {
+      aState &= ~states::READONLY;
+    }
+
+    // A read-only accessible should not be checkable either.
+    aState &= ~states::CHECKABLE;
   }
 
   // Convert every state to an entry in AtkStateMap
   uint64_t bitMask = 1;
-  for (auto stateIndex = 0U; stateIndex < gAtkStateMapLen; stateIndex++) {
-    if (gAtkStateMap[stateIndex]
-            .atkState) {  // There's potentially an ATK state for this
+  for (auto stateIndex : gAtkStateMap) {
+    if (stateIndex.atkState) {  // There's potentially an ATK state for this
       bool isStateOn = (aState & bitMask) != 0;
-      if (gAtkStateMap[stateIndex].stateMapEntryType == kMapOpposite) {
+      if (stateIndex.stateMapEntryType == kMapOpposite) {
         isStateOn = !isStateOn;
       }
       if (isStateOn) {
-        atk_state_set_add_state(aStateSet, gAtkStateMap[stateIndex].atkState);
+        atk_state_set_add_state(aStateSet, stateIndex.atkState);
       }
     }
     bitMask <<= 1;
@@ -830,7 +873,7 @@ AtkRelationSet* refRelationSetCB(AtkObject* aAtkObj) {
 #define RELATIONTYPE(geckoType, geckoTypeName, atkType, msaaType, ia2Type) \
   UpdateAtkRelation(RelationType::geckoType, acc, atkType, relation_set);
 
-#include "RelationTypeMap.h"
+#include "RelationTypeMap.inc"
 
 #undef RELATIONTYPE
 
@@ -956,9 +999,10 @@ void a11y::PlatformEvent(Accessible* aTarget, uint32_t aEventType) {
       break;
     case nsIAccessibleEvent::EVENT_VALUE_CHANGE:
     case nsIAccessibleEvent::EVENT_TEXT_VALUE_CHANGE:
-      if (aTarget->HasNumericValue()) {
-        // Make sure this is a numeric value. Don't fire for string value
-        // changes (e.g. text editing) ATK values are always numeric.
+      // Only fire if we expose valuetext. Don't fire for other string value
+      // changes (e.g. text editing). This works even for Accessibles which
+      // don't support AtkValue, such as comboboxes.
+      if (ShouldExposeValueText(aTarget)) {
         g_object_notify((GObject*)wrapper, "accessible-value");
       }
       break;
@@ -972,6 +1016,8 @@ void a11y::PlatformEvent(Accessible* aTarget, uint32_t aEventType) {
       g_signal_emit_by_name(wrapper, "text-attributes-changed");
       break;
     case nsIAccessibleEvent::EVENT_NAME_CHANGE: {
+      // Don't want to passively activate the cache because a name changed.
+      CacheDomainActivationBlocker cacheBlocker;
       nsAutoString newName;
       aTarget->Name(newName);
       MaybeFireNameChange(wrapper, newName);
@@ -1030,8 +1076,9 @@ void a11y::PlatformFocusEvent(Accessible* aTarget) {
 }
 
 void a11y::PlatformCaretMoveEvent(Accessible* aTarget, int32_t aOffset,
-                                  bool aIsSelectionCollapsed,
-                                  int32_t aGranularity, bool aFromUser) {
+                                  bool /*aIsSelectionCollapsed*/,
+                                  int32_t /*aGranularity*/,
+                                  bool /*aFromUser*/) {
   AtkObject* wrapper = GetWrapperFor(aTarget);
   g_signal_emit_by_name(wrapper, "text_caret_moved", aOffset);
 }
@@ -1068,6 +1115,11 @@ void MaiAtkObject::FireStateChangeEvent(uint64_t aState, bool aEnabled) {
 void a11y::PlatformTextChangeEvent(Accessible* aTarget, const nsAString& aStr,
                                    int32_t aStart, uint32_t aLen,
                                    bool aIsInsert, bool aFromUser) {
+  // The text change signals are defined by AtkText, which is only implemented
+  // by objects with a text role.
+  if (!aTarget->IsTextRole()) {
+    return;
+  }
   MaiAtkObject* atkObj = MAI_ATK_OBJECT(GetWrapperFor(aTarget));
   atkObj->FireTextChangeEvent(aStr, aStart, aLen, aIsInsert, aFromUser);
 }
@@ -1151,6 +1203,37 @@ void a11y::PlatformSelectionEvent(Accessible*, Accessible* aWidget, uint32_t) {
   g_signal_emit_by_name(obj, "selection_changed");
 }
 
+// XXX Taken from atkobject.h in ATK 2.57. Updating ATK causes a plethora of
+// build errors which aren't worth fixing for a single enum.
+typedef enum { ATK_LIVE_NONE, ATK_LIVE_POLITE, ATK_LIVE_ASSERTIVE } AtkLive;
+
+void a11y::PlatformAnnouncementEvent(Accessible* aTarget,
+                                     const nsAString& aAnnouncement,
+                                     uint16_t aPriority) {
+  if (!IsAtkVersionAtLeast(2, 50)) {
+    return;
+  }
+  AtkObject* wrapper = GetWrapperFor(aTarget);
+  g_signal_emit_by_name(wrapper, "notification",
+                        NS_ConvertUTF16toUTF8(aAnnouncement).get(),
+                        aPriority == nsIAccessibleAnnouncementEvent::ASSERTIVE
+                            ? ATK_LIVE_ASSERTIVE
+                            : ATK_LIVE_POLITE);
+}
+
+mozilla::StaticAutoPtr<nsCString> sReturnedString;
+
+// static
+const char* AccessibleWrap::ReturnString(nsAString& aString) {
+  if (!sReturnedString) {
+    sReturnedString = new nsCString();
+    ClearOnShutdown(&sReturnedString);
+  }
+
+  CopyUTF16toUTF8(aString, *sReturnedString);
+  return sReturnedString->get();
+}
+
 // static
 void AccessibleWrap::GetKeyBinding(Accessible* aAccessible,
                                    nsAString& aResult) {
@@ -1196,7 +1279,7 @@ void AccessibleWrap::GetKeyBinding(Accessible* aAccessible,
       keyBinding.AppendToString(keyBindingsStr, KeyBinding::eAtkFormat);
     }
   }
-  aResult = keyBindingsStr;
+  aResult = std::move(keyBindingsStr);
 }
 
 // static

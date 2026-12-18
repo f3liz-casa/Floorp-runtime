@@ -5,10 +5,6 @@ server.registerPathHandler("/", (req, res) => {
   res.write("ok");
 });
 
-add_setup(async () => {
-  Services.prefs.setBoolPref("extensions.manifestV3.enabled", true);
-});
-
 add_task(async function test_csp_upgrade() {
   async function background() {
     browser.webRequest.onBeforeRequest.addListener(
@@ -26,6 +22,10 @@ add_task(async function test_csp_upgrade() {
       },
       ["blocking"]
     );
+
+    // Round-trip through ext-webRequest.js implementation to ensure that the
+    // listener has been registered (workaround for bug 1300234).
+    await browser.webRequest.handlerBehaviorChanged();
 
     await browser.test.assertRejects(
       fetch("http://example.com/"),

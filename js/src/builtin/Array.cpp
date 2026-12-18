@@ -1,10 +1,6 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*-
- * vim: set ts=8 sts=2 et sw=2 tw=80:
- * This Source Code Form is subject to the terms of the Mozilla Public
+/* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
-
-#include "builtin/Array-inl.h"
 
 #include "mozilla/CheckedInt.h"
 #include "mozilla/DebugOnly.h"
@@ -16,12 +12,11 @@
 
 #include <algorithm>
 #include <cmath>
-#include <iterator>
 
 #include "jsfriendapi.h"
-#include "jsnum.h"
 #include "jstypes.h"
 
+#include "builtin/Number.h"
 #include "builtin/SelfHostingDefines.h"
 #include "ds/Sort.h"
 #include "jit/InlinableNatives.h"
@@ -49,6 +44,8 @@
 #include "vm/ToSource.h"  // js::ValueToSource
 #include "vm/TypedArrayObject.h"
 #include "vm/WrapperObject.h"
+
+#include "builtin/Array-inl.h"
 #include "builtin/Sorting-inl.h"
 #include "vm/ArgumentsObject-inl.h"
 #include "vm/ArrayObject-inl.h"
@@ -107,12 +104,7 @@ bool js::PrototypeMayHaveIndexedProperties(NativeObject* obj) {
   } while (true);
 }
 
-/*
- * Whether obj may have indexed properties anywhere besides its dense
- * elements. This includes other indexed properties in its shape hierarchy, and
- * indexed properties or elements along its prototype chain.
- */
-bool js::ObjectMayHaveExtraIndexedProperties(JSObject* obj) {
+bool js::ObjectMayHaveExtraIndexedPropertiesSlow(JSObject* obj) {
   MOZ_ASSERT_IF(obj->hasDynamicPrototype(), !obj->is<NativeObject>());
 
   if (ObjectMayHaveExtraIndexedOwnProperties(obj)) {
@@ -259,27 +251,6 @@ JS_PUBLIC_API bool js::StringIsArrayIndex(const char16_t* str, uint32_t length,
   return true;
 }
 
-template <typename T>
-static bool ToId(JSContext* cx, T index, MutableHandleId id);
-
-template <>
-bool ToId(JSContext* cx, uint32_t index, MutableHandleId id) {
-  return IndexToId(cx, index, id);
-}
-
-template <>
-bool ToId(JSContext* cx, uint64_t index, MutableHandleId id) {
-  MOZ_ASSERT(index < uint64_t(DOUBLE_INTEGRAL_PRECISION_LIMIT));
-
-  if (index == uint32_t(index)) {
-    return IndexToId(cx, uint32_t(index), id);
-  }
-
-  Value tmp = DoubleValue(index);
-  return PrimitiveValueToId<CanGC>(cx, HandleValue::fromMarkedLocation(&tmp),
-                                   id);
-}
-
 /*
  * If the property at the given index exists, get its value into |vp| and set
  * |*hole| to false. Otherwise set |*hole| to true and |vp| to Undefined.
@@ -306,7 +277,7 @@ static bool HasAndGetElement(JSContext* cx, HandleObject obj,
   }
 
   RootedId id(cx);
-  if (!ToId(cx, index, &id)) {
+  if (!IndexToId(cx, index, &id)) {
     return false;
   }
 
@@ -329,6 +300,11 @@ static bool HasAndGetElement(JSContext* cx, HandleObject obj,
 template <typename T>
 static inline bool HasAndGetElement(JSContext* cx, HandleObject obj, T index,
                                     bool* hole, MutableHandleValue vp) {
+  return HasAndGetElement(cx, obj, obj, index, hole, vp);
+}
+
+bool js::HasAndGetElement(JSContext* cx, HandleObject obj, uint64_t index,
+                          bool* hole, MutableHandleValue vp) {
   return HasAndGetElement(cx, obj, obj, index, hole, vp);
 }
 
@@ -475,7 +451,7 @@ static inline bool GetArrayElement(JSContext* cx, HandleObject obj,
   }
 
   RootedId id(cx);
-  if (!ToId(cx, index, &id)) {
+  if (!IndexToId(cx, index, &id)) {
     return false;
   }
   return GetProperty(cx, obj, obj, id, vp);
@@ -484,7 +460,7 @@ static inline bool GetArrayElement(JSContext* cx, HandleObject obj,
 static inline bool DefineArrayElement(JSContext* cx, HandleObject obj,
                                       uint64_t index, HandleValue value) {
   RootedId id(cx);
-  if (!ToId(cx, index, &id)) {
+  if (!IndexToId(cx, index, &id)) {
     return false;
   }
   return DefineDataProperty(cx, obj, id, value);
@@ -494,10 +470,9 @@ static inline bool DefineArrayElement(JSContext* cx, HandleObject obj,
 static inline bool SetArrayElement(JSContext* cx, HandleObject obj,
                                    uint64_t index, HandleValue v) {
   RootedId id(cx);
-  if (!ToId(cx, index, &id)) {
+  if (!IndexToId(cx, index, &id)) {
     return false;
   }
-
   return SetProperty(cx, obj, id, v);
 }
 
@@ -536,7 +511,7 @@ static bool DeleteArrayElement(JSContext* cx, HandleObject obj, uint64_t index,
   }
 
   RootedId id(cx);
-  if (!ToId(cx, index, &id)) {
+  if (!IndexToId(cx, index, &id)) {
     return false;
   }
   return DeleteProperty(cx, obj, id, result);
@@ -551,7 +526,7 @@ static bool DeletePropertyOrThrow(JSContext* cx, HandleObject obj,
   }
   if (!success) {
     RootedId id(cx);
-    if (!ToId(cx, index, &id)) {
+    if (!IndexToId(cx, index, &id)) {
       return false;
     }
     return success.reportError(cx, obj, id);
@@ -582,60 +557,114 @@ static bool DeletePropertiesOrThrow(JSContext* cx, HandleObject obj,
   return true;
 }
 
+// Returns true if TrimDenseElementsForNewLength can be used to remove dense
+// elements instead of the generic delete path. The caller is responsible for
+// handling sparse elements that have to be removed.
+static MOZ_ALWAYS_INLINE bool CanFastTrimDenseElementsForNewLength(
+    ArrayObject* arr) {
+  MOZ_ASSERT(arr->lengthIsWritable());
+
+  // If there might be an active for-in iterator for this array we have to use
+  // the generic code path because it supports suppressing deleted properties.
+  // Keys deleted before being reached during the iteration must not be visited.
+  if (arr->denseElementsMaybeInIteration()) {
+    return false;
+  }
+
+  // Sealed elements are non-configurable and shouldn't be removed.
+  return !arr->denseElementsAreSealed();
+}
+
+static MOZ_ALWAYS_INLINE void TrimDenseElementsForNewLength(JSContext* cx,
+                                                            ArrayObject* arr,
+                                                            uint32_t newLen) {
+  MOZ_ASSERT(CanFastTrimDenseElementsForNewLength(arr));
+  MOZ_ASSERT(newLen < arr->length());
+
+  uint32_t oldCapacity = arr->getDenseCapacity();
+  uint32_t oldInitializedLength = arr->getDenseInitializedLength();
+  MOZ_ASSERT(oldCapacity >= oldInitializedLength);
+  if (oldInitializedLength > newLen) {
+    arr->setDenseInitializedLengthMaybeNonExtensible(cx, newLen);
+  }
+  if (oldCapacity > newLen) {
+    if (arr->isExtensible()) {
+      arr->shrinkElements(cx, newLen);
+    } else {
+      MOZ_ASSERT(arr->getDenseInitializedLength() == arr->getDenseCapacity());
+    }
+  }
+}
+
+// Fast path for setting the length of an array. Returns false if the caller has
+// to use the generic ArraySetLength path.
+static MOZ_ALWAYS_INLINE bool TrySetArrayLengthFast(JSContext* cx,
+                                                    ArrayObject* arr,
+                                                    uint64_t newLen) {
+  if (!arr->lengthIsWritable() || newLen > UINT32_MAX) {
+    return false;
+  }
+  if (newLen < arr->length()) {
+    if (arr->isIndexed() || !CanFastTrimDenseElementsForNewLength(arr)) {
+      return false;
+    }
+    TrimDenseElementsForNewLength(cx, arr, uint32_t(newLen));
+  }
+  arr->setLength(cx, uint32_t(newLen));
+  return true;
+}
+
 static bool SetArrayLengthProperty(JSContext* cx, Handle<ArrayObject*> obj,
                                    HandleValue value) {
-  RootedId id(cx, NameToId(cx->names().length));
   ObjectOpResult result;
   if (obj->lengthIsWritable()) {
     Rooted<PropertyDescriptor> desc(
         cx, PropertyDescriptor::Data(value, JS::PropertyAttribute::Writable));
-    if (!ArraySetLength(cx, obj, id, desc, result)) {
+    if (!ArraySetLength(cx, obj, desc, result)) {
       return false;
     }
   } else {
     MOZ_ALWAYS_TRUE(result.fail(JSMSG_READ_ONLY));
   }
+  RootedId id(cx, NameToId(cx->names().length));
   return result.checkStrict(cx, obj, id);
 }
 
-static bool SetLengthProperty(JSContext* cx, HandleObject obj,
-                              uint64_t length) {
+bool js::SetLengthProperty(JSContext* cx, HandleObject obj, uint64_t length) {
   MOZ_ASSERT(length < uint64_t(DOUBLE_INTEGRAL_PRECISION_LIMIT));
 
-  RootedValue v(cx, NumberValue(length));
   if (obj->is<ArrayObject>()) {
-    return SetArrayLengthProperty(cx, obj.as<ArrayObject>(), v);
+    Handle<ArrayObject*> arr = obj.as<ArrayObject>();
+    if (TrySetArrayLengthFast(cx, arr, length)) {
+      return true;
+    }
+    RootedValue v(cx, NumberValue(length));
+    return SetArrayLengthProperty(cx, arr, v);
   }
+
+  RootedValue v(cx, NumberValue(length));
   return SetProperty(cx, obj, cx->names().length, v);
 }
 
-bool js::SetLengthProperty(JSContext* cx, HandleObject obj, uint32_t length) {
-  RootedValue v(cx, NumberValue(length));
-  if (obj->is<ArrayObject>()) {
-    return SetArrayLengthProperty(cx, obj.as<ArrayObject>(), v);
-  }
-  return SetProperty(cx, obj, cx->names().length, v);
-}
-
-bool js::ArrayLengthGetter(JSContext* cx, HandleObject obj, HandleId id,
+bool js::ArrayLengthGetter(JSContext* cx, Handle<ArrayObject*> arr,
                            MutableHandleValue vp) {
-  MOZ_ASSERT(id == NameToId(cx->names().length));
-
-  vp.setNumber(obj->as<ArrayObject>().length());
+  vp.setNumber(arr->length());
   return true;
 }
 
-bool js::ArrayLengthSetter(JSContext* cx, HandleObject obj, HandleId id,
+bool js::ArrayLengthSetter(JSContext* cx, Handle<ArrayObject*> arr,
                            HandleValue v, ObjectOpResult& result) {
-  MOZ_ASSERT(id == NameToId(cx->names().length));
-
-  Handle<ArrayObject*> arr = obj.as<ArrayObject>();
   MOZ_ASSERT(arr->lengthIsWritable(),
              "setter shouldn't be called if property is non-writable");
 
+  if (v.isInt32() && v.toInt32() >= 0 &&
+      TrySetArrayLengthFast(cx, arr, uint32_t(v.toInt32()))) {
+    return result.succeed();
+  }
+
   Rooted<PropertyDescriptor> desc(
       cx, PropertyDescriptor::Data(v, JS::PropertyAttribute::Writable));
-  return ArraySetLength(cx, arr, id, desc, result);
+  return ArraySetLength(cx, arr, desc, result);
 }
 
 struct ReverseIndexComparator {
@@ -653,16 +682,7 @@ static bool TryFastDeleteElementsForNewLength(JSContext* cx,
                                               uint32_t newLen, bool* success) {
   MOZ_ASSERT(newLen < arr->length());
 
-  // If there might be an active for-in iterator for this array we have to use
-  // the generic code path because it supports suppressing deleted properties.
-  // Keys deleted before being reached during the iteration must not be visited.
-  if (arr->denseElementsMaybeInIteration()) {
-    *success = false;
-    return true;
-  }
-
-  // Sealed elements are non-configurable and shouldn't be removed.
-  if (arr->denseElementsAreSealed()) {
+  if (!CanFastTrimDenseElementsForNewLength(arr)) {
     *success = false;
     return true;
   }
@@ -709,30 +729,15 @@ static bool TryFastDeleteElementsForNewLength(JSContext* cx,
     }
   }
 
-  // Remove dense elements.
-  uint32_t oldCapacity = arr->getDenseCapacity();
-  uint32_t oldInitializedLength = arr->getDenseInitializedLength();
-  MOZ_ASSERT(oldCapacity >= oldInitializedLength);
-  if (oldInitializedLength > newLen) {
-    arr->setDenseInitializedLengthMaybeNonExtensible(cx, newLen);
-  }
-  if (oldCapacity > newLen) {
-    if (arr->isExtensible()) {
-      arr->shrinkElements(cx, newLen);
-    } else {
-      MOZ_ASSERT(arr->getDenseInitializedLength() == arr->getDenseCapacity());
-    }
-  }
-
+  TrimDenseElementsForNewLength(cx, arr, newLen);
   *success = true;
   return true;
 }
 
 /* ES6 draft rev 34 (2015 Feb 20) 9.4.2.4 ArraySetLength */
-bool js::ArraySetLength(JSContext* cx, Handle<ArrayObject*> arr, HandleId id,
+bool js::ArraySetLength(JSContext* cx, Handle<ArrayObject*> arr,
                         Handle<PropertyDescriptor> desc,
                         ObjectOpResult& result) {
-  MOZ_ASSERT(id == NameToId(cx->names().length));
   MOZ_ASSERT(desc.isDataDescriptor() || desc.isGenericDescriptor());
 
   // Step 1.
@@ -771,7 +776,8 @@ bool js::ArraySetLength(JSContext* cx, Handle<ArrayObject*> arr, HandleId id,
   bool lengthIsWritable = arr->lengthIsWritable();
 #ifdef DEBUG
   {
-    mozilla::Maybe<PropertyInfo> lengthProp = arr->lookupPure(id);
+    mozilla::Maybe<PropertyInfo> lengthProp =
+        arr->lookupPure(NameToId(cx->names().length));
     MOZ_ASSERT(lengthProp.isSome());
     MOZ_ASSERT(lengthProp->writable() == lengthIsWritable);
   }
@@ -927,12 +933,19 @@ bool js::ArraySetLength(JSContext* cx, Handle<ArrayObject*> arr, HandleId id,
     }
   } while (false);
 
+  // Trim the initialized length, if needed, to preserve the <= length
+  // invariant. This must happen before the fallible attribute change below.
+  // (Capacity was already reduced during element deletion, if necessary.)
+  arr->setDenseInitializedLengthMaybeNonExtensible(
+      cx, std::min(arr->getDenseInitializedLength(), newLen));
+
   // Update array length. Technically we should have been doing this
   // throughout the loop, in step 19.d.iii.
   arr->setLength(cx, newLen);
 
   // Step 20.
   if (desc.hasWritable() && !desc.writable()) {
+    RootedId id(cx, NameToId(cx->names().length));
     Maybe<PropertyInfo> lengthProp = arr->lookup(cx, id);
     MOZ_ASSERT(lengthProp.isSome());
     MOZ_ASSERT(lengthProp->isCustomDataProperty());
@@ -945,16 +958,6 @@ bool js::ArraySetLength(JSContext* cx, Handle<ArrayObject*> arr, HandleId id,
 
   // All operations past here until the |!succeeded| code must be infallible,
   // so that all element fields remain properly synchronized.
-
-  // Trim the initialized length, if needed, to preserve the <= length
-  // invariant.  (Capacity was already reduced during element deletion, if
-  // necessary.)
-  ObjectElements* header = arr->getElementsHeader();
-  header->initializedLength = std::min(header->initializedLength, newLen);
-
-  if (!arr->isExtensible()) {
-    arr->shrinkCapacityToInitializedLength(cx);
-  }
 
   if (desc.hasWritable() && !desc.writable()) {
     arr->setNonWritableLength(cx);
@@ -1156,7 +1159,7 @@ static bool ArraySpeciesCreate(JSContext* cx, HandleObject origArray,
   FixedInvokeArgs<2> args(cx);
 
   args[0].setObject(*origArray);
-  args[1].set(NumberValue(length));
+  args[1].setNumber(length);
 
   RootedValue rval(cx);
   if (!CallSelfHostedFunction(cx, cx->names().ArraySpeciesCreate,
@@ -1197,7 +1200,7 @@ JSString* js::ArrayToSource(JSContext* cx, HandleObject obj) {
   for (uint64_t index = 0; index < length; index++) {
     bool hole;
     if (!CheckForInterrupt(cx) ||
-        !HasAndGetElement(cx, obj, index, &hole, &elt)) {
+        !::HasAndGetElement(cx, obj, index, &hole, &elt)) {
       return nullptr;
     }
 
@@ -1586,7 +1589,7 @@ static bool SetArrayElements(JSContext* cx, HandleObject obj, uint64_t start,
       return false;
     }
 
-    if (!ToId(cx, start++, &id)) {
+    if (!IndexToId(cx, start++, &id)) {
       return false;
     }
 
@@ -1633,7 +1636,7 @@ static DenseElementResult ArrayReverseDenseKernel(JSContext* cx,
   }
 
   if (!obj->denseElementsMaybeInIteration() &&
-      !cx->zone()->needsIncrementalBarrier()) {
+      !cx->zone()->needsMarkingBarrier()) {
     obj->reverseDenseElementsNoPreBarrier(length);
     return DenseElementResult::Success;
   }
@@ -1709,8 +1712,8 @@ static bool array_reverse(JSContext* cx, unsigned argc, Value* vp) {
   for (uint64_t i = 0, half = len / 2; i < half; i++) {
     bool hole, hole2;
     if (!CheckForInterrupt(cx) ||
-        !HasAndGetElement(cx, obj, i, &hole, &lowval) ||
-        !HasAndGetElement(cx, obj, len - i - 1, &hole2, &hival)) {
+        !::HasAndGetElement(cx, obj, i, &hole, &lowval) ||
+        !::HasAndGetElement(cx, obj, len - i - 1, &hole2, &hival)) {
       return false;
     }
 
@@ -2238,7 +2241,7 @@ static bool ArraySortWithoutComparator(JSContext* cx, Handle<JSObject*> obj,
         }
 
         bool hole;
-        if (!HasAndGetElement(cx, obj, i, &hole, &v)) {
+        if (!::HasAndGetElement(cx, obj, i, &hole, &v)) {
           return false;
         }
         if (hole) {
@@ -2415,7 +2418,7 @@ static MOZ_ALWAYS_INLINE bool ArraySortPrologue(JSContext* cx,
       }
 
       bool hole;
-      if (!HasAndGetElement(cx, obj, i, &hole, &v)) {
+      if (!::HasAndGetElement(cx, obj, i, &hole, &v)) {
         return false;
       }
       if (hole) {
@@ -2492,7 +2495,8 @@ bool js::array_sort(JSContext* cx, unsigned argc, Value* vp) {
   // If we have a comparator argument, use the JIT trampoline implementation
   // instead. This avoids a performance cliff (especially with large arrays)
   // because C++ => JIT calls are much slower than Trampoline => JIT calls.
-  if (args.hasDefined(0) && jit::IsBaselineInterpreterEnabled()) {
+  if (args.hasDefined(0) && jit::IsBaselineInterpreterEnabled() &&
+      !jit::TooManyActualArguments(args.length())) {
     return CallTrampolineNativeJitCode(cx, jit::TrampolineNative::ArraySort,
                                        args);
   }
@@ -2531,7 +2535,7 @@ bool js::array_sort(JSContext* cx, unsigned argc, Value* vp) {
         return true;
 
       case ArraySortResult::CallJS:
-      case ArraySortResult::CallJSSameRealmNoRectifier:
+      case ArraySortResult::CallJSSameRealmNoUnderflow:
         MOZ_ASSERT(data.get().comparatorThisValue().isUndefined());
         MOZ_ASSERT(&args[0].toObject() == data.get().comparator());
         callArgs[0].set(data.get().comparatorArg(0));
@@ -2571,13 +2575,13 @@ ArraySortResult js::ArraySortFromJit(JSContext* cx,
 }
 
 void ArraySortData::trace(JSTracer* trc) {
-  TraceNullableRoot(trc, &comparator_, "comparator_");
+  TraceRoot(trc, &comparator_, "comparator_");
   TraceRoot(trc, &thisv, "thisv");
   TraceRoot(trc, &callArgs[0], "callArgs0");
   TraceRoot(trc, &callArgs[1], "callArgs1");
   vec.trace(trc);
   TraceRoot(trc, &item, "item");
-  TraceNullableRoot(trc, &obj_, "obj");
+  TraceRoot(trc, &obj_, "obj");
 }
 
 bool js::NewbornArrayPush(JSContext* cx, HandleObject obj, const Value& v) {
@@ -2766,7 +2770,7 @@ static DenseElementResult ArrayShiftDenseKernel(JSContext* cx, HandleObject obj,
 
 // ES2017 draft rev 1b0184bc17fc09a8ddcf4aeec9b6d9fcac4eafce
 // 22.1.3.22 Array.prototype.shift ( )
-static bool array_shift(JSContext* cx, unsigned argc, Value* vp) {
+bool js::array_shift(JSContext* cx, unsigned argc, Value* vp) {
   AutoJSMethodProfilerEntry pseudoFrame(cx, "Array.prototype", "shift");
   CallArgs args = CallArgsFromVp(argc, vp);
 
@@ -2785,7 +2789,7 @@ static bool array_shift(JSContext* cx, unsigned argc, Value* vp) {
   // Step 3.
   if (len == 0) {
     // Step 3.a.
-    if (!SetLengthProperty(cx, obj, uint32_t(0))) {
+    if (!SetLengthProperty(cx, obj, 0)) {
       return false;
     }
 
@@ -2825,7 +2829,7 @@ static bool array_shift(JSContext* cx, unsigned argc, Value* vp) {
       return false;
     }
     bool hole;
-    if (!HasAndGetElement(cx, obj, i + 1, &hole, &value)) {
+    if (!::HasAndGetElement(cx, obj, i + 1, &hole, &value)) {
       return false;
     }
     if (hole) {
@@ -2928,7 +2932,7 @@ static bool array_unshift(JSContext* cx, unsigned argc, Value* vp) {
             return false;
           }
           bool hole;
-          if (!HasAndGetElement(cx, obj, last, &hole, &value)) {
+          if (!::HasAndGetElement(cx, obj, last, &hole, &value)) {
             return false;
           }
           if (hole) {
@@ -3067,7 +3071,7 @@ static bool CopyArrayElements(JSContext* cx, HandleObject obj, uint64_t begin,
     for (; index < limit; index++) {
       bool hole;
       if (!CheckForInterrupt(cx) ||
-          !HasAndGetElement(cx, obj, begin + index, &hole, &value)) {
+          !::HasAndGetElement(cx, obj, begin + index, &hole, &value)) {
         return false;
       }
 
@@ -3095,7 +3099,7 @@ static bool CopyArrayElements(JSContext* cx, HandleObject obj, uint64_t begin,
   for (uint64_t i = startIndex; i < count; i++) {
     bool hole;
     if (!CheckForInterrupt(cx) ||
-        !HasAndGetElement(cx, obj, begin + i, &hole, &value)) {
+        !::HasAndGetElement(cx, obj, begin + i, &hole, &value)) {
       return false;
     }
 
@@ -3250,7 +3254,7 @@ static bool array_splice_impl(JSContext* cx, unsigned argc, Value* vp,
 
       /* Steps 13.b, 13.c.i. */
       bool hole;
-      if (!HasAndGetElement(cx, obj, actualStart + k, &hole, &fromValue)) {
+      if (!::HasAndGetElement(cx, obj, actualStart + k, &hole, &fromValue)) {
         return false;
       }
 
@@ -3312,7 +3316,7 @@ static bool array_splice_impl(JSContext* cx, unsigned argc, Value* vp,
 
         /* Steps 16.b.iii-v */
         bool hole;
-        if (!HasAndGetElement(cx, obj, from, &hole, &fromValue)) {
+        if (!::HasAndGetElement(cx, obj, from, &hole, &fromValue)) {
           return false;
         }
 
@@ -3411,7 +3415,7 @@ static bool array_splice_impl(JSContext* cx, unsigned argc, Value* vp,
 
         /* Steps 17.b.iii, 17.b.iv.1. */
         bool hole;
-        if (!HasAndGetElement(cx, obj, from, &hole, &fromValue)) {
+        if (!::HasAndGetElement(cx, obj, from, &hole, &fromValue)) {
           return false;
         }
 
@@ -3559,14 +3563,7 @@ static bool array_toSpliced(JSContext* cx, unsigned argc, Value* vp) {
     return false;
   }
 
-  // Step 13. Let A be ? ArrayCreate(𝔽(newLen)).
-  Rooted<ArrayObject*> arr(cx,
-                           NewDensePartlyAllocatedArray(cx, uint32_t(newLen)));
-  if (!arr) {
-    return false;
-  }
-
-  // Steps 14-19 optimized for dense elements.
+  // Steps 13-19 optimized for dense elements.
   if (CanOptimizeForDenseStorage<ArrayAccess::Read>(obj, len)) {
     MOZ_ASSERT(len <= UINT32_MAX);
     MOZ_ASSERT(actualDeleteCount <= UINT32_MAX,
@@ -3664,6 +3661,13 @@ static bool array_toSpliced(JSContext* cx, unsigned argc, Value* vp) {
 
     args.rval().setObject(*arr);
     return true;
+  }
+
+  // Step 13. Let A be ? ArrayCreate(𝔽(newLen)).
+  Rooted<ArrayObject*> arr(cx,
+                           NewDensePartlyAllocatedArray(cx, uint32_t(newLen)));
+  if (!arr) {
+    return false;
   }
 
   // Copy everything before start
@@ -4010,7 +4014,7 @@ static bool SliceSparse(JSContext* cx, HandleObject obj, uint64_t begin,
     MOZ_ASSERT(begin <= index && index < end);
 
     bool hole;
-    if (!HasAndGetElement(cx, obj, index, &hole, &value)) {
+    if (!::HasAndGetElement(cx, obj, index, &hole, &value)) {
       return false;
     }
 
@@ -4116,7 +4120,7 @@ static bool ArraySliceOrdinary(JSContext* cx, HandleObject obj, uint64_t begin,
 }
 
 /* ES 2016 draft Mar 25, 2016 22.1.3.23. */
-static bool array_slice(JSContext* cx, unsigned argc, Value* vp) {
+bool js::array_slice(JSContext* cx, unsigned argc, Value* vp) {
   AutoJSMethodProfilerEntry pseudoFrame(cx, "Array.prototype", "slice");
   CallArgs args = CallArgsFromVp(argc, vp);
 
@@ -4174,7 +4178,7 @@ static bool array_slice(JSContext* cx, unsigned argc, Value* vp) {
 
     /* Steps 10.a-b, and 10.c.i. */
     bool kNotPresent;
-    if (!HasAndGetElement(cx, obj, k, &kNotPresent, &kValue)) {
+    if (!::HasAndGetElement(cx, obj, k, &kNotPresent, &kValue)) {
       return false;
     }
 
@@ -4428,17 +4432,59 @@ static bool SearchElementDense(JSContext* cx, HandleValue val, Iter iterator,
   // Fast path for numbers.
   if (val.isNumber()) {
     double dval = val.toNumber();
-    // For |includes|, two NaN values are considered equal, so we use a
-    // different implementation for NaN.
-    if (Kind == SearchKind::Includes && std::isnan(dval)) {
-      auto cmp = [](JSContext*, const Value& element, bool* equal) {
-        *equal = (element.isDouble() && std::isnan(element.toDouble()));
+    if (std::isnan(dval)) {
+      // For |includes|, two NaN values are considered equal, so we use a
+      // different implementation for NaN.
+      if (Kind == SearchKind::Includes) {
+        auto cmp = [](JSContext*, const Value& element, bool* equal) {
+          *equal = (element.isDouble() && std::isnan(element.toDouble()));
+          return true;
+        };
+        return iterator(cx, cmp, rval);
+      }
+
+      // Otherwise, NaN is never equal to anything and won't be found. We can't
+      // fall through to the bit-wise comparison below because those could
+      // wrongly match.
+      auto cmp = [](JSContext*, const Value&, bool* equal) {
+        *equal = false;
         return true;
       };
       return iterator(cx, cmp, rval);
     }
-    auto cmp = [dval](JSContext*, const Value& element, bool* equal) {
-      *equal = (element.isNumber() && element.toNumber() == dval);
+
+    if (dval == 0.0) {
+      // Both |includes| and |indexOf| treat 0.0 as equal to -0.0, so we have
+      // to search for all three possible representations.
+      auto cmp = [](JSContext*, const Value& element, bool* equal) {
+        *equal = Int32Value(0).asRawBits() == element.asRawBits() ||
+                 DoubleValue(0.0).asRawBits() == element.asRawBits() ||
+                 DoubleValue(-0.0).asRawBits() == element.asRawBits();
+        return true;
+      };
+      return iterator(cx, cmp, rval);
+    }
+
+    int32_t ival;
+    if (mozilla::NumberIsInt32(dval, &ival)) {
+      // If the number fits into an int32_t, we have to search for it both as
+      // an Int32 and as a Double value.
+      uint64_t int32Bits = Int32Value(ival).asRawBits();
+      uint64_t doubleBits = DoubleValue(dval).asRawBits();
+      auto cmp = [int32Bits, doubleBits](JSContext*, const Value& element,
+                                         bool* equal) {
+        *equal = int32Bits == element.asRawBits() ||
+                 doubleBits == element.asRawBits();
+        return true;
+      };
+      return iterator(cx, cmp, rval);
+    }
+
+    // Since the number doesn't fit into an int32_t, any matching element must
+    // be stored as a Double value.
+    uint64_t doubleBits = DoubleValue(dval).asRawBits();
+    auto cmp = [doubleBits](JSContext*, const Value& element, bool* equal) {
+      *equal = doubleBits == element.asRawBits();
       return true;
     };
     return iterator(cx, cmp, rval);
@@ -4484,7 +4530,7 @@ static bool SearchElementDense(JSContext* cx, HandleValue val, Iter iterator,
 
 // ES2026 draft rev a562082b031d89d00ee667181ce8a6158656bd4b
 // 23.1.3.17 Array.prototype.indexOf ( searchElement [ , fromIndex ] )
-bool js::array_indexOf(JSContext* cx, unsigned argc, Value* vp) {
+static bool array_indexOf(JSContext* cx, unsigned argc, Value* vp) {
   AutoJSMethodProfilerEntry pseudoFrame(cx, "Array.prototype", "indexOf");
   CallArgs args = CallArgsFromVp(argc, vp);
 
@@ -4576,7 +4622,7 @@ bool js::array_indexOf(JSContext* cx, unsigned argc, Value* vp) {
     }
 
     bool hole;
-    if (!HasAndGetElement(cx, obj, k, &hole, &v)) {
+    if (!::HasAndGetElement(cx, obj, k, &hole, &v)) {
       return false;
     }
     if (hole) {
@@ -4600,7 +4646,7 @@ bool js::array_indexOf(JSContext* cx, unsigned argc, Value* vp) {
 
 // ES2020 draft rev dc1e21c454bd316810be1c0e7af0131a2d7f38e9
 // 22.1.3.17 Array.prototype.lastIndexOf ( searchElement [ , fromIndex ] )
-bool js::array_lastIndexOf(JSContext* cx, unsigned argc, Value* vp) {
+static bool array_lastIndexOf(JSContext* cx, unsigned argc, Value* vp) {
   AutoJSMethodProfilerEntry pseudoFrame(cx, "Array.prototype", "lastIndexOf");
   CallArgs args = CallArgsFromVp(argc, vp);
 
@@ -4690,7 +4736,7 @@ bool js::array_lastIndexOf(JSContext* cx, unsigned argc, Value* vp) {
     }
 
     bool hole;
-    if (!HasAndGetElement(cx, obj, uint64_t(i), &hole, &v)) {
+    if (!::HasAndGetElement(cx, obj, uint64_t(i), &hole, &v)) {
       return false;
     }
     if (hole) {
@@ -4714,7 +4760,7 @@ bool js::array_lastIndexOf(JSContext* cx, unsigned argc, Value* vp) {
 
 // ES2026 draft rev a562082b031d89d00ee667181ce8a6158656bd4b
 // 23.1.3.16 Array.prototype.includes ( searchElement [ , fromIndex ] )
-bool js::array_includes(JSContext* cx, unsigned argc, Value* vp) {
+static bool array_includes(JSContext* cx, unsigned argc, Value* vp) {
   AutoJSMethodProfilerEntry pseudoFrame(cx, "Array.prototype", "includes");
   CallArgs args = CallArgsFromVp(argc, vp);
 
@@ -5078,7 +5124,7 @@ static bool array_concat(JSContext* cx, unsigned argc, Value* vp) {
 
           // Step 5.b.iv.2.
           bool hole;
-          if (!HasAndGetElement(cx, obj, k, &hole, &v)) {
+          if (!::HasAndGetElement(cx, obj, k, &hole, &v)) {
             return false;
           }
           if (!hole) {
@@ -5344,8 +5390,12 @@ static SharedShape* GetArrayShapeWithProto(JSContext* cx, HandleObject proto) {
   // Get a shape with zero fixed slots, because arrays store the ObjectElements
   // header inline.
   Rooted<SharedShape*> shape(
-      cx, SharedShape::getInitialShape(cx, &ArrayObject::class_, cx->realm(),
-                                       TaggedProto(proto), /* nfixed = */ 0));
+      cx, SharedShape::getInitialShape(
+              cx, &ArrayObject::class_, cx->realm(), TaggedProto(proto),
+              /* nfixed = */ 0,
+              ObjectFlags({
+                  ObjectFlag::HasNonWritableOrAccessorPropExclProto,
+              })));
   if (!shape) {
     return nullptr;
   }
@@ -5431,15 +5481,35 @@ static JSObject* CreateArrayConstructor(JSContext* cx, JSProtoKey key) {
 
 static JSObject* CreateArrayPrototype(JSContext* cx, JSProtoKey key) {
   MOZ_ASSERT(key == JSProto_Array);
+
   RootedObject proto(cx, &cx->global()->getObjectPrototype());
-  return NewArrayWithProto<0>(cx, 0, proto, TenuredObject);
+  Rooted<SharedShape*> shape(cx, GetArrayShapeWithProto(cx, proto));
+  if (!shape) {
+    return nullptr;
+  }
+
+  // Use an alloc kind without space for fixed elements so the element capacity
+  // starts at zero. This ensures that adding the first dense element goes
+  // through growElements, where we pop ArrayProtoHasNoIndexedPropsFuse.
+  constexpr gc::AllocKind allocKind = gc::GetGCArrayKind(0);
+  AutoSetNewObjectMetadata metadata(cx);
+  ArrayObject* arr =
+      ArrayObject::create(cx, allocKind, gc::Heap::Tenured, shape,
+                          /* length = */ 0, /* slotSpan = */ 0, metadata);
+  if (!arr) {
+    return nullptr;
+  }
+  MOZ_ASSERT(arr->getDenseCapacity() == 0);
+
+  probes::CreateObject(cx, arr);
+  return arr;
 }
 
 static bool array_proto_finish(JSContext* cx, JS::HandleObject ctor,
                                JS::HandleObject proto) {
   // Add Array.prototype[@@unscopables]. ECMA-262 draft (2016 Mar 19) 22.1.3.32.
-  RootedObject unscopables(cx,
-                           NewPlainObjectWithProto(cx, nullptr, TenuredObject));
+  RootedObject unscopables(
+      cx, NewPlainObjectWithProto(cx, nullptr, {.newKind = TenuredObject}));
   if (!unscopables) {
     return false;
   }
@@ -5476,16 +5546,7 @@ static bool array_proto_finish(JSContext* cx, JS::HandleObject ctor,
 }
 
 static const JSClassOps ArrayObjectClassOps = {
-    array_addProperty,  // addProperty
-    nullptr,            // delProperty
-    nullptr,            // enumerate
-    nullptr,            // newEnumerate
-    nullptr,            // resolve
-    nullptr,            // mayResolve
-    nullptr,            // finalize
-    nullptr,            // call
-    nullptr,            // construct
-    nullptr,            // trace
+    .addProperty = array_addProperty,
 };
 
 static const ClassSpec ArrayObjectClassSpec = {
@@ -5548,16 +5609,16 @@ ArrayObject* js::NewDenseCopiedArray(
   return arr;
 }
 
-// values must point at already-rooted Value objects
+// strings in props must point at already-rooted strings
 ArrayObject* js::NewDenseCopiedArray(
-    JSContext* cx, uint32_t length, JSLinearString** values,
+    JSContext* cx, uint32_t length, IteratorProperty* props,
     NewObjectKind newKind /* = GenericObject */) {
   ArrayObject* arr = NewArray<UINT32_MAX>(cx, length, newKind);
   if (!arr) {
     return nullptr;
   }
 
-  arr->initDenseElements(values, length);
+  arr->initDenseElements(props, length);
   return arr;
 }
 

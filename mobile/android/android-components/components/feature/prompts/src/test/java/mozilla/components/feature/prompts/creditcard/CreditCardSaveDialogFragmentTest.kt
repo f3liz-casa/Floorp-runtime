@@ -10,11 +10,18 @@ import android.widget.ImageView
 import android.widget.TextView
 import androidx.appcompat.widget.AppCompatTextView
 import androidx.core.view.isVisible
+import androidx.fragment.app.testing.FragmentScenario
+import androidx.fragment.app.testing.launchFragment
+import androidx.lifecycle.Lifecycle
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.google.android.material.R as materialR
+import kotlin.test.assertNotNull
 import mozilla.components.concept.storage.CreditCardEntry
 import mozilla.components.concept.storage.CreditCardValidationDelegate
 import mozilla.components.feature.prompts.PromptFeature
 import mozilla.components.feature.prompts.R
+import mozilla.components.feature.prompts.dialog.TestPrompt
+import mozilla.components.feature.prompts.dialog.TestPromptFeature
 import mozilla.components.feature.prompts.facts.CreditCardAutofillDialogFacts
 import mozilla.components.support.base.Component
 import mozilla.components.support.base.facts.Action
@@ -24,7 +31,7 @@ import mozilla.components.support.test.ext.appCompatContext
 import mozilla.components.support.test.mock
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -37,48 +44,55 @@ import org.mockito.Mockito.verify
 @RunWith(AndroidJUnit4::class)
 class CreditCardSaveDialogFragmentTest {
 
-    private val creditCard = CreditCardEntry(
-        guid = "1",
-        name = "Banana Apple",
-        number = "4111111111111110",
-        expiryMonth = "5",
-        expiryYear = "2030",
-        cardType = "amex",
-    )
+    private val creditCard =
+        CreditCardEntry(
+            guid = "1",
+            name = "Banana Apple",
+            number = "4111111111111110",
+            expiryMonth = "5",
+            expiryYear = "2030",
+            cardType = "amex",
+            cardCvv = null,
+        )
     private val sessionId = "sessionId"
     private val promptRequestUID = "uid"
 
     @Test
     fun `WHEN the credit card save dialog fragment view is created THEN the credit card entry is displayed`() {
-        val fragment = spy(
-            CreditCardSaveDialogFragment.newInstance(
-                sessionId = sessionId,
-                promptRequestUID = promptRequestUID,
-                shouldDismissOnLoad = true,
-                creditCard = creditCard,
-            ),
-        )
+        val fragment =
+            spy(
+                CreditCardSaveDialogFragment.newInstance(
+                    sessionId = sessionId,
+                    promptRequestUID = promptRequestUID,
+                    shouldDismissOnLoad = true,
+                    creditCard = creditCard,
+                    isSecurityCodeSaveEnabled = false,
+                    saveSecurityCode = true,
+                )
+            )
 
         doReturn(appCompatContext).`when`(fragment).requireContext()
         doAnswer {
-            FrameLayout(appCompatContext).apply {
-                addView(
-                    AppCompatTextView(appCompatContext).apply {
-                        id = R.id.save_credit_card_header
-                    },
-                )
-                addView(
-                    AppCompatTextView(appCompatContext).apply {
-                        id = R.id.save_credit_card_message
-                    },
-                )
-                addView(Button(appCompatContext).apply { id = R.id.save_confirm })
-                addView(Button(appCompatContext).apply { id = R.id.save_cancel })
-                addView(ImageView(appCompatContext).apply { id = R.id.credit_card_logo })
-                addView(TextView(appCompatContext).apply { id = R.id.credit_card_number })
-                addView(TextView(appCompatContext).apply { id = R.id.credit_card_expiration_date })
+                FrameLayout(appCompatContext).apply {
+                    addView(
+                        AppCompatTextView(appCompatContext).apply {
+                            id = R.id.save_credit_card_header
+                        }
+                    )
+                    addView(
+                        AppCompatTextView(appCompatContext).apply {
+                            id = R.id.save_credit_card_message
+                        }
+                    )
+                    addView(Button(appCompatContext).apply { id = R.id.save_confirm })
+                    addView(Button(appCompatContext).apply { id = R.id.save_cancel })
+                    addView(ImageView(appCompatContext).apply { id = R.id.credit_card_logo })
+                    addView(TextView(appCompatContext).apply { id = R.id.credit_card_number })
+                    addView(TextView(appCompatContext).apply { id = R.id.credit_card_expiration_date })
+                }
             }
-        }.`when`(fragment).onCreateView(any(), any(), any())
+            .`when`(fragment)
+            .onCreateView(any(), any(), any())
 
         val view = fragment.onCreateView(mock(), mock(), mock())
         fragment.onViewCreated(view, mock())
@@ -94,35 +108,40 @@ class CreditCardSaveDialogFragmentTest {
 
     @Test
     fun `WHEN setViewText is called with new header and button text THEN the header and button text are updated in the view`() {
-        val fragment = spy(
-            CreditCardSaveDialogFragment.newInstance(
-                sessionId = sessionId,
-                promptRequestUID = promptRequestUID,
-                shouldDismissOnLoad = true,
-                creditCard = creditCard,
-            ),
-        )
+        val fragment =
+            spy(
+                CreditCardSaveDialogFragment.newInstance(
+                    sessionId = sessionId,
+                    promptRequestUID = promptRequestUID,
+                    shouldDismissOnLoad = true,
+                    creditCard = creditCard,
+                    isSecurityCodeSaveEnabled = false,
+                    saveSecurityCode = true,
+                )
+            )
 
         doReturn(appCompatContext).`when`(fragment).requireContext()
         doAnswer {
-            FrameLayout(appCompatContext).apply {
-                addView(
-                    AppCompatTextView(appCompatContext).apply {
-                        id = R.id.save_credit_card_header
-                    },
-                )
-                addView(
-                    AppCompatTextView(appCompatContext).apply {
-                        id = R.id.save_credit_card_message
-                    },
-                )
-                addView(Button(appCompatContext).apply { id = R.id.save_confirm })
-                addView(Button(appCompatContext).apply { id = R.id.save_cancel })
-                addView(ImageView(appCompatContext).apply { id = R.id.credit_card_logo })
-                addView(TextView(appCompatContext).apply { id = R.id.credit_card_number })
-                addView(TextView(appCompatContext).apply { id = R.id.credit_card_expiration_date })
+                FrameLayout(appCompatContext).apply {
+                    addView(
+                        AppCompatTextView(appCompatContext).apply {
+                            id = R.id.save_credit_card_header
+                        }
+                    )
+                    addView(
+                        AppCompatTextView(appCompatContext).apply {
+                            id = R.id.save_credit_card_message
+                        }
+                    )
+                    addView(Button(appCompatContext).apply { id = R.id.save_confirm })
+                    addView(Button(appCompatContext).apply { id = R.id.save_cancel })
+                    addView(ImageView(appCompatContext).apply { id = R.id.credit_card_logo })
+                    addView(TextView(appCompatContext).apply { id = R.id.credit_card_number })
+                    addView(TextView(appCompatContext).apply { id = R.id.credit_card_expiration_date })
+                }
             }
-        }.`when`(fragment).onCreateView(any(), any(), any())
+            .`when`(fragment)
+            .onCreateView(any(), any(), any())
 
         val view = fragment.onCreateView(mock(), mock(), mock())
         fragment.onViewCreated(view, mock())
@@ -163,37 +182,42 @@ class CreditCardSaveDialogFragmentTest {
     @Test
     fun `WHEN the confirm button is clicked THEN the prompt feature is notified`() {
         val mockFeature: PromptFeature = mock()
-        val fragment = spy(
-            CreditCardSaveDialogFragment.newInstance(
-                sessionId = sessionId,
-                promptRequestUID = promptRequestUID,
-                shouldDismissOnLoad = true,
-                creditCard = creditCard,
-            ),
-        )
+        val fragment =
+            spy(
+                CreditCardSaveDialogFragment.newInstance(
+                    sessionId = sessionId,
+                    promptRequestUID = promptRequestUID,
+                    shouldDismissOnLoad = true,
+                    creditCard = creditCard,
+                    isSecurityCodeSaveEnabled = false,
+                    saveSecurityCode = true,
+                )
+            )
 
         fragment.feature = mockFeature
 
         doReturn(appCompatContext).`when`(fragment).requireContext()
         doAnswer {
-            FrameLayout(appCompatContext).apply {
-                addView(
-                    AppCompatTextView(appCompatContext).apply {
-                        id = R.id.save_credit_card_header
-                    },
-                )
-                addView(
-                    AppCompatTextView(appCompatContext).apply {
-                        id = R.id.save_credit_card_message
-                    },
-                )
-                addView(Button(appCompatContext).apply { id = R.id.save_confirm })
-                addView(Button(appCompatContext).apply { id = R.id.save_cancel })
-                addView(ImageView(appCompatContext).apply { id = R.id.credit_card_logo })
-                addView(TextView(appCompatContext).apply { id = R.id.credit_card_number })
-                addView(TextView(appCompatContext).apply { id = R.id.credit_card_expiration_date })
+                FrameLayout(appCompatContext).apply {
+                    addView(
+                        AppCompatTextView(appCompatContext).apply {
+                            id = R.id.save_credit_card_header
+                        }
+                    )
+                    addView(
+                        AppCompatTextView(appCompatContext).apply {
+                            id = R.id.save_credit_card_message
+                        }
+                    )
+                    addView(Button(appCompatContext).apply { id = R.id.save_confirm })
+                    addView(Button(appCompatContext).apply { id = R.id.save_cancel })
+                    addView(ImageView(appCompatContext).apply { id = R.id.credit_card_logo })
+                    addView(TextView(appCompatContext).apply { id = R.id.credit_card_number })
+                    addView(TextView(appCompatContext).apply { id = R.id.credit_card_expiration_date })
+                }
             }
-        }.`when`(fragment).onCreateView(any(), any(), any())
+            .`when`(fragment)
+            .onCreateView(any(), any(), any())
         doNothing().`when`(fragment).dismiss()
 
         val view = fragment.onCreateView(mock(), mock(), mock())
@@ -203,47 +227,53 @@ class CreditCardSaveDialogFragmentTest {
 
         buttonView.performClick()
 
-        verify(mockFeature).onConfirm(
-            sessionId = sessionId,
-            promptRequestUID = promptRequestUID,
-            value = creditCard,
-        )
+        verify(mockFeature)
+            .onConfirm(
+                sessionId = sessionId,
+                promptRequestUID = promptRequestUID,
+                value = creditCard,
+            )
     }
 
     @Test
     fun `WHEN the cancel button is clicked THEN the prompt feature is notified`() {
         val mockFeature: PromptFeature = mock()
-        val fragment = spy(
-            CreditCardSaveDialogFragment.newInstance(
-                sessionId = sessionId,
-                promptRequestUID = promptRequestUID,
-                shouldDismissOnLoad = true,
-                creditCard = creditCard,
-            ),
-        )
+        val fragment =
+            spy(
+                CreditCardSaveDialogFragment.newInstance(
+                    sessionId = sessionId,
+                    promptRequestUID = promptRequestUID,
+                    shouldDismissOnLoad = true,
+                    creditCard = creditCard,
+                    isSecurityCodeSaveEnabled = false,
+                    saveSecurityCode = true,
+                )
+            )
 
         fragment.feature = mockFeature
 
         doReturn(appCompatContext).`when`(fragment).requireContext()
         doAnswer {
-            FrameLayout(appCompatContext).apply {
-                addView(
-                    AppCompatTextView(appCompatContext).apply {
-                        id = R.id.save_credit_card_header
-                    },
-                )
-                addView(
-                    AppCompatTextView(appCompatContext).apply {
-                        id = R.id.save_credit_card_message
-                    },
-                )
-                addView(Button(appCompatContext).apply { id = R.id.save_confirm })
-                addView(Button(appCompatContext).apply { id = R.id.save_cancel })
-                addView(ImageView(appCompatContext).apply { id = R.id.credit_card_logo })
-                addView(TextView(appCompatContext).apply { id = R.id.credit_card_number })
-                addView(TextView(appCompatContext).apply { id = R.id.credit_card_expiration_date })
+                FrameLayout(appCompatContext).apply {
+                    addView(
+                        AppCompatTextView(appCompatContext).apply {
+                            id = R.id.save_credit_card_header
+                        }
+                    )
+                    addView(
+                        AppCompatTextView(appCompatContext).apply {
+                            id = R.id.save_credit_card_message
+                        }
+                    )
+                    addView(Button(appCompatContext).apply { id = R.id.save_confirm })
+                    addView(Button(appCompatContext).apply { id = R.id.save_cancel })
+                    addView(ImageView(appCompatContext).apply { id = R.id.credit_card_logo })
+                    addView(TextView(appCompatContext).apply { id = R.id.credit_card_number })
+                    addView(TextView(appCompatContext).apply { id = R.id.credit_card_expiration_date })
+                }
             }
-        }.`when`(fragment).onCreateView(any(), any(), any())
+            .`when`(fragment)
+            .onCreateView(any(), any(), any())
         doNothing().`when`(fragment).dismiss()
 
         val view = fragment.onCreateView(mock(), mock(), mock())
@@ -253,22 +283,26 @@ class CreditCardSaveDialogFragmentTest {
 
         buttonView.performClick()
 
-        verify(mockFeature).onCancel(
-            sessionId = sessionId,
-            promptRequestUID = promptRequestUID,
-        )
+        verify(mockFeature)
+            .onCancel(
+                sessionId = sessionId,
+                promptRequestUID = promptRequestUID,
+            )
     }
 
     @Test
     fun `WHEN the confirm save button is clicked THEN the appropriate fact is emitted`() {
-        val fragment = spy(
-            CreditCardSaveDialogFragment.newInstance(
-                sessionId = sessionId,
-                promptRequestUID = promptRequestUID,
-                shouldDismissOnLoad = true,
-                creditCard = creditCard,
-            ),
-        )
+        val fragment =
+            spy(
+                CreditCardSaveDialogFragment.newInstance(
+                    sessionId = sessionId,
+                    promptRequestUID = promptRequestUID,
+                    shouldDismissOnLoad = true,
+                    creditCard = creditCard,
+                    isSecurityCodeSaveEnabled = false,
+                    saveSecurityCode = true,
+                )
+            )
 
         fragment.confirmResult = CreditCardValidationDelegate.Result.CanBeCreated
 
@@ -288,14 +322,17 @@ class CreditCardSaveDialogFragmentTest {
 
     @Test
     fun `WHEN the confirm update button is clicked THEN the appropriate fact is emitted`() {
-        val fragment = spy(
-            CreditCardSaveDialogFragment.newInstance(
-                sessionId = sessionId,
-                promptRequestUID = promptRequestUID,
-                shouldDismissOnLoad = true,
-                creditCard = creditCard,
-            ),
-        )
+        val fragment =
+            spy(
+                CreditCardSaveDialogFragment.newInstance(
+                    sessionId = sessionId,
+                    promptRequestUID = promptRequestUID,
+                    shouldDismissOnLoad = true,
+                    creditCard = creditCard,
+                    isSecurityCodeSaveEnabled = false,
+                    saveSecurityCode = true,
+                )
+            )
 
         fragment.confirmResult = CreditCardValidationDelegate.Result.CanBeUpdated(mock())
 
@@ -311,5 +348,95 @@ class CreditCardSaveDialogFragmentTest {
                 fact.item,
             )
         }
+    }
+
+    private fun launchSecurityCodeFragment(
+        feature: TestPromptFeature,
+        isSecurityCodeSaveEnabled: Boolean,
+    ): FragmentScenario<CreditCardSaveDialogFragment> {
+        val arguments =
+            CreditCardSaveDialogFragment.newInstance(
+                    sessionId = sessionId,
+                    promptRequestUID = promptRequestUID,
+                    shouldDismissOnLoad = true,
+                    creditCard = creditCard.copy(cardCvv = "123"),
+                    isSecurityCodeSaveEnabled = isSecurityCodeSaveEnabled,
+                    saveSecurityCode = true,
+                )
+                .requireArguments()
+        val scenario =
+            launchFragment<CreditCardSaveDialogFragment>(
+                initialState = Lifecycle.State.CREATED,
+                fragmentArgs = arguments,
+                themeResId = materialR.style.Theme_MaterialComponents,
+            )
+        scenario.onFragment { it.feature = feature }
+        scenario.moveToState(Lifecycle.State.RESUMED)
+        return scenario
+    }
+
+    @Test
+    fun `GIVEN security code saving is enabled and the toggle is on WHEN save is clicked THEN the security code is confirmed and the toggle is reported`() {
+        val feature = TestPromptFeature()
+        val scenario = launchSecurityCodeFragment(feature, isSecurityCodeSaveEnabled = true)
+
+        scenario.onFragment { it.onSaveClicked(saveSecurityCode = true) }
+
+        assertEquals(true, feature.saveSecurityCode)
+        assertEquals(
+            TestPrompt(sessionId, promptRequestUID, creditCard.copy(cardCvv = "123")),
+            feature.confirmedPrompt,
+        )
+    }
+
+    @Test
+    fun `GIVEN security code saving is enabled and the toggle is off WHEN save is clicked THEN the security code is not confirmed and the toggle is reported`() {
+        val feature = TestPromptFeature()
+        val scenario = launchSecurityCodeFragment(feature, isSecurityCodeSaveEnabled = true)
+
+        scenario.onFragment { it.onSaveClicked(saveSecurityCode = false) }
+
+        assertEquals(false, feature.saveSecurityCode)
+        assertEquals(
+            TestPrompt(sessionId, promptRequestUID, creditCard.copy(cardCvv = null)),
+            feature.confirmedPrompt,
+        )
+    }
+
+    @Test
+    fun `GIVEN security code saving is disabled WHEN save is clicked THEN the security code is not confirmed and no toggle is reported`() {
+        val feature = TestPromptFeature()
+        val scenario = launchSecurityCodeFragment(feature, isSecurityCodeSaveEnabled = false)
+
+        scenario.onFragment { it.onSaveClicked(saveSecurityCode = true) }
+
+        assertNull(feature.saveSecurityCode)
+        assertEquals(
+            TestPrompt(sessionId, promptRequestUID, creditCard.copy(cardCvv = null)),
+            feature.confirmedPrompt,
+        )
+    }
+
+    @Test
+    fun `GIVEN security code saving is enabled WHEN the prompt is dismissed THEN nothing is confirmed and no toggle is reported`() {
+        val feature = TestPromptFeature()
+        val scenario = launchSecurityCodeFragment(feature, isSecurityCodeSaveEnabled = true)
+
+        scenario.onFragment { it.onDismissClicked() }
+
+        assertNull(feature.saveSecurityCode)
+        assertNull(feature.confirmedPrompt)
+        assertEquals(TestPrompt(sessionId, promptRequestUID, null), feature.canceledPrompt)
+    }
+
+    @Test
+    fun `GIVEN the user edited the credit card WHEN save is clicked THEN the edited credit card is confirmed`() {
+        val feature = TestPromptFeature()
+        val scenario = launchSecurityCodeFragment(feature, isSecurityCodeSaveEnabled = true)
+        val editedCard = creditCard.copy(name = "Firstname Lastname", expiryMonth = "8", cardCvv = "4567")
+
+        scenario.onFragment { it.onSaveClicked(saveSecurityCode = true, card = editedCard) }
+
+        assertEquals(TestPrompt(sessionId, promptRequestUID, editedCard), feature.confirmedPrompt)
     }
 }

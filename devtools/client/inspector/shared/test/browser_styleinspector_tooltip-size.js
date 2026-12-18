@@ -10,7 +10,7 @@ const TEST_URI = `
   <style type="text/css">
     div {
       width: 300px;height: 300px;border-radius: 50%;
-      background: red url(chrome://global/skin/icons/help.svg);
+      background: red url(resource://content-accessible/media/audio.svg);
     }
   </style>
   <div></div>
@@ -83,8 +83,8 @@ async function testPickerDimension(ruleView) {
   );
 
   const onHidden = cPicker.tooltip.once("hidden");
-  const onRuleViewChanged = ruleView.once("ruleview-changed");
+  const onModifications = ruleView.once("property-value-updated");
   cPicker.hide();
   await onHidden;
-  await onRuleViewChanged;
+  await onModifications;
 }

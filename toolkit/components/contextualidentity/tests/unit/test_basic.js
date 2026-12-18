@@ -3,7 +3,7 @@
 const profileDir = do_get_profile();
 
 const { ContextualIdentityService } = ChromeUtils.importESModule(
-  "resource://gre/modules/ContextualIdentityService.sys.mjs"
+  "moz-src:///toolkit/components/contextualidentity/ContextualIdentityService.sys.mjs"
 );
 
 const TEST_STORE_FILE_PATH = PathUtils.join(
@@ -69,11 +69,11 @@ add_task(function () {
 add_task(function () {
   equal(cis.getPublicIdentities().length, 4, "By default, 4 containers.");
 
-  let identity = cis.create("New Container", "Icon", "Color");
+  let identity = cis.create("New Container", "briefcase", "blue");
   ok(!!identity, "New container created");
   equal(identity.name, "New Container", "Name matches");
-  equal(identity.icon, "Icon", "Icon matches");
-  equal(identity.color, "Color", "Color matches");
+  equal(identity.icon, "briefcase", "Icon matches");
+  equal(identity.color, "blue", "Color matches");
 
   equal(cis.getPublicIdentities().length, 5, "Expected 5 containers.");
 
@@ -85,12 +85,12 @@ add_task(function () {
   );
   equal(
     cis.getPublicIdentityFromId(identity.userContextId).icon,
-    "Icon",
+    "briefcase",
     "Identity icon is OK"
   );
   equal(
     cis.getPublicIdentityFromId(identity.userContextId).color,
-    "Color",
+    "blue",
     "Identity color is OK"
   );
   equal(
@@ -205,18 +205,41 @@ add_task(function () {
   );
 });
 
+// Reordering identities notifies observers
+add_task(function () {
+  const [id0, id1] = cis.getPublicUserContextIds();
+
+  let notified = 0;
+  let observer = () => notified++;
+  Services.obs.addObserver(observer, "contextual-identity-reordered");
+
+  ok(cis.move([id1], 0), "Moving a valid id");
+  equal(notified, 1, "A move that reorders identities notifies observers");
+
+  ok(!cis.move([100], 0), "Moving a non-existing id");
+  equal(notified, 1, "A move that changes nothing does not notify observers");
+
+  ok(!cis.move([id0], -10), "Moving to an invalid position");
+  equal(notified, 1, "A rejected move does not notify observers");
+
+  ok(cis.move([id0], 0), "Restoring the initial order");
+  equal(notified, 2, "The restoring move notifies observers");
+
+  Services.obs.removeObserver(observer, "contextual-identity-reordered");
+});
+
 // Update an identity
 add_task(function () {
   ok(!!cis.getPublicIdentityFromId(2), "Identity 2 exists");
 
   equal(
-    cis.update(-1, "Container", "Icon", "Color"),
+    cis.update(-1, "Container", "dollar", "green"),
     false,
     "Update returns false if the identity doesn't exist"
   );
 
   equal(
-    cis.update(2, "Container", "Icon", "Color"),
+    cis.update(2, "Container", "dollar", "green"),
     true,
     "Update returns true if everything is OK"
   );
@@ -227,7 +250,7 @@ add_task(function () {
     "Container",
     "Identity name is OK"
   );
-  equal(cis.getPublicIdentityFromId(2).icon, "Icon", "Identity icon is OK");
-  equal(cis.getPublicIdentityFromId(2).color, "Color", "Identity color is OK");
+  equal(cis.getPublicIdentityFromId(2).icon, "dollar", "Identity icon is OK");
+  equal(cis.getPublicIdentityFromId(2).color, "green", "Identity color is OK");
   equal(cis.getUserContextLabel(2), "Container", "Identity label is OK");
 });

@@ -2,13 +2,13 @@ function entryDisabled(
   entry,
   {
     isNightly,
-    isEarlyBetaOrEarlier,
     isRelease,
     isDesktop,
     isWindows,
     isMac,
     isLinux,
     isAndroid,
+    isAarch64,
     isInsecureContext,
     isFennec,
     isCrossOriginIsolated,
@@ -22,6 +22,7 @@ function entryDisabled(
     entry.mac === !isMac ||
     entry.linux === !isLinux ||
     (entry.android === !isAndroid && !entry.nightlyAndroid) ||
+    entry.aarch64 === !isAarch64 ||
     entry.fennecOrDesktop === (isAndroid && !isFennec) ||
     entry.fennec === !isFennec ||
     entry.release === !isRelease ||
@@ -31,7 +32,6 @@ function entryDisabled(
     // will get treated as "insecureContext: false", which means exposed
     // only in secure contexts.
     (isInsecureContext && !entry.insecureContext) ||
-    entry.earlyBetaOrEarlier === !isEarlyBetaOrEarlier ||
     entry.crossOriginIsolated === !isCrossOriginIsolated ||
     entry.disabled
   );
@@ -93,7 +93,8 @@ function runTest(
         " to all webpages as a property on '" +
         parentName +
         "'? Do not make a change to this file without a " +
-        " review from a DOM peer for that specific change!!! (or a JS peer for changes to ecmaGlobals)"
+        " review from a DOM peer, via the #webidl reviewer group, for that specific change!!! " +
+        "(or a JS peer, via the #spidermonkey-reviewers reviewer group, for changes to ecmaGlobals)"
     );
 
     ok(
@@ -130,16 +131,18 @@ if (typeof window !== "undefined") {
     const { AppConstants } = SpecialPowers.ChromeUtils.importESModule(
       "resource://gre/modules/AppConstants.sys.mjs"
     );
+    const sysinfo = SpecialPowers.Services.sysinfo;
+    const appinfo = SpecialPowers.Services.appinfo;
 
     return {
       isNightly: AppConstants.NIGHTLY_BUILD,
-      isEarlyBetaOrEarlier: AppConstants.EARLY_BETA_OR_EARLIER,
       isRelease: AppConstants.RELEASE_OR_BETA,
       isDesktop: !/Mobile|Tablet/.test(navigator.userAgent),
       isMac: AppConstants.platform == "macosx",
       isWindows: AppConstants.platform == "win",
       isAndroid: AppConstants.platform == "android",
       isLinux: AppConstants.platform == "linux",
+      isAarch64: sysinfo.get("arch") === "aarch64",
       isInsecureContext: !window.isSecureContext,
       // Currently, MOZ_APP_NAME is always "fennec" for all mobile builds, so we can't use AppConstants for this
       isFennec:

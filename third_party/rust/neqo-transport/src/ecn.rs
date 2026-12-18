@@ -7,9 +7,11 @@
 use std::ops::{AddAssign, Deref, DerefMut, Sub};
 
 use enum_map::{Enum, EnumMap};
-use neqo_common::{qdebug, qinfo, qwarn, Ecn};
+use neqo_common::{Ecn, to_u64};
+use serde::{Serialize, Serializer};
+use tracing::{debug, info};
 
-use crate::{packet, recovery::sent, Stats};
+use crate::{Stats, packet, recovery::sent};
 
 /// The number of packets to use for testing a path for ECN capability.
 pub(crate) const TEST_COUNT: usize = 10;
@@ -22,8 +24,12 @@ const TEST_COUNT_INITIAL_PHASE: usize = 3;
 
 /// The state information related to testing a path for ECN capability.
 /// See RFC9000, Appendix A.4.
-#[derive(Debug, PartialEq, Clone, Copy)]
+#[derive(Debug, PartialEq, Clone, Copy, Default)]
 enum ValidationState {
+    /// ECN validation not started yet. Reason might e.g. be still handshaking
+    /// or not being the primary path.
+    #[default]
+    NotStarted,
     /// The path is currently being tested for ECN capability, with the number of probes sent so
     /// far on the path during the ECN validation.
     Testing {
@@ -39,27 +45,17 @@ enum ValidationState {
     Capable,
 }
 
-impl Default for ValidationState {
-    fn default() -> Self {
-        Self::Testing {
-            probes_sent: 0,
-            initial_probes_acked: 0,
-            initial_probes_lost: 0,
-        }
-    }
-}
-
 impl ValidationState {
     fn set(&mut self, new: Self, stats: &mut Stats) {
         let old = std::mem::replace(self, new);
 
         match old {
-            Self::Testing { .. } | Self::Unknown => {}
+            Self::NotStarted | Self::Testing { .. } | Self::Unknown => {}
             Self::Failed(_) => debug_assert!(false, "Failed is a terminal state"),
             Self::Capable => stats.ecn_path_validation[ValidationOutcome::Capable] -= 1,
         }
         match new {
-            Self::Testing { .. } | Self::Unknown => {}
+            Self::NotStarted | Self::Testing { .. } | Self::Unknown => {}
             Self::Failed(error) => {
                 stats.ecn_path_validation[ValidationOutcome::NotCapable(error)] += 1;
             }
@@ -79,6 +75,12 @@ impl ValidationState {
 /// See also <https://www.rfc-editor.org/rfc/rfc9000.html#section-19.3.2>.
 #[derive(PartialEq, Eq, Debug, Clone, Copy, Default)]
 pub struct Count(EnumMap<Ecn, u64>);
+
+impl Serialize for Count {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        crate::stats::serialize_counts(self.0, serializer)
+    }
+}
 
 impl Deref for Count {
     type Target = EnumMap<Ecn, u64>;
@@ -136,6 +138,12 @@ impl AddAssign<Ecn> for Count {
 #[derive(PartialEq, Eq, Debug, Clone, Copy, Default)]
 pub struct ValidationCount(EnumMap<ValidationOutcome, u64>);
 
+impl Serialize for ValidationCount {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        crate::stats::serialize_counts(self.0, serializer)
+    }
+}
+
 impl Deref for ValidationCount {
     type Target = EnumMap<ValidationOutcome, u64>;
 
@@ -176,8 +184,23 @@ pub(crate) struct Info {
 }
 
 impl Info {
+    pub(crate) fn start(&mut self, stats: &mut Stats) {
+        if !matches!(self.state, ValidationState::NotStarted) {
+            return;
+        }
+
+        self.state.set(
+            ValidationState::Testing {
+                probes_sent: 0,
+                initial_probes_acked: 0,
+                initial_probes_lost: 0,
+            },
+            stats,
+        );
+    }
+
     /// Set the baseline (= the ECN counts from the last ACK Frame).
-    pub(crate) fn set_baseline(&mut self, baseline: Count) {
+    pub(crate) const fn set_baseline(&mut self, baseline: Count) {
         self.baseline = baseline;
     }
 
@@ -193,9 +216,9 @@ impl Info {
     pub(crate) fn on_packet_sent(&mut self, num_datagrams: usize, stats: &mut Stats) {
         if let ValidationState::Testing { probes_sent, .. } = &mut self.state {
             *probes_sent += num_datagrams;
-            qdebug!("ECN probing: sent {probes_sent} probes");
+            debug!("ECN probing: sent {probes_sent} probes");
             if *probes_sent >= TEST_COUNT {
-                qdebug!("ECN probing concluded with {probes_sent} probes sent");
+                debug!("ECN probing concluded with {probes_sent} probes sent");
                 self.state.set(ValidationState::Unknown, stats);
             }
         }
@@ -224,7 +247,7 @@ impl Info {
     }
 
     /// An [`Ecn::Ect0`] marked packet has been acked.
-    pub(crate) fn acked_ecn(&mut self) {
+    pub(crate) const fn acked_ecn(&mut self) {
         if let ValidationState::Testing {
             initial_probes_acked: probes_acked,
             ..
@@ -235,11 +258,7 @@ impl Info {
     }
 
     /// An [`Ecn::Ect0`] marked packet has been declared lost.
-    pub(crate) fn lost_ecn(&mut self, pt: packet::Type, stats: &mut Stats) {
-        if pt != packet::Type::Initial {
-            return;
-        }
-
+    pub(crate) fn lost_ecn(&mut self, stats: &mut Stats) {
         if let ValidationState::Testing {
             initial_probes_acked: probes_acked,
             initial_probes_lost: probes_lost,
@@ -250,9 +269,7 @@ impl Info {
             // If we have lost all initial probes a bunch of times, we can conclude that the path
             // is not ECN capable and likely drops all ECN marked packets.
             if *probes_acked == 0 && *probes_lost == TEST_COUNT_INITIAL_PHASE {
-                qdebug!(
-                    "ECN validation failed, all {probes_lost} initial marked packets were lost"
-                );
+                debug!("ECN validation failed, all {probes_lost} initial marked packets were lost");
                 self.disable_ecn(stats, ValidationError::BlackHole);
             }
         }
@@ -281,9 +298,12 @@ impl Info {
         // > (see Section 13.4.2.1) causes the ECN state for the path to become "capable", unless
         // > no marked packet has been acknowledged.
         match self.state {
-            ValidationState::Testing { .. } | ValidationState::Failed(_) => return,
+            ValidationState::NotStarted
+            | ValidationState::Testing { .. }
+            | ValidationState::Failed(_) => return,
             ValidationState::Unknown | ValidationState::Capable => {}
         }
+        self.largest_acked = largest_acked.pn();
 
         // RFC 9000, Section 13.4.2.1:
         //
@@ -294,61 +314,166 @@ impl Info {
         // > If an ACK frame newly acknowledges a packet that the endpoint sent with
         // > either the ECT(0) or ECT(1) codepoint set, ECN validation fails if the
         // > corresponding ECN counts are not present in the ACK frame.
+        let newly_acked_sent_with_ect0 =
+            to_u64(acked_packets.iter().filter(|p| p.ecn_marked_ect0()).count());
         let Some(ack_ecn) = ack_ecn else {
-            qwarn!("ECN validation failed, no ECN counts in ACK frame");
-            self.disable_ecn(stats, ValidationError::Bleaching);
+            if newly_acked_sent_with_ect0 > 0 {
+                info!("ECN validation failed, no ECN counts in ACK frame");
+                self.disable_ecn(stats, ValidationError::Bleaching);
+            }
             return;
         };
         let ack_ecn = *ack_ecn;
         stats.ecn_tx_acked[largest_acked.packet_type()] = ack_ecn;
 
-        // We always mark with ECT(0) - if at all - so we only need to check for that.
-        //
         // > ECN validation also fails if the sum of the increase in ECT(0) and ECN-CE counts is
         // > less than the number of newly acknowledged packets that were originally sent with an
         // > ECT(0) marking.
-        let newly_acked_sent_with_ect0: u64 = acked_packets
-            .iter()
-            .filter(|p| p.ecn_marked_ect0())
-            .count()
-            .try_into()
-            .expect("usize fits into u64");
-        if newly_acked_sent_with_ect0 == 0 {
-            qwarn!("ECN validation failed, no ECT(0) packets were newly acked");
-            self.disable_ecn(stats, ValidationError::Bleaching);
-            return;
-        }
         let ecn_diff = ack_ecn - self.baseline;
         let sum_inc = ecn_diff[Ecn::Ect0] + ecn_diff[Ecn::Ce];
         if sum_inc < newly_acked_sent_with_ect0 {
-            qwarn!(
+            info!(
                 "ECN validation failed, ACK counted {sum_inc} new marks, but {newly_acked_sent_with_ect0} of newly acked packets were sent with ECT(0)"
             );
             self.disable_ecn(stats, ValidationError::Bleaching);
         } else if ecn_diff[Ecn::Ect1] > 0 {
-            qwarn!("ECN validation failed, ACK counted ECT(1) marks that were never sent");
+            info!("ECN validation failed, ACK counted ECT(1) marks that were never sent");
             self.disable_ecn(stats, ValidationError::ReceivedUnsentECT1);
-        } else if self.state != ValidationState::Capable {
-            qinfo!("ECN validation succeeded, path is capable");
+        } else if self.state != ValidationState::Capable && newly_acked_sent_with_ect0 > 0 {
+            info!("ECN validation succeeded, path is capable");
             self.state.set(ValidationState::Capable, stats);
         }
         self.baseline = ack_ecn;
-        self.largest_acked = largest_acked.pn();
     }
 
     pub(crate) const fn is_marking(&self) -> bool {
         match self.state {
             ValidationState::Testing { .. } | ValidationState::Capable => true,
-            ValidationState::Failed(_) | ValidationState::Unknown => false,
+            ValidationState::NotStarted | ValidationState::Failed(_) | ValidationState::Unknown => {
+                false
+            }
         }
     }
 
-    /// The ECN mark ([`Ecn`]) to use for an outgoing UDP datagram.
+    /// The ECN mark to use for an outgoing UDP datagram.
     pub(crate) const fn ecn_mark(&self) -> Ecn {
         if self.is_marking() {
             Ecn::Ect0
         } else {
             Ecn::NotEct
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use test_fixture::now;
+
+    use super::{Count, Info, TEST_COUNT, ValidationError, ValidationOutcome, ValidationState};
+    use crate::{
+        packet,
+        recovery::{
+            Token,
+            sent::{Packet, make_packet},
+        },
+        stats::Stats,
+    };
+
+    fn make_unknown() -> (ValidationState, Stats) {
+        (ValidationState::Unknown, Stats::default())
+    }
+
+    fn make_unknown_info() -> (Info, Stats) {
+        let mut stats = Stats::default();
+        let mut info = Info::default();
+        info.start(&mut stats);
+        info.on_packet_sent(TEST_COUNT, &mut stats);
+        (info, stats)
+    }
+
+    fn make_marked_packet(pn: packet::Number) -> Packet {
+        Packet::new(
+            packet::Type::Short,
+            pn,
+            now(),
+            true,
+            vec![Token::EcnEct0],
+            100,
+        )
+    }
+
+    #[test]
+    fn validation_state_capable_decrements_on_leave() {
+        let (mut vs, mut stats) = make_unknown();
+        vs.set(ValidationState::Capable, &mut stats);
+        assert_eq!(stats.ecn_path_validation[ValidationOutcome::Capable], 1);
+
+        vs.set(ValidationState::Unknown, &mut stats);
+        assert_eq!(
+            stats.ecn_path_validation[ValidationOutcome::Capable],
+            0,
+            "leaving Capable must decrement the Capable counter"
+        );
+    }
+
+    #[test]
+    fn validation_state_failed_increments_not_capable() {
+        let (mut vs, mut stats) = make_unknown();
+        vs.set(
+            ValidationState::Failed(ValidationError::BlackHole),
+            &mut stats,
+        );
+        assert_eq!(
+            stats.ecn_path_validation[ValidationOutcome::NotCapable(ValidationError::BlackHole)],
+            1,
+            "transitioning to Failed must increment the NotCapable counter"
+        );
+    }
+
+    #[test]
+    fn count_predicates() {
+        assert!(Count::default().is_empty());
+        assert!(!Count::default().is_some());
+        assert!(!Count::new(0, 1, 0, 0).is_empty());
+        assert!(Count::new(0, 1, 0, 0).is_some()); // ect1 > 0
+        assert!(Count::new(0, 0, 1, 0).is_some()); // ect0 > 0
+        assert!(Count::new(0, 0, 0, 1).is_some()); // ce > 0
+        assert!(!Count::new(1, 0, 0, 0).is_empty());
+        assert!(!Count::new(1, 0, 0, 0).is_some()); // not_ect alone
+    }
+
+    #[test]
+    fn unknown_stays_unknown_without_marked_ack() {
+        let (mut info, mut stats) = make_unknown_info();
+        let unmarked = [make_packet(1, now(), 100)];
+        info.on_packets_acked(&unmarked, Some(&Count::default()), &mut stats);
+        assert_eq!(info.state, ValidationState::Unknown);
+    }
+
+    #[test]
+    fn unknown_stays_unknown_without_counts_or_marked_ack() {
+        let (mut info, mut stats) = make_unknown_info();
+        info.on_packets_acked(&[make_packet(1, now(), 100)], None, &mut stats);
+        assert_eq!(info.state, ValidationState::Unknown);
+    }
+
+    #[test]
+    fn marked_ack_without_counts_fails() {
+        let (mut info, mut stats) = make_unknown_info();
+        info.on_packets_acked(&[make_marked_packet(1)], None, &mut stats);
+        assert_eq!(
+            info.state,
+            ValidationState::Failed(ValidationError::Bleaching)
+        );
+    }
+
+    #[test]
+    fn reordered_ack_after_ack_without_counts() {
+        let (mut info, mut stats) = make_unknown_info();
+        info.on_packets_acked(&[make_packet(2, now(), 100)], None, &mut stats);
+        let marked = [make_marked_packet(1)];
+        info.on_packets_acked(&marked, Some(&Count::default()), &mut stats);
+        assert_eq!(info.state, ValidationState::Unknown);
     }
 }

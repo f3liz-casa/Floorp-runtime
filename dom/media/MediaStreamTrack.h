@@ -1,4 +1,3 @@
-/* -*- Mode: C++; tab-width: 2; indent-tabs-mode: nil; c-basic-offset: 2 -*-*/
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this file,
  * You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -11,6 +10,8 @@
 #include "PrincipalChangeObserver.h"
 #include "PrincipalHandle.h"
 #include "mozilla/DOMEventTargetHelper.h"
+#include "mozilla/StateMirroring.h"
+#include "mozilla/StateWatching.h"
 #include "mozilla/WeakPtr.h"
 #include "mozilla/dom/MediaStreamTrackBinding.h"
 #include "mozilla/dom/MediaTrackCapabilitiesBinding.h"
@@ -127,6 +128,20 @@ class MediaStreamTrackSource : public nsISupports {
    * of garbage collection having removed the members already.
    */
   virtual void Destroy() {}
+
+  struct CloneResult {
+    ~CloneResult();
+
+    RefPtr<MediaStreamTrackSource> mSource;
+    RefPtr<mozilla::MediaTrack> mInputTrack;
+  };
+
+  /**
+   * Clone this MediaStreamTrackSource. Cloned sources allow independent track
+   * settings. Not supported by all source types. A source not supporting
+   * cloning returns nullptr.
+   */
+  virtual CloneResult Clone();
 
   /**
    * Gets the source's MediaSourceEnum for usage by PeerConnections.
@@ -427,7 +442,6 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
   friend class mozilla::SourceStreamInfo;
   friend class mozilla::RemoteSourceStreamInfo;
 
-  class MTGListener;
   class TrackSink;
 
  public:
@@ -469,7 +483,7 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
   already_AddRefed<Promise> ApplyConstraints(
       const dom::MediaTrackConstraints& aConstraints, CallerType aCallerType,
       ErrorResult& aRv);
-  already_AddRefed<MediaStreamTrack> Clone();
+  virtual already_AddRefed<MediaStreamTrack> Clone() = 0;
   MediaStreamTrackState ReadyState() { return mReadyState; }
 
   IMPL_EVENT_HANDLER(mute)
@@ -580,7 +594,7 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
    * Forces the ready state to a particular value, for instance when we're
    * cloning an already ended track.
    */
-  void SetReadyState(MediaStreamTrackState aState);
+  virtual void SetReadyState(MediaStreamTrackState aState);
 
   /**
    * Notified by the MediaTrackGraph, through our owning MediaStream on the
@@ -592,11 +606,18 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
   void OverrideEnded();
 
   /**
-   * Called by the MTGListener when this track's PrincipalHandle changes on
-   * the MediaTrackGraph thread. When the PrincipalHandle matches the pending
-   * principal we know that the principal change has propagated to consumers.
+   * Called on the main thread when mTrackPrincipalHandle changes, i.e., when
+   * the PrincipalHandle of the data in mTrack has changed in the
+   * MediaTrackGraph. When it matches the pending principal we know that the
+   * principal change has propagated to consumers.
    */
-  void NotifyPrincipalHandleChanged(const PrincipalHandle& aNewPrincipalHandle);
+  void OnPrincipalHandleChanged();
+
+  /**
+   * Called on the main thread when mTrackEnded changes, i.e., when mTrack has
+   * ended in the MediaTrackGraph. Queues a task to end this track.
+   */
+  void OnTrackEnded();
 
   /**
    * Called when this track's readyState transitions to "ended".
@@ -642,7 +663,22 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
    * Creates a new MediaStreamTrack with the same kind, input track, input
    * track ID and source as this MediaStreamTrack.
    */
-  virtual already_AddRefed<MediaStreamTrack> CloneInternal() = 0;
+
+  template <typename TrackType>
+  already_AddRefed<MediaStreamTrack> CloneInternal() {
+    auto cloneRes = mSource->Clone();
+    MOZ_ASSERT(!!cloneRes.mSource == !!cloneRes.mInputTrack);
+    if (!cloneRes.mSource || !cloneRes.mInputTrack) {
+      cloneRes.mSource = mSource;
+      cloneRes.mInputTrack = mInputTrack;
+    }
+    auto newTrack =
+        MakeRefPtr<TrackType>(mWindow, cloneRes.mInputTrack, cloneRes.mSource,
+                              ReadyState(), Muted(), mConstraints);
+    newTrack->SetEnabled(Enabled());
+    newTrack->SetMuted(Muted());
+    return newTrack.forget();
+  }
 
   nsTArray<PrincipalChangeObserver<MediaStreamTrack>*>
       mPrincipalChangeObservers;
@@ -666,7 +702,6 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
   const UniquePtr<TrackSink> mSink;
   nsCOMPtr<nsIPrincipal> mPrincipal;
   nsCOMPtr<nsIPrincipal> mPendingPrincipal;
-  RefPtr<MTGListener> mMTGListener;
   // Keep tracking MediaTrackListener and DirectMediaTrackListener,
   // so we can remove them in |Destory|.
   nsTArray<RefPtr<MediaTrackListener>> mTrackListeners;
@@ -676,6 +711,11 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
   bool mEnabled;
   bool mMuted;
   dom::MediaTrackConstraints mConstraints;
+  WatchManager<MediaStreamTrack> mWatchManager;
+  // Mirrors mTrack's ended state from the MediaTrackGraph while we're live.
+  Mirror<bool> mTrackEnded;
+  // Mirrors the PrincipalHandle of mTrack's most recent data while we're live.
+  Mirror<PrincipalHandle> mTrackPrincipalHandle;
 };
 
 }  // namespace dom

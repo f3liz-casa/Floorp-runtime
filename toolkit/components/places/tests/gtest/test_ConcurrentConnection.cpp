@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -9,11 +7,13 @@
 #include "../../Helpers.h"
 
 #include "mozilla/Assertions.h"
+#include "mozilla/Monitor.h"
 #include "mozIStorageBindingParamsArray.h"
 #include "mozIStorageResultSet.h"
 #include "mozIStorageRow.h"
 #include "nsAppDirectoryServiceDefs.h"
 #include "nsIFile.h"
+#include "nsThreadUtils.h"
 
 using namespace mozilla;
 using namespace mozilla::places;
@@ -119,6 +119,31 @@ class TestRunnable : public Runnable {
   ~TestRunnable() = default;
 };
 
+class BlockingRunnable : public Runnable {
+ public:
+  BlockingRunnable() : Runnable("places::BlockingRunnable") {}
+
+  NS_IMETHOD Run() override {
+    MonitorAutoLock lock(mMonitor);
+    while (!mReleased) {
+      lock.Wait();
+    }
+    return NS_OK;
+  }
+
+  void Unblock() {
+    MonitorAutoLock lock(mMonitor);
+    mReleased = true;
+    lock.Notify();
+  }
+
+ private:
+  ~BlockingRunnable() = default;
+
+  Monitor mMonitor MOZ_UNANNOTATED{"BlockingRunnable::mMonitor"};
+  bool mReleased = false;
+};
+
 }  // Anonymous namespace
 
 TEST(test_ConcurrentConnection, test_setup)
@@ -167,6 +192,9 @@ TEST(test_ConcurrentConnection, test_database_initialized)
   // Initialize ConcurrentConnection.
   auto conn = ConcurrentConnection::GetInstance();
   MOZ_DIAGNOSTIC_ASSERT(conn.isSome());
+  // GetInstance() must return the same singleton.
+  auto conn2 = ConcurrentConnection::GetInstance();
+  ASSERT_EQ(conn.value().get(), conn2.value().get());
   RefPtr<StatementCallback> cb =
       MakeAndAddRef<StatementCallback>("moz_places"_ns);
   conn.value()->Queue(
@@ -176,6 +204,59 @@ TEST(test_ConcurrentConnection, test_database_initialized)
   ASSERT_EQ(cb->SpinUntilCompleted(),
             mozIStorageStatementCallback::REASON_FINISHED);
   ASSERT_TRUE(cb->mValue.EqualsLiteral("moz_places"));
+}
+
+TEST(test_ConcurrentConnection, test_queue_from_background_thread)
+{
+  // Queue() from a non-main thread must proxy to MT and execute correctly.
+  auto conn = ConcurrentConnection::GetInstance();
+  MOZ_DIAGNOSTIC_ASSERT(conn.isSome());
+
+  RefPtr<StatementCallback> cb =
+      MakeAndAddRef<StatementCallback>("moz_places"_ns);
+  RefPtr<TestRunnable> event = MakeAndAddRef<TestRunnable>();
+
+  MOZ_ALWAYS_SUCCEEDS(NS_DispatchBackgroundTask(NS_NewRunnableFunction(
+      "test_queue_off_thread", [conn = conn.value(), cb, event]() {
+        conn->Queue(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND tbl_name = ?"_ns,
+            cb);
+        conn->Queue(event);
+      })));
+
+  ASSERT_EQ(cb->SpinUntilCompleted(),
+            mozIStorageStatementCallback::REASON_FINISHED);
+  ASSERT_TRUE(cb->mValue.EqualsLiteral("moz_places"));
+  ASSERT_TRUE(event->SpinUntilResult());
+}
+
+TEST(test_ConcurrentConnection, test_cancel_dispatched_statements_on_shutdown)
+{
+  auto conn = ConcurrentConnection::GetInstance();
+  MOZ_DIAGNOSTIC_ASSERT(conn.isSome());
+
+  // Keep the helper thread busy, so the statements stay queued.
+  RefPtr<BlockingRunnable> blocker = MakeAndAddRef<BlockingRunnable>();
+  conn.value()->Queue(blocker);
+
+  RefPtr<StatementCallback> cb1 =
+      MakeAndAddRef<StatementCallback>("moz_places"_ns);
+  conn.value()->Queue(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND tbl_name = ?"_ns,
+      cb1);
+  RefPtr<StatementCallback> cb2 =
+      MakeAndAddRef<StatementCallback>("moz_icons"_ns);
+  conn.value()->Queue(
+      "SELECT name FROM favicons.sqlite_master WHERE type = 'table' AND tbl_name = ?"_ns,
+      cb2);
+
+  MOZ_ALWAYS_SUCCEEDS(conn.value()->BlockShutdown(nullptr));
+  blocker->Unblock();
+
+  ASSERT_EQ(cb1->SpinUntilCompleted(),
+            mozIStorageStatementCallback::REASON_CANCELED);
+  ASSERT_EQ(cb2->SpinUntilCompleted(),
+            mozIStorageStatementCallback::REASON_CANCELED);
 }
 
 TEST(test_ConcurrentConnection, test_shutdown)

@@ -4,7 +4,7 @@
  */
 
 let { ForgetAboutSite } = ChromeUtils.importESModule(
-  "resource://gre/modules/ForgetAboutSite.sys.mjs"
+  "moz-src:///toolkit/components/forgetaboutsite/ForgetAboutSite.sys.mjs"
 );
 
 const domains = ["mochi.test:8888", "www.example.com"];
@@ -16,6 +16,24 @@ const testPageURL1 = "http://" + domains[0] + addPath;
 const testPageURL2 = "http://" + domains[1] + addPath;
 const testPageURL3 = "http://" + domains[0] + getPath;
 const testPageURL4 = "http://" + domains[1] + getPath;
+
+// The Add page only reports a result from upgradeneeded, so a database left at
+// version 11 by a previous run would make it wait forever. Clear by site rather
+// than by the origins in `domains`, because HTTPS-First upgrades the
+// www.example.com page.
+registerCleanupFunction(async () => {
+  for (let site of ["mochi.test", "example.com"]) {
+    await new Promise(resolve =>
+      Services.clearData.deleteDataFromSite(
+        site,
+        {},
+        false,
+        Services.clearData.CLEAR_DOM_QUOTA,
+        resolve
+      )
+    );
+  }
+});
 
 add_task(async function test1() {
   requestLongerTimeout(2);
@@ -46,9 +64,8 @@ add_task(async function test2() {
 
 add_task(async function test3() {
   // Remove database from domain 2
-  ForgetAboutSite.removeDataFromBaseDomain(domains[1]).then(() => {
-    setPermission(testPageURL4, "indexedDB");
-  });
+  await ForgetAboutSite.removeDataFromBaseDomain(domains[1]);
+  setPermission(testPageURL4, "indexedDB");
 });
 
 add_task(async function test4() {

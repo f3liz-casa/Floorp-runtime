@@ -1,11 +1,10 @@
-// META: title=RemoteContextHelper navigation using BFCache
-// META: script=./test-helper.js
+// META: title=Ensure that cross-origin subtree's reasons are not exposed to notRestoredReasons.
+// META: script=./resources/test-helper.js
 // META: script=/common/dispatcher/dispatcher.js
 // META: script=/common/get-host-info.sub.js
 // META: script=/common/utils.js
 // META: script=/html/browsers/browsing-the-web/back-forward-cache/resources/rc-helper.js
 // META: script=/html/browsers/browsing-the-web/remote-context-helper/resources/remote-context-helper.js
-// META: script=/websockets/constants.sub.js
 // META: timeout=long
 
 'use strict';
@@ -29,8 +28,8 @@ promise_test(async t => {
       },
       /*attributes=*/ {id: 'test-id'},
   );
-  // Use WebSocket to block BFCache.
-  await useWebSocket(rc1_child);
+  // Use BFCache blocking feature.
+  await useBFCacheBlockingFeature(rc1_child);
   const rc1_child_url = await rc1_child.executeScript(() => {
     return location.href;
   });
@@ -42,19 +41,18 @@ promise_test(async t => {
 
   // Check the BFCache result and the reported reasons.
   await assertBFCacheEligibility(rc1, /*shouldRestoreFromBFCache=*/ false);
-  await assertNotRestoredReasonsEquals(
-      rc1,
-      /*url=*/ rc1_url,
-      /*src=*/ null,
-      /*id=*/ null,
-      /*name=*/ null,
-      /*reasons=*/[{'reason': "masked"}],
-      /*children=*/[{
-        'url': null,
-        'src': rc1_child_url,
-        'id': 'test-id',
-        'name': null,
-        'reasons': null,
-        'children': null
-      }]);
+  await assertNotRestoredReasonsEquals(rc1,
+                                       /*url=*/ rc1_url,
+                                       /*src=*/ null,
+                                       /*id=*/ null,
+                                       /*name=*/ null,
+                                       /*reasons=*/[{'reason': 'masked'}],
+                                       /*children=*/[{
+                                         'url': null,
+                                         'src': rc1_child_url,
+                                         'id': 'test-id',
+                                         'name': null,
+                                         'reasons': null,
+                                         'children': null
+                                       }]);
 });

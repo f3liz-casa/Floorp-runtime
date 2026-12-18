@@ -1,11 +1,9 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#ifndef mozilla_dom_WindowsUtilsParent_h__
-#define mozilla_dom_WindowsUtilsParent_h__
+#ifndef mozilla_dom_WindowsUtilsParent_h_
+#define mozilla_dom_WindowsUtilsParent_h_
 
 #include "mozilla/ProcInfo.h"
 #include "mozilla/dom/PWindowsUtilsParent.h"
@@ -20,6 +18,10 @@ class WindowsUtilsParent final : public PWindowsUtilsParent {
 
   nsresult BindToUtilityProcess(
       RefPtr<mozilla::ipc::UtilityProcessParent> aUtilityParent) {
+    if (!aUtilityParent) {
+      return NS_ERROR_NOT_AVAILABLE;
+    }
+
     Endpoint<PWindowsUtilsParent> parentEnd;
     Endpoint<PWindowsUtilsChild> childEnd;
     nsresult rv = PWindowsUtils::CreateEndpoints(
@@ -49,4 +51,4 @@ class WindowsUtilsParent final : public PWindowsUtilsParent {
 
 }  // namespace mozilla::dom
 
-#endif  // mozilla_dom_WindowsUtilsParent_h__
+#endif  // mozilla_dom_WindowsUtilsParent_h_

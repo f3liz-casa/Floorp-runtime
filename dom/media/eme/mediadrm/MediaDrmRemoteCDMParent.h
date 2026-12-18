@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this file,
  * You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -16,12 +14,8 @@
 #include "mozilla/Mutex.h"
 #include "mozilla/RemoteCDMParent.h"
 #include "mozilla/StaticPtr.h"
-#include "mozilla/UniquePtr.h"
 
 namespace mozilla {
-
-using AMediaCodecCryptoInfoFnPtr_setPattern = void (*)(AMediaCodecCryptoInfo*,
-                                                       cryptoinfo_pattern_t*);
 
 class MediaDrmCrypto final {
   template <typename T, typename... Args>
@@ -105,6 +99,9 @@ class MediaDrmRemoteCDMParent final : public RemoteCDMParent {
 
   void ActorDestroy(ActorDestroyReason aWhy) override;
 
+  static void UnprovisionMediaDrmOrigins(
+      const nsTArray<nsCString>& aOriginKeys);
+
  private:
   virtual ~MediaDrmRemoteCDMParent();
 
@@ -133,9 +130,10 @@ class MediaDrmRemoteCDMParent final : public RemoteCDMParent {
                                  size_t aNumKeys, bool aHasNewUsableKey);
 
   void HandleEvent(nsString&& aSessionId, AMediaDrmEventType aEventType,
-                   int aExtra, nsTArray<uint8_t>&& aData);
+                   int aExtra, nsTArray<uint8_t>&& aData,
+                   bool aProvisioned = false);
 
-  void HandleExpirationUpdate(nsString&& aSessionId, int aExpiryTimeInMS);
+  void HandleExpirationUpdate(nsString&& aSessionId, int64_t aExpiryTimeInMS);
 
   void HandleKeysChange(nsString&& aSessionId, bool aHasNewUsableKey,
                         nsTArray<CDMKeyInfo>&& aKeyInfo);
@@ -143,23 +141,34 @@ class MediaDrmRemoteCDMParent final : public RemoteCDMParent {
   using InternalPromise =
       MozPromise<bool, MediaResult, /* IsExclusive */ false>;
 
-  RefPtr<InternalPromise> EnsureHasAMediaCrypto();
+  // If aProvisioned is true, provisioning was just attempted, so a further not
+  // provisioned status is an error rather than a reason to provision again.
+  RefPtr<InternalPromise> EnsureHasAMediaCrypto(bool aProvisioned = false);
   RefPtr<InternalPromise> EnsureProvisioned();
+
+  void DoCreateSession(RemoteCDMCreateSessionRequestIPDL&& aRequest,
+                       CreateSessionResolver&& aResolver, bool aProvisioned);
 
   void Destroy();
 
   using DrmCallbackMap = std::map<AMediaDrm*, MediaDrmRemoteCDMParent*>;
   static StaticAutoPtr<DrmCallbackMap> sCbMap;
-  static AMediaCodecCryptoInfoFnPtr_setPattern
-      sAMediaCodecCryptoInfo_setPattern;
 
   struct SessionEntry {
     AMediaDrmSessionId id;
     nsAutoCString mimeType;
+    // The last message sent for this session was a service certificate
+    // request, so the next key request event is expected for it.
+    bool awaitingCertificate = false;
   };
 
   std::map<nsString, SessionEntry> mSessions;
   MozPromiseHolder<InternalPromise> mProvisionPromise;
+
+  // Before Android 10, key request events have no session ID. Sessions that
+  // have been given a service certificate are queued here in the order the
+  // events are expected for them.
+  nsTArray<nsString> mCertificateQueue;
 
   mutable Mutex mMutex;
   RefPtr<MediaDrmCrypto> mCrypto MOZ_GUARDED_BY(mMutex);
@@ -171,8 +180,6 @@ class MediaDrmRemoteCDMParent final : public RemoteCDMParent {
   AMediaDrm* mDrm = nullptr;
 
   AMediaDrmSessionId mCryptoSessionId;
-  Maybe<MediaResult> mCryptoError;
-  Maybe<MediaResult> mProvisionError;
 };
 
 }  // namespace mozilla

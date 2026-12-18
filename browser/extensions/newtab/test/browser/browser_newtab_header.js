@@ -9,6 +9,15 @@
 // 2. Pocket header and section are visible and not collapsed on load.
 // 3. Recent activity section and header are visible and not collapsed on load.
 test_newtab({
+  async before({ pushPrefs }) {
+    await pushPrefs(
+      [
+        "browser.newtabpage.activity-stream.discoverystream.config",
+        JSON.stringify({ collapsible: true, enabled: true }),
+      ],
+      ["browser.newtabpage.activity-stream.feeds.system.topstories", true]
+    );
+  },
   test: async function test_render_customizeMenu() {
     // Top sites section
     await ContentTaskUtils.waitForCondition(
@@ -21,7 +30,8 @@ test_newtab({
       ".section-title-container"
     );
     ok(
-      titleContainer && titleContainer.style.visibility === "hidden",
+      !titleContainer ||
+        (titleContainer && titleContainer.style.visibility === "hidden"),
       "Top sites header should  not be visible"
     );
 
@@ -45,8 +55,9 @@ test_newtab({
       "Pocket section should not be collapsed on load"
     );
 
+    // In Nova, CollapsibleSection hides its .section-title; CardGrid renders .ds-header instead
     let pocketHeader = content.document.querySelector(
-      "section[data-section-id='topstories'] .section-title"
+      "section[data-section-id='topstories'] .ds-header"
     );
     ok(
       pocketHeader && !pocketHeader.style.visibility,

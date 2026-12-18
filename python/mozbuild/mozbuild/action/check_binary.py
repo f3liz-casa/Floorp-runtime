@@ -3,6 +3,7 @@
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 import argparse
+import functools
 import os
 import re
 import subprocess
@@ -11,8 +12,6 @@ import sys
 import buildconfig
 from mozpack.executables import ELF, UNKNOWN, get_type
 from packaging.version import Version
-
-from mozbuild.util import memoize
 
 IS_ARM64 = buildconfig.substs.get("TARGET_CPU") == "aarch64"
 # libstdc++ 4.8.1 of higher (6.0 or higher on arm64)
@@ -33,10 +32,10 @@ else:
     GUESSED_NSMODULE_SIZE = 4
 
 
-get_type = memoize(get_type)
+get_type = functools.cache(get_type)
 
 
-@memoize
+@functools.cache
 def get_output(*cmd):
     env = dict(os.environ)
     env["LC_ALL"] = "C"
@@ -206,45 +205,84 @@ def check_mozglue_order(binary):
         raise RuntimeError("Could not parse readelf output?")
 
 
+def check_android_megazord_mozglue(binary):
+    if PLATFORM != "Android" or os.path.basename(binary) != "libmegazord.so":
+        raise Skip()
+    try:
+        for tag, value in at_least_one(iter_readelf_dynamic(binary)):
+            if tag == "NEEDED" and "[libmozglue.so]" in value:
+                return
+        raise RuntimeError("libmegazord.so must link against libmozglue.so")
+    except Empty:
+        raise RuntimeError("Could not parse readelf output?")
+
+
+def check_android_megazord_bionic_allocations(binary):
+    if PLATFORM != "Android" or os.path.basename(binary) != "libmegazord.so":
+        raise Skip()
+    bionic_allocating_functions = {
+        "getdelim",
+        "getline",
+        "open_memstream",
+        "open_wmemstream",
+        "pvalloc",
+        "reallocarray",
+        "scandir",
+        "scandir64",
+        "scandirat",
+        "scandirat64",
+        "tempnam",
+        "wcsdup",
+    }
+    imported = set()
+    try:
+        for sym in at_least_one(iter_elf_symbols(binary)):
+            if sym["addr"] == 0 and sym["name"] in bionic_allocating_functions:
+                imported.add(sym["name"])
+    except Empty:
+        raise RuntimeError("Could not parse readelf output?")
+    if imported:
+        raise RuntimeError(
+            "libmegazord.so imports bionic functions that allocate outside "
+            f"mozjemalloc: {', '.join(sorted(imported))}"
+        )
+
+
 def check_networking(binary):
     retcode = 0
-    networking_functions = set(
-        [
-            # socketpair is not concerning; it is restricted to AF_UNIX
-            "recv",
-            "send",
-            # We would be concerned by recvmsg and sendmsg; but we believe
-            # they are okay as documented in 1376621#c23
-            "gethostbyname",
-            "gethostbyaddr",
-            "gethostent",
-            "sethostent",
-            "endhostent",
-            "gethostent_r",
-            "gethostbyname2",
-            "gethostbyaddr_r",
-            "gethostbyname_r",
-            "gethostbyname2_r",
-            "getservent",
-            "getservbyname",
-            "getservbyport",
-            "setservent",
-            "getprotoent",
-            "getprotobyname",
-            "getprotobynumber",
-            "setprotoent",
-            "endprotoent",
-        ]
-    )
+    networking_functions = set([
+        # socketpair is not concerning; it is restricted to AF_UNIX
+        "recv",
+        "send",
+        # We would be concerned by recvmsg and sendmsg; but we believe
+        # they are okay as documented in 1376621#c23
+        "gethostbyname",
+        "gethostbyaddr",
+        "gethostent",
+        "sethostent",
+        "endhostent",
+        "gethostent_r",
+        "gethostbyname2",
+        "gethostbyaddr_r",
+        "gethostbyname_r",
+        "gethostbyname2_r",
+        "getservent",
+        "getservbyname",
+        "getservbyport",
+        "setservent",
+        "getprotoent",
+        "getprotobyname",
+        "getprotobynumber",
+        "setprotoent",
+        "endprotoent",
+    ])
     # These are used by the crash monitor & crash monitor client to talk with
     # the main process on Linux and macOS.
-    socket_functions = set(
-        [
-            "connect",
-            "accept",
-            "listen",
-        ]
-    )
+    socket_functions = set([
+        "connect",
+        "accept",
+        "listen",
+    ])
 
     if PLATFORM == "WINNT":
         networking_functions |= socket_functions
@@ -278,7 +316,7 @@ def check_networking(binary):
     return retcode
 
 
-def checks(binary):
+def checks(binary, prebuilt=False):
     # The clang-plugin is built as target but is really a host binary.
     # Cheat and pretend we weren't called.
     if "clang-plugin" in binary:
@@ -290,8 +328,14 @@ def checks(binary):
     # Disabled for local builds because of readelf performance: See bug 1472496
     if not buildconfig.substs.get("DEVELOPER_OPTIONS"):
         checks.append(check_textrel)
-        checks.append(check_pt_load)
-        checks.append(check_mozglue_order)
+        # A prebuilt binary was not linked by this build, so the checks on
+        # how our link lays out libxul, orders mozglue and builds
+        # libmegazord.so do not apply to it.
+        if not prebuilt:
+            checks.append(check_pt_load)
+            checks.append(check_mozglue_order)
+            checks.append(check_android_megazord_mozglue)
+            checks.append(check_android_megazord_bionic_allocations)
 
     retcode = 0
     basename = os.path.basename(binary)
@@ -322,6 +366,13 @@ def main(args):
     )
 
     parser.add_argument(
+        "--prebuilt",
+        action="store_true",
+        help="The binary comes from outside the build, so only check that it "
+        "works on the systems we support",
+    )
+
+    parser.add_argument(
         "binary", metavar="PATH", help="Location of the binary to check"
     )
 
@@ -329,7 +380,7 @@ def main(args):
 
     if options.networking:
         return check_networking(options.binary)
-    return checks(options.binary)
+    return checks(options.binary, options.prebuilt)
 
 
 if __name__ == "__main__":

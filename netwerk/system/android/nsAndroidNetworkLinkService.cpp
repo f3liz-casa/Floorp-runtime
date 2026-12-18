@@ -1,21 +1,21 @@
-/* -*- Mode: C++; tab-width: 2; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "nsAndroidNetworkLinkService.h"
-#include "nsServiceManagerUtils.h"
 
-#include "nsIObserverService.h"
-#include "mozilla/StaticPrefs_network.h"
-#include "mozilla/IntegerPrintfMacros.h"
-#include "mozilla/Services.h"
-#include "mozilla/Logging.h"
-
+#include "../LinkServiceCommon.h"
 #include "AndroidBridge.h"
+#include "mozilla/IntegerPrintfMacros.h"
+#include "mozilla/Logging.h"
+#include "mozilla/Services.h"
+#include "mozilla/StaticPrefs_network.h"
 #include "mozilla/java/GeckoAppShellWrappers.h"
+#include "mozilla/java/GeckoNetworkManagerWrappers.h"
 #include "mozilla/jni/Utils.h"
+#include "nsCharSeparatedTokenizer.h"
+#include "nsIObserverService.h"
+#include "nsServiceManagerUtils.h"
 
 namespace java = mozilla::java;
 namespace jni = mozilla::jni;
@@ -135,6 +135,25 @@ nsAndroidNetworkLinkService::GetNetworkID(nsACString& aNetworkID) {
 }
 
 NS_IMETHODIMP
+nsAndroidNetworkLinkService::GetNetworkIDSeed(nsACString& aSeed) {
+  aSeed = GetNetworkIdSeed();
+  return NS_OK;
+}
+
+NS_IMETHODIMP
+nsAndroidNetworkLinkService::MatchNetworkID(const nsACString& aNetworkID,
+                                            const nsACString& aSeed,
+                                            nsACString& aMatchingNetworkID,
+                                            bool* aResult) {
+  if (!mNetlinkSvc) {
+    return NS_ERROR_NOT_AVAILABLE;
+  }
+
+  *aResult = mNetlinkSvc->MatchNetworkID(aNetworkID, aSeed, aMatchingNetworkID);
+  return NS_OK;
+}
+
+NS_IMETHODIMP
 nsAndroidNetworkLinkService::GetDnsSuffixList(
     nsTArray<nsCString>& aDnsSuffixList) {
   aDnsSuffixList.Clear();
@@ -175,7 +194,23 @@ nsAndroidNetworkLinkService::GetNativeResolvers(
 NS_IMETHODIMP
 nsAndroidNetworkLinkService::GetPlatformDNSIndications(
     uint32_t* aPlatformDNSIndications) {
-  return NS_ERROR_NOT_IMPLEMENTED;
+  NS_ENSURE_ARG_POINTER(aPlatformDNSIndications);
+
+  *aPlatformDNSIndications = nsINetworkLinkService::NONE_DETECTED;
+
+  if (!jni::IsAvailable()) {
+    NS_WARNING("GetPlatformDNSIndications is not supported without JNI");
+    return NS_ERROR_NOT_AVAILABLE;
+  }
+
+  // When Android has a private DNS (DNS-over-TLS) provider active, the system
+  // resolver may return split-horizon results, so we should not enable DoH.
+  // GeckoNetworkManager keeps this value up to date via a network callback.
+  if (java::GeckoNetworkManager::IsPrivateDnsActive()) {
+    *aPlatformDNSIndications |= nsINetworkLinkService::PRIVATE_DNS_DETECTED;
+  }
+
+  return NS_OK;
 }
 
 void nsAndroidNetworkLinkService::OnNetworkChanged() {
@@ -241,6 +276,16 @@ void nsAndroidNetworkLinkService::NotifyObservers(const char* aTopic,
         static_cast<nsINetworkLinkService*>(this), aTopic,
         aData ? NS_ConvertASCIItoUTF16(aData).get() : nullptr);
   }
+}
+
+NS_IMETHODIMP
+nsAndroidNetworkLinkService::GetNetworkInterfaces(
+    nsTArray<RefPtr<nsINetworkInterface>>& aNetworkInterfaces) {
+  if (!mNetlinkSvc) {
+    return NS_ERROR_NOT_AVAILABLE;
+  }
+
+  return mNetlinkSvc->GetNetworkInterfaces(aNetworkInterfaces);
 }
 
 // static

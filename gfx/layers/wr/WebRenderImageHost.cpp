@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -8,7 +6,10 @@
 
 #include <utility>
 
+#include "mozilla/ProfilerMarkers.h"
 #include "mozilla/ScopeExit.h"
+#include "mozilla/StaticPrefs_gfx.h"
+#include "mozilla/StaticPrefs_webgl.h"
 #include "mozilla/gfx/gfxVars.h"
 #include "mozilla/layers/AsyncImagePipelineManager.h"
 #include "mozilla/layers/CompositorThread.h"
@@ -18,9 +19,6 @@
 #include "mozilla/layers/RemoteTextureMap.h"
 #include "mozilla/layers/WebRenderBridgeParent.h"
 #include "mozilla/layers/WebRenderTextureHost.h"
-#include "mozilla/ProfilerMarkers.h"
-#include "mozilla/StaticPrefs_gfx.h"
-#include "mozilla/StaticPrefs_webgl.h"
 #include "nsAString.h"
 #include "nsDebug.h"          // for NS_WARNING, NS_ASSERTION
 #include "nsPrintfCString.h"  // for nsPrintfCString
@@ -49,10 +47,25 @@ WebRenderImageHost::~WebRenderImageHost() {
 
 void WebRenderImageHost::OnReleased() {
   ImageComposite::ClearImages();
-  if (!mPendingRemoteTextureWrappers.empty()) {
-    mPendingRemoteTextureWrappers.clear();
-  }
+  ClearPendingRemoteTextures();
   SetCurrentTextureHost(nullptr);
+}
+
+void WebRenderImageHost::ClearPendingRemoteTextures() {
+  mPendingRemoteTextureWrappers.clear();
+
+  if (!mWaitingReadyCallback) {
+    return;
+  }
+
+  mWaitingReadyCallback = false;
+  ++mReadyCallbackGeneration;
+  if (auto* remoteTextureMap = RemoteTextureMap::Get()) {
+    remoteTextureMap->CancelRemoteTextureReadyCheck(
+        RemoteTextureInfo(RemoteTextureId{0}, mReadyCallbackOwnerId,
+                          mReadyCallbackForPid),
+        this);
+  }
 }
 
 void WebRenderImageHost::UseTextureHost(
@@ -60,9 +73,7 @@ void WebRenderImageHost::UseTextureHost(
   CompositableHost::UseTextureHost(aTextures);
   MOZ_ASSERT(aTextures.Length() >= 1);
 
-  if (!mPendingRemoteTextureWrappers.empty()) {
-    mPendingRemoteTextureWrappers.clear();
-  }
+  ClearPendingRemoteTextures();
 
   if (mCurrentTextureHost &&
       mCurrentTextureHost->AsRemoteTextureHostWrapper()) {
@@ -138,8 +149,7 @@ void WebRenderImageHost::PushPendingRemoteTexture(
     MOZ_ASSERT(wrapper);
     if (wrapper->mOwnerId != aOwnerId || wrapper->mForPid != aForPid) {
       // Clear when RemoteTextureOwner is different.
-      mPendingRemoteTextureWrappers.clear();
-      mWaitingReadyCallback = false;
+      ClearPendingRemoteTextures();
       mWaitForRemoteTextureOwner = true;
     }
   }
@@ -157,7 +167,7 @@ void WebRenderImageHost::PushPendingRemoteTexture(
       CompositableTextureHostRef(texture.get()));
 }
 
-void WebRenderImageHost::UseRemoteTexture() {
+void WebRenderImageHost::UseRemoteTexture(bool aCalledInCallback) {
   if (mPendingRemoteTextureWrappers.empty()) {
     return;
   }
@@ -171,28 +181,25 @@ void WebRenderImageHost::UseRemoteTexture() {
     }
     MOZ_ASSERT(!mWaitingReadyCallback);
 
-    auto readyCallback = [self = RefPtr<WebRenderImageHost>(this)](
-                             const RemoteTextureInfo aInfo) {
+    // The callback may be for a texture being pushed, or for its owner going
+    // away or losing its context, so check the pending textures again
+    // regardless, unless the ready check has since been cancelled.
+    auto readyCallback = [self = RefPtr<WebRenderImageHost>(this),
+                          generation = mReadyCallbackGeneration](
+                             const RemoteTextureInfo&) {
       RefPtr<nsIRunnable> runnable = NS_NewRunnableFunction(
           "WebRenderImageHost::UseRemoteTexture",
-          [self = std::move(self), aInfo]() {
-            MOZ_ASSERT(CompositorThreadHolder::IsInCompositorThread());
+          [self = std::move(self), generation]() {
+            MOZ_RELEASE_ASSERT(CompositorThreadHolder::IsInCompositorThread());
 
-            if (self->mPendingRemoteTextureWrappers.empty()) {
-              return;
-            }
-
-            auto* wrapper = self->mPendingRemoteTextureWrappers.front()
-                                ->AsRemoteTextureHostWrapper();
-            MOZ_ASSERT(wrapper);
-            if (wrapper->mOwnerId != aInfo.mOwnerId ||
-                wrapper->mForPid != aInfo.mForPid) {
+            if (!self->mWaitingReadyCallback ||
+                self->mReadyCallbackGeneration != generation) {
               // obsoleted callback
               return;
             }
 
             self->mWaitingReadyCallback = false;
-            self->UseRemoteTexture();
+            self->UseRemoteTexture(/* aCalledInCallback */ true);
           });
 
       CompositorThread()->Dispatch(runnable.forget());
@@ -203,17 +210,24 @@ void WebRenderImageHost::UseRemoteTexture() {
       auto* wrapper =
           mPendingRemoteTextureWrappers.front()->AsRemoteTextureHostWrapper();
 
-      if (mWaitForRemoteTextureOwner) {
+      // When UseRemoteTexture() is called in callback, it does not need to wait
+      // RemoteTextureOwner. In this case, RemoteTextureOwner should be alive or
+      // obsoleted.
+      if (mWaitForRemoteTextureOwner && !aCalledInCallback) {
         // XXX remove sync wait
         RemoteTextureMap::Get()->WaitForRemoteTextureOwner(wrapper);
       }
       mWaitingReadyCallback = !RemoteTextureMap::Get()->CheckRemoteTextureReady(
-          wrapper->GetRemoteTextureInfo(), readyCallback);
+          wrapper->GetRemoteTextureInfo(), this, readyCallback);
       if (mWaitingReadyCallback) {
+        mReadyCallbackOwnerId = wrapper->mOwnerId;
+        mReadyCallbackForPid = wrapper->mForPid;
         break;
       }
       RemoteTextureMap::Get()->GetRemoteTexture(wrapper);
-      texture = mPendingRemoteTextureWrappers.front();
+      if (wrapper->IsReadyForRendering()) {
+        texture = mPendingRemoteTextureWrappers.front();
+      }
       mPendingRemoteTextureWrappers.pop_front();
     }
   } else {
@@ -251,6 +265,37 @@ void WebRenderImageHost::UseRemoteTexture() {
   }
 }
 
+bool WebRenderImageHost::WaitForPendingRemoteTexture() {
+  MOZ_ASSERT(CompositorThreadHolder::IsInCompositorThread());
+
+  if (!mWaitingReadyCallback || mPendingRemoteTextureWrappers.empty()) {
+    return false;
+  }
+
+  // Textures are pushed in order, so once the most recent pending texture is
+  // ready, so are the ones before it.
+  const RemoteTextureInfo front = mPendingRemoteTextureWrappers.front()
+                                      ->AsRemoteTextureHostWrapper()
+                                      ->GetRemoteTextureInfo();
+  const RemoteTextureInfo back = mPendingRemoteTextureWrappers.back()
+                                     ->AsRemoteTextureHostWrapper()
+                                     ->GetRemoteTextureInfo();
+  if (!RemoteTextureMap::Get()->WaitRemoteTextureReady(
+          RemoteTextureInfo(back.mTextureId, back.mOwnerId, back.mForPid,
+                            front.mWaitForRemoteTextureOwner))) {
+    return false;
+  }
+
+  mWaitingReadyCallback = false;
+  ++mReadyCallbackGeneration;
+  RemoteTextureMap::Get()->CancelRemoteTextureReadyCheck(
+      RemoteTextureInfo(RemoteTextureId{0}, mReadyCallbackOwnerId,
+                        mReadyCallbackForPid),
+      this);
+  UseRemoteTexture(/* aCalledInCallback */ true);
+  return true;
+}
+
 void WebRenderImageHost::CleanupResources() {
   ImageComposite::ClearImages();
   SetCurrentTextureHost(nullptr);
@@ -263,9 +308,7 @@ void WebRenderImageHost::RemoveTextureHost(TextureHost* aTexture) {
 void WebRenderImageHost::ClearImages(ClearImagesType aType) {
   ImageComposite::ClearImages();
   if (aType == ClearImagesType::All) {
-    if (!mPendingRemoteTextureWrappers.empty()) {
-      mPendingRemoteTextureWrappers.clear();
-    }
+    ClearPendingRemoteTextures();
     SetCurrentTextureHost(nullptr);
 
     if (GetAsyncRef()) {
@@ -338,13 +381,12 @@ TextureHost* WebRenderImageHost::GetAsTextureHostForComposite(
   RefPtr<TextureHost> texture = img->mTextureHost.get();
 #if XP_WIN
   // Convert YUV BufferTextureHost to TextureHostWrapperD3D11 if possible
-  if (texture->AsBufferTextureHost()) {
+  if (const auto* bufferHost = texture->AsBufferTextureHost()) {
     auto identifier = aAsyncImageManager->GetTextureFactoryIdentifier();
     const bool tryConvertToNV12 =
         StaticPrefs::gfx_video_convert_yuv_to_nv12_image_host_win() &&
         identifier.mSupportsD3D11NV12 &&
-        KnowsCompositor::SupportsD3D11(identifier) &&
-        texture->GetFormat() == gfx::SurfaceFormat::YUV420;
+        KnowsCompositor::SupportsD3D11(identifier) && (bufferHost->IsYCbCr());
     if (tryConvertToNV12) {
       PROFILER_MARKER_TEXT("WebRenderImageHost", GRAPHICS, {},
                            "Try ConvertToNV12"_ns);

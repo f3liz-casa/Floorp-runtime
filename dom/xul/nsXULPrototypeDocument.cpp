@@ -1,4 +1,3 @@
-/* -*- Mode: C++; tab-width: 2; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -34,17 +33,12 @@ using namespace mozilla;
 using namespace mozilla::dom;
 using mozilla::dom::DestroyProtoAndIfaceCache;
 
-uint32_t nsXULPrototypeDocument::gRefCnt;
-
 //----------------------------------------------------------------------
 //
 // ctors, dtors, n' stuff
 //
 
-nsXULPrototypeDocument::nsXULPrototypeDocument()
-    : mRoot(nullptr), mLoaded(false), mCCGeneration(0), mWasL10nCached(false) {
-  ++gRefCnt;
-}
+nsXULPrototypeDocument::nsXULPrototypeDocument() = default;
 
 nsresult nsXULPrototypeDocument::Init() {
   mNodeInfoManager = new nsNodeInfoManager(nullptr, nullptr);
@@ -114,11 +108,6 @@ nsXULPrototypeDocument::Read(nsIObjectInputStream* aStream) {
 
   // Better safe than sorry....
   mNodeInfoManager->SetDocumentPrincipal(principal);
-
-  rv = aStream->ReadBoolean(&mWasL10nCached);
-  if (NS_FAILED(rv)) {
-    return rv;
-  }
 
   mRoot = new nsXULPrototypeElement();
 
@@ -204,17 +193,16 @@ nsXULPrototypeDocument::Read(nsIObjectInputStream* aStream) {
   return NotifyLoadDone();
 }
 
-static nsresult GetNodeInfos(nsXULPrototypeElement* aPrototype,
-                             nsTArray<RefPtr<mozilla::dom::NodeInfo>>& aArray) {
+static void GetNodeInfos(nsXULPrototypeElement* aPrototype,
+                         nsTArray<RefPtr<mozilla::dom::NodeInfo>>& aArray) {
   if (aArray.IndexOf(aPrototype->mNodeInfo) == aArray.NoIndex) {
     aArray.AppendElement(aPrototype->mNodeInfo);
   }
 
   // Search attributes
-  size_t i;
-  for (i = 0; i < aPrototype->mAttributes.Length(); ++i) {
+  for (nsXULPrototypeAttribute& attr : aPrototype->mAttributes) {
     RefPtr<mozilla::dom::NodeInfo> ni;
-    nsAttrName* name = &aPrototype->mAttributes[i].mName;
+    nsAttrName* name = &attr.mName;
     if (name->IsAtom()) {
       ni = aPrototype->mNodeInfo->NodeInfoManager()->GetNodeInfo(
           name->Atom(), nullptr, kNameSpaceID_None, nsINode::ATTRIBUTE_NODE);
@@ -228,16 +216,11 @@ static nsresult GetNodeInfos(nsXULPrototypeElement* aPrototype,
   }
 
   // Search children
-  for (i = 0; i < aPrototype->mChildren.Length(); ++i) {
-    nsXULPrototypeNode* child = aPrototype->mChildren[i];
+  for (nsXULPrototypeNode* child : aPrototype->mChildren) {
     if (child->mType == nsXULPrototypeNode::eType_Element) {
-      nsresult rv =
-          GetNodeInfos(static_cast<nsXULPrototypeElement*>(child), aArray);
-      NS_ENSURE_SUCCESS(rv, rv);
+      GetNodeInfos(static_cast<nsXULPrototypeElement*>(child), aArray);
     }
   }
-
-  return NS_OK;
 }
 
 NS_IMETHODIMP
@@ -262,18 +245,10 @@ nsXULPrototypeDocument::Write(nsIObjectOutputStream* aStream) {
   }
 #endif
 
-  tmp = aStream->WriteBoolean(mWasL10nCached);
-  if (NS_FAILED(tmp)) {
-    rv = tmp;
-  }
-
   // mozilla::dom::NodeInfo table
   nsTArray<RefPtr<mozilla::dom::NodeInfo>> nodeInfos;
   if (mRoot) {
-    tmp = GetNodeInfos(mRoot, nodeInfos);
-    if (NS_FAILED(tmp)) {
-      rv = tmp;
-    }
+    GetNodeInfos(mRoot, nodeInfos);
   }
 
   uint32_t nodeInfoCount = nodeInfos.Length();
@@ -423,15 +398,8 @@ nsresult nsXULPrototypeDocument::NotifyLoadDone() {
   return NS_OK;
 }
 
-void nsXULPrototypeDocument::SetIsL10nCached(bool aIsCached) {
-  mWasL10nCached = aIsCached;
-}
-
 void nsXULPrototypeDocument::RebuildPrototypeFromElement(
     nsXULPrototypeElement* aPrototype, Element* aElement, bool aDeep) {
-  aPrototype->mHasIdAttribute = aElement->HasID();
-  aPrototype->mHasClassAttribute = aElement->MayHaveClass();
-  aPrototype->mHasStyleAttribute = aElement->MayHaveStyle();
   NodeInfo* oldNodeInfo = aElement->NodeInfo();
   RefPtr<NodeInfo> newNodeInfo = mNodeInfoManager->GetNodeInfo(
       oldNodeInfo->NameAtom(), oldNodeInfo->GetPrefixAtom(),
@@ -457,7 +425,10 @@ void nsXULPrototypeDocument::RebuildPrototypeFromElement(
       protoAttr->mName.SetTo(newNodeInfo);
     }
     protoAttr->mValue.SetTo(*attr.mValue);
-
+    if (protoAttr->mValue.Type() == nsAttrValue::eCSSDeclaration) {
+      // Ensure declarations get copied-on-write if needed.
+      protoAttr->mValue.GetCSSDeclarationValue()->SetImmutable();
+    }
     protoAttr++;
   }
 
@@ -495,17 +466,13 @@ void nsXULPrototypeDocument::RebuildPrototypeFromElement(
   }
 }
 
-void nsXULPrototypeDocument::RebuildL10nPrototype(Element* aElement,
-                                                  bool aDeep) {
-  if (mWasL10nCached) {
-    return;
-  }
-
+void nsXULPrototypeDocument::MaybeRebuildPrototypeAfterTranslation(
+    Element* aElement, bool aDeep) {
   MOZ_ASSERT(aElement->HasAttr(nsGkAtoms::datal10nid));
-
   Document* doc = aElement->OwnerDoc();
   if (RefPtr<nsXULPrototypeElement> proto =
-          doc->mL10nProtoElements.Get(aElement)) {
+          doc->mUntranslatedL10nProtoElements.Get(aElement)) {
     RebuildPrototypeFromElement(proto, aElement, aDeep);
+    proto->mTranslated = true;
   }
 }

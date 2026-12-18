@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set sw=2 ts=8 et tw=80 : */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -16,11 +14,12 @@
 #include "Http2Compression.h"
 #include "Http2HuffmanIncoming.h"
 #include "Http2HuffmanOutgoing.h"
+#include "mozilla/StaticPrefs_network.h"
 #include "mozilla/StaticPtr.h"
 #include "mozilla/glean/NetwerkProtocolHttpMetrics.h"
 #include "nsCharSeparatedTokenizer.h"
-#include "nsIMemoryReporter.h"
 #include "nsHttpHandler.h"
+#include "nsIMemoryReporter.h"
 
 namespace mozilla {
 namespace net {
@@ -104,12 +103,15 @@ static void AddStaticElement(const nsCString& name) {
   AddStaticElement(name, ""_ns);
 }
 
+class nvPairDeallocator : public nsDequeFunctor<nvPair> {
+ public:
+  void operator()(nvPair* aPair) override { delete aPair; }
+};
+
 static void InitializeStaticHeaders() {
   MOZ_ASSERT(OnSocketThread(), "not on socket thread");
   if (!gStaticHeaders) {
-    gStaticHeaders = new nsDeque<nvPair>();
-    gStaticReporter = new HpackStaticTableReporter();
-    RegisterStrongMemoryReporter(gStaticReporter);
+    gStaticHeaders = new nsDeque<nvPair>(new nvPairDeallocator());
     AddStaticElement(":authority"_ns);
     AddStaticElement(":method"_ns, "GET"_ns);
     AddStaticElement(":method"_ns, "POST"_ns);
@@ -171,6 +173,8 @@ static void InitializeStaticHeaders() {
     AddStaticElement("vary"_ns);
     AddStaticElement("via"_ns);
     AddStaticElement("www-authenticate"_ns);
+    gStaticReporter = new HpackStaticTableReporter();
+    RegisterStrongMemoryReporter(do_AddRef(gStaticReporter));
   }
 }
 
@@ -242,7 +246,7 @@ const nvPair* nvFIFO::operator[](size_t index) const {
 
 Http2BaseCompressor::Http2BaseCompressor() {
   mDynamicReporter = new HpackDynamicTableReporter(this);
-  RegisterStrongMemoryReporter(mDynamicReporter);
+  RegisterStrongMemoryReporter(do_AddRef(mDynamicReporter));
 }
 
 Http2BaseCompressor::~Http2BaseCompressor() {
@@ -271,9 +275,6 @@ size_t Http2BaseCompressor::SizeOfExcludingThis(
 }
 
 void Http2BaseCompressor::MakeRoom(uint32_t amount, const char* direction) {
-  uint32_t countEvicted = 0;
-  uint32_t bytesEvicted = 0;
-
   // make room in the header table
   while (mHeaderTable.VariableLength() &&
          ((mHeaderTable.ByteCount() + amount) > mMaxBuffer)) {
@@ -282,23 +283,7 @@ void Http2BaseCompressor::MakeRoom(uint32_t amount, const char* direction) {
     LOG(("HTTP %s header table index %u %s %s removed for size.\n", direction,
          index, mHeaderTable[index]->mName.get(),
          mHeaderTable[index]->mValue.get()));
-    ++countEvicted;
-    bytesEvicted += mHeaderTable[index]->Size();
     mHeaderTable.RemoveElement();
-  }
-
-  if (!strcmp(direction, "decompressor")) {
-    glean::hpack::elements_evicted_decompressor.AccumulateSingleSample(
-        countEvicted);
-    glean::hpack::bytes_evicted_decompressor.Accumulate(bytesEvicted);
-    glean::hpack::bytes_evicted_ratio_decompressor.AccumulateSingleSample(
-        (uint32_t)((100.0 * (double)bytesEvicted) / (double)amount));
-  } else {
-    glean::hpack::elements_evicted_compressor.AccumulateSingleSample(
-        countEvicted);
-    glean::hpack::bytes_evicted_compressor.Accumulate(bytesEvicted);
-    glean::hpack::bytes_evicted_ratio_compressor.AccumulateSingleSample(
-        (uint32_t)((100.0 * (double)bytesEvicted) / (double)amount));
   }
 }
 
@@ -355,14 +340,7 @@ void Http2BaseCompressor::SetDumpTables(bool dumpTables) {
   mDumpTables = dumpTables;
 }
 
-Http2Decompressor::~Http2Decompressor() {
-  if (mPeakSize) {
-    glean::hpack::peak_size_decompressor.Accumulate(mPeakSize);
-  }
-  if (mPeakCount) {
-    glean::hpack::peak_count_decompressor.AccumulateSingleSample(mPeakCount);
-  }
-}
+Http2Decompressor::~Http2Decompressor() = default;
 
 nsresult Http2Decompressor::DecodeHeaderBlock(const uint8_t* data,
                                               uint32_t datalen,
@@ -383,6 +361,10 @@ nsresult Http2Decompressor::DecodeHeaderBlock(const uint8_t* data,
   mHeaderMethod.Truncate();
   mSeenNonColonHeader = false;
   mIsPush = isPush;
+  mSeenPseudoHeaders = 0;
+  mHeaderListSize = 0;
+  mMaxHeaderListSize = StaticPrefs::network_http_http2_max_header_list_size();
+  mHeaderListSizeExceeded = false;
 
   nsresult rv = NS_OK;
   nsresult softfail_rv = NS_OK;
@@ -433,6 +415,11 @@ nsresult Http2Decompressor::DecodeHeaderBlock(const uint8_t* data,
 
   if (NS_FAILED(rv)) {
     return rv;
+  }
+
+  if (mHeaderListSizeExceeded) {
+    LOG(("Http2Decompressor header list size exceeds %u", mMaxHeaderListSize));
+    return NS_ERROR_ILLEGAL_VALUE;
   }
 
   return softfail_rv;
@@ -509,6 +496,17 @@ static bool HasConnectionBasedAuth(const nsACString& headerValue) {
 
 nsresult Http2Decompressor::OutputHeader(const nsACString& name,
                                          const nsACString& value) {
+  // Once over the limit, keep decoding so the HPACK table stays in sync with
+  // the peer, but drop the output; DecodeHeaderBlock then fails the stream.
+  if (mMaxHeaderListSize && !mHeaderListSizeExceeded) {
+    uint32_t size = nvPair::Size(name, value);
+    mHeaderListSizeExceeded = size > mMaxHeaderListSize - mHeaderListSize;
+    mHeaderListSize += size;
+  }
+  if (mHeaderListSizeExceeded) {
+    return NS_OK;
+  }
+
   // exclusions
   if (!mIsPush &&
       (name.EqualsLiteral("connection") || name.EqualsLiteral("host") ||
@@ -551,21 +549,43 @@ nsresult Http2Decompressor::OutputHeader(const nsACString& name,
     return NS_ERROR_ILLEGAL_VALUE;
   }
 
-  // Status comes first
+  uint8_t pseudoHeader = 0;
+  nsCString* pseudoHeaderValue = nullptr;
   if (name.EqualsLiteral(":status")) {
+    pseudoHeader = kPseudoHeaderStatus;
+    pseudoHeaderValue = &mHeaderStatus;
+  } else if (name.EqualsLiteral(":authority")) {
+    pseudoHeader = kPseudoHeaderAuthority;
+    pseudoHeaderValue = &mHeaderHost;
+  } else if (name.EqualsLiteral(":scheme")) {
+    pseudoHeader = kPseudoHeaderScheme;
+    pseudoHeaderValue = &mHeaderScheme;
+  } else if (name.EqualsLiteral(":path")) {
+    pseudoHeader = kPseudoHeaderPath;
+    pseudoHeaderValue = &mHeaderPath;
+  } else if (name.EqualsLiteral(":method")) {
+    pseudoHeader = kPseudoHeaderMethod;
+    pseudoHeaderValue = &mHeaderMethod;
+  }
+
+  if (pseudoHeader) {
+    // RFC 9113 Section 8.3: a repeated pseudo-header field is malformed.
+    if ((mSeenPseudoHeaders & pseudoHeader) &&
+        StaticPrefs::network_http_http2_reject_duplicate_pseudo_headers()) {
+      LOG(("HTTP Decompressor found duplicate pseudo-header %s",
+           PromiseFlatCString(name).get()));
+      return NS_ERROR_ILLEGAL_VALUE;
+    }
+    mSeenPseudoHeaders |= pseudoHeader;
+    *pseudoHeaderValue = value;
+  }
+
+  // Status comes first
+  if (pseudoHeader == kPseudoHeaderStatus) {
     nsAutoCString status("HTTP/2 "_ns);
     status.Append(value);
     status.AppendLiteral("\r\n");
     mOutput->Insert(status, 0);
-    mHeaderStatus = value;
-  } else if (name.EqualsLiteral(":authority")) {
-    mHeaderHost = value;
-  } else if (name.EqualsLiteral(":scheme")) {
-    mHeaderScheme = value;
-  } else if (name.EqualsLiteral(":path")) {
-    mHeaderPath = value;
-  } else if (name.EqualsLiteral(":method")) {
-    mHeaderMethod = value;
   }
 
   // http/2 transport level headers shouldn't be gatewayed into http/1
@@ -587,20 +607,21 @@ nsresult Http2Decompressor::OutputHeader(const nsACString& name,
     // frames, PUSH_PROMISE allows the other pseudo-header fields
     if (!name.EqualsLiteral(":status") && !mIsPush) {
       LOG(("HTTP Decompressor found illegal response pseudo-header %s",
-           name.BeginReading()));
+           PromiseFlatCString(name).get()));
       return NS_ERROR_ILLEGAL_VALUE;
     }
     if (mSeenNonColonHeader) {
-      LOG(("HTTP Decompressor found illegal : header %s", name.BeginReading()));
+      LOG(("HTTP Decompressor found illegal : header %s",
+           PromiseFlatCString(name).get()));
       return NS_ERROR_ILLEGAL_VALUE;
     }
     LOG(("HTTP Decompressor not gatewaying %s into http/1",
-         name.BeginReading()));
+         PromiseFlatCString(name).get()));
     return NS_OK;
   }
 
-  LOG(("Http2Decompressor::OutputHeader %s %s", name.BeginReading(),
-       value.BeginReading()));
+  LOG(("Http2Decompressor::OutputHeader %s %s", PromiseFlatCString(name).get(),
+       PromiseFlatCString(value).get()));
   mSeenNonColonHeader = true;
   mOutput->Append(name);
   mOutput->AppendLiteral(": ");
@@ -616,7 +637,7 @@ nsresult Http2Decompressor::OutputHeader(const nsACString& name,
       name.EqualsLiteral("proxy-authenticate")) {
     if (HasConnectionBasedAuth(value)) {
       LOG3(("Http2Decompressor %p connection-based auth found in %s", this,
-            name.BeginReading()));
+            PromiseFlatCString(name).get()));
       return NS_ERROR_NET_RESET;
     }
   }
@@ -827,7 +848,7 @@ nsresult Http2Decompressor::CopyHuffmanStringFromInput(uint32_t bytes,
     }
   }
 
-  val = buf;
+  val = std::move(buf);
   LOG(("CopyHuffmanStringFromInput decoded a full string!"));
   return NS_OK;
 }
@@ -892,13 +913,13 @@ nsresult Http2Decompressor::DoLiteralInternal(nsACString& name,
       }
     }
     LOG(("Http2Decompressor::DoLiteralInternal literal name %s",
-         name.BeginReading()));
+         PromiseFlatCString(name).get()));
   } else {
     // NWGH - make this index, not index - 1
     // name is from headertable
     rv = CopyHeaderString(index - 1, name);
     LOG(("Http2Decompressor::DoLiteralInternal indexed name %d %s", index,
-         name.BeginReading()));
+         PromiseFlatCString(name).get()));
   }
   if (NS_FAILED(rv)) {
     return rv;
@@ -930,7 +951,7 @@ nsresult Http2Decompressor::DoLiteralInternal(nsACString& name,
   while ((newline = value.FindChar('\n', newline)) != -1) {
     if (value[newline + 1] == ' ' || value[newline + 1] == '\t') {
       LOG(("Http2Decompressor::Disallowing folded header value %s",
-           value.BeginReading()));
+           PromiseFlatCString(value).get()));
       return NS_ERROR_ILLEGAL_VALUE;
     }
     // Increment this to avoid always finding the same newline and looping
@@ -938,7 +959,8 @@ nsresult Http2Decompressor::DoLiteralInternal(nsACString& name,
     ++newline;
   }
 
-  LOG(("Http2Decompressor::DoLiteralInternal value %s", value.BeginReading()));
+  LOG(("Http2Decompressor::DoLiteralInternal value %s",
+       PromiseFlatCString(value).get()));
   return NS_OK;
 }
 
@@ -1053,14 +1075,7 @@ nsresult Http2Decompressor::DoContextUpdate() {
 
 /////////////////////////////////////////////////////////////////
 
-Http2Compressor::~Http2Compressor() {
-  if (mPeakSize) {
-    glean::hpack::peak_size_compressor.Accumulate(mPeakSize);
-  }
-  if (mPeakCount) {
-    glean::hpack::peak_count_compressor.AccumulateSingleSample(mPeakCount);
-  }
-}
+Http2Compressor::~Http2Compressor() = default;
 
 nsresult Http2Compressor::EncodeHeaderBlock(
     const nsCString& nvInput, const nsACString& method, const nsACString& path,

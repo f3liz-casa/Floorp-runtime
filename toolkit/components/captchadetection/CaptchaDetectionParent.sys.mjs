@@ -7,16 +7,16 @@ const lazy = {};
 
 ChromeUtils.defineLazyGetter(lazy, "console", () => {
   return console.createInstance({
-    prefix: "CaptchaDetectionParent",
+    logModule: "CaptchaDetectionParent",
     maxLogLevelPref: "captchadetection.loglevel",
   });
 });
 
 ChromeUtils.defineESModuleGetters(lazy, {
   CaptchaDetectionPingUtils:
-    "resource://gre/modules/CaptchaDetectionPingUtils.sys.mjs",
+    "moz-src:///toolkit/components/captchadetection/CaptchaDetectionPingUtils.sys.mjs",
   CaptchaResponseObserver:
-    "resource://gre/modules/CaptchaResponseObserver.sys.mjs",
+    "moz-src:///toolkit/components/captchadetection/CaptchaResponseObserver.sys.mjs",
 });
 
 /**

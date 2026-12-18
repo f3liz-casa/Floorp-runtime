@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -10,8 +8,12 @@
 #include <vector>
 
 #include "CompositableHost.h"
-#include "mozilla/ipc/ProtocolUtils.h"
+#include "ImageDataSerializer.h"
+#include "SharedSurface.h"
+#include "mozilla/StaticPrefs_gfx.h"
+#include "mozilla/StaticPrefs_webgl.h"
 #include "mozilla/gfx/gfxVars.h"
+#include "mozilla/ipc/ProtocolUtils.h"
 #include "mozilla/layers/AsyncImagePipelineManager.h"
 #include "mozilla/layers/BufferTexture.h"
 #include "mozilla/layers/CompositorThread.h"
@@ -19,24 +21,25 @@
 #include "mozilla/layers/RemoteTextureHostWrapper.h"
 #include "mozilla/layers/TextureClientSharedSurface.h"
 #include "mozilla/layers/WebRenderTextureHost.h"
-#include "mozilla/StaticPrefs_gfx.h"
-#include "mozilla/StaticPrefs_webgl.h"
 #include "mozilla/webgpu/SharedTexture.h"
 #include "mozilla/webrender/RenderThread.h"
-#include "SharedSurface.h"
 
 namespace mozilla::layers {
+
+void SharedResourceWrapper::ClearTextureHost() {
+  if (mTag == Tag::SharedSurface) {
+    mSharedSurface->ClearTextureHost();
+  } else if (mTag == Tag::SharedTexture) {
+    mSharedTexture->ClearTextureHost();
+  }
+}
 
 RemoteTextureRecycleBin::RemoteTextureRecycleBin(bool aIsShared)
     : mIsShared(aIsShared) {}
 
-RemoteTextureRecycleBin::~RemoteTextureRecycleBin() = default;
-
 RemoteTextureOwnerClient::RemoteTextureOwnerClient(
     const base::ProcessId aForPid)
     : mForPid(aForPid) {}
-
-RemoteTextureOwnerClient::~RemoteTextureOwnerClient() = default;
 
 bool RemoteTextureOwnerClient::IsRegistered(
     const RemoteTextureOwnerId aOwnerId) {
@@ -54,7 +57,7 @@ void RemoteTextureOwnerClient::RegisterTextureOwner(
   RefPtr<RemoteTextureRecycleBin> recycleBin;
   if (aSharedRecycling) {
     if (!mSharedRecycleBin) {
-      mSharedRecycleBin = new RemoteTextureRecycleBin(true);
+      mSharedRecycleBin = MakeRefPtr<RemoteTextureRecycleBin>(true);
     }
     recycleBin = mSharedRecycleBin;
   }
@@ -157,9 +160,27 @@ void RemoteTextureOwnerClient::PushTexture(
   MOZ_ASSERT(IsRegistered(aOwnerId));
 
   UniquePtr<TextureData> textureData =
-      MakeUnique<SharedSurfaceTextureData>(aDesc, aFormat, aSize);
-  RefPtr<TextureHost> textureHost = RemoteTextureMap::CreateRemoteTexture(
-      textureData.get(), TextureFlags::DEFAULT);
+      std::make_unique<SharedSurfaceTextureData>(aDesc, aFormat, aSize);
+
+  RefPtr<layers::TextureHost> textureHost =
+      [&]() -> already_AddRefed<TextureHost> {
+    RefPtr<layers::TextureHost> textureHost = aSharedSurface->GetTextureHost();
+    if (textureHost) {
+      return textureHost.forget();
+    }
+    textureHost = RemoteTextureMap::CreateRemoteTexture(textureData.get(),
+                                                        TextureFlags::DEFAULT);
+    if (textureHost) {
+      if (aDesc.type() == SurfaceDescriptor::TSurfaceDescriptorD3D10 ||
+          aDesc.type() == SurfaceDescriptor::TSurfaceDescriptorMacIOSurface ||
+          aDesc.type() == layers::SurfaceDescriptor::
+                              TSurfaceDescriptorAndroidHardwareBuffer) {
+        aSharedSurface->SetTextureHost(textureHost);
+      }
+    }
+    return textureHost.forget();
+  }();
+
   if (!textureHost) {
     MOZ_ASSERT_UNREACHABLE("unexpected to be called");
     return;
@@ -178,9 +199,27 @@ void RemoteTextureOwnerClient::PushTexture(
   MOZ_ASSERT(IsRegistered(aOwnerId));
 
   UniquePtr<TextureData> textureData =
-      MakeUnique<SharedSurfaceTextureData>(aDesc, aFormat, aSize);
-  RefPtr<TextureHost> textureHost = RemoteTextureMap::CreateRemoteTexture(
-      textureData.get(), TextureFlags::DEFAULT);
+      std::make_unique<SharedSurfaceTextureData>(aDesc, aFormat, aSize);
+
+  RefPtr<layers::TextureHost> textureHost =
+      [&]() -> already_AddRefed<TextureHost> {
+    RefPtr<layers::TextureHost> textureHost = aSharedTexture->GetTextureHost();
+    if (textureHost) {
+      return textureHost.forget();
+    }
+    textureHost = RemoteTextureMap::CreateRemoteTexture(textureData.get(),
+                                                        TextureFlags::DEFAULT);
+    if (textureHost) {
+      if (aDesc.type() == SurfaceDescriptor::TSurfaceDescriptorD3D10 ||
+          aDesc.type() == SurfaceDescriptor::TSurfaceDescriptorMacIOSurface ||
+          aDesc.type() == layers::SurfaceDescriptor::
+                              TSurfaceDescriptorAndroidHardwareBuffer) {
+        aSharedTexture->SetTextureHost(textureHost);
+      }
+    }
+    return textureHost.forget();
+  }();
+
   if (!textureHost) {
     MOZ_ASSERT_UNREACHABLE("unexpected to be called");
     return;
@@ -198,7 +237,8 @@ void RemoteTextureOwnerClient::PushDummyTexture(
   auto flags = TextureFlags::DEALLOCATE_CLIENT | TextureFlags::REMOTE_TEXTURE |
                TextureFlags::DUMMY_TEXTURE;
   auto* rawData = BufferTextureData::Create(
-      gfx::IntSize(1, 1), gfx::SurfaceFormat::B8G8R8A8, gfx::BackendType::SKIA,
+      gfx::IntSize(1, 1), gfx::SurfaceFormat::B8G8R8A8, gfx::ColorSpace2::SRGB,
+      gfx::TransferFunction::SRGB, gfx::BackendType::SKIA,
       LayersBackend::LAYERS_WR, flags, ALLOC_DEFAULT, nullptr);
   if (!rawData) {
     MOZ_ASSERT_UNREACHABLE("unexpected to be called");
@@ -219,12 +259,10 @@ void RemoteTextureOwnerClient::PushDummyTexture(
                                        /* aResourceWrapper */ nullptr);
 }
 
-void RemoteTextureOwnerClient::GetLatestBufferSnapshot(
-    const RemoteTextureOwnerId aOwnerId, const mozilla::ipc::Shmem& aDestShmem,
-    const gfx::IntSize& aSize) {
+webgpu::FrontBufferSnapshot RemoteTextureOwnerClient::GetLatestBufferSnapshot(
+    const RemoteTextureOwnerId aOwnerId) {
   MOZ_ASSERT(IsRegistered(aOwnerId));
-  RemoteTextureMap::Get()->GetLatestBufferSnapshot(aOwnerId, mForPid,
-                                                   aDestShmem, aSize);
+  return RemoteTextureMap::Get()->GetLatestBufferSnapshot(aOwnerId, mForPid);
 }
 
 UniquePtr<TextureData> RemoteTextureOwnerClient::GetRecycledTextureData(
@@ -245,9 +283,10 @@ RemoteTextureOwnerClient::CreateOrRecycleBufferTextureData(
   }
 
   auto flags = TextureFlags::DEALLOCATE_CLIENT | TextureFlags::REMOTE_TEXTURE;
-  auto* data = BufferTextureData::Create(aSize, aFormat, gfx::BackendType::SKIA,
-                                         LayersBackend::LAYERS_WR, flags,
-                                         ALLOC_DEFAULT, nullptr);
+  auto* data = BufferTextureData::Create(
+      aSize, aFormat, gfx::ColorSpace2::SRGB, gfx::TransferFunction::SRGB,
+      gfx::BackendType::SKIA, LayersBackend::LAYERS_WR, flags, ALLOC_DEFAULT,
+      nullptr);
   return UniquePtr<TextureData>(data);
 }
 
@@ -294,14 +333,13 @@ void RemoteTextureMap::Shutdown() {
   }
 }
 
-RemoteTextureMap::RemoteTextureMap() : mMonitor("RemoteTextureMap::mMonitor") {}
-
-RemoteTextureMap::~RemoteTextureMap() = default;
-
 bool RemoteTextureMap::RecycleTexture(
     const RefPtr<RemoteTextureRecycleBin>& aRecycleBin,
     TextureDataHolder& aHolder, bool aExpireOldTextures) {
-  if (!aHolder.mTextureData ||
+  // Keep resources in aHolder when recycling is disabled so callers can
+  // release them on the creating thread.
+  if (!StaticPrefs::gfx_remote_texture_recycle_enabled() ||
+      !aHolder.mTextureData ||
       (aHolder.mTextureHost &&
        aHolder.mTextureHost->GetFlags() & TextureFlags::DUMMY_TEXTURE)) {
     return false;
@@ -341,9 +379,7 @@ bool RemoteTextureMap::RecycleTexture(
     // Recycle texture data
     recycled.mTextureData = std::move(aHolder.mTextureData);
   }
-  if (!StaticPrefs::gfx_remote_texture_recycle_disabled()) {
-    aRecycleBin->mRecycledTextures.push_back(std::move(recycled));
-  }
+  aRecycleBin->mRecycledTextures.push_back(std::move(recycled));
 
   return true;
 }
@@ -374,7 +410,7 @@ void RemoteTextureMap::PushTexture(
       gfxCriticalNoteOnce << "Texture pushed during context lost";
     }
 
-    auto textureData = MakeUnique<TextureDataHolder>(
+    auto textureData = std::make_unique<TextureDataHolder>(
         aTextureId, aTextureHost, std::move(aTextureData),
         std::move(aResourceWrapper));
 
@@ -485,9 +521,8 @@ bool RemoteTextureMap::RemoveTexture(const RemoteTextureId aTextureId,
   return false;
 }
 
-void RemoteTextureMap::GetLatestBufferSnapshot(
-    const RemoteTextureOwnerId aOwnerId, const base::ProcessId aForPid,
-    const mozilla::ipc::Shmem& aDestShmem, const gfx::IntSize& aSize) {
+webgpu::FrontBufferSnapshot RemoteTextureMap::GetLatestBufferSnapshot(
+    const RemoteTextureOwnerId aOwnerId, const base::ProcessId aForPid) {
   // The compositable ref of remote texture should be updated in mMonitor lock.
   CompositableTextureHostRef textureHostRef;
   RefPtr<TextureHost> releasingTexture;  // Release outside the monitor
@@ -498,27 +533,23 @@ void RemoteTextureMap::GetLatestBufferSnapshot(
     auto* owner = GetTextureOwner(lock, aOwnerId, aForPid);
     if (!owner) {
       MOZ_ASSERT_UNREACHABLE("unexpected to be called");
-      return;
+      return {};
     }
 
     // Get latest TextureHost of remote Texture.
     if (owner->mWaitingTextureDataHolders.empty() &&
         owner->mUsingTextureDataHolders.empty()) {
-      return;
+      return {};
     }
     const auto* holder = !owner->mWaitingTextureDataHolders.empty()
                              ? owner->mWaitingTextureDataHolders.back().get()
                              : owner->mUsingTextureDataHolders.back().get();
     TextureHost* textureHost = holder->mTextureHost;
 
-    if (textureHost->GetSize() != aSize) {
-      MOZ_ASSERT_UNREACHABLE("unexpected to be called");
-      return;
-    }
     if (textureHost->GetFormat() != gfx::SurfaceFormat::R8G8B8A8 &&
         textureHost->GetFormat() != gfx::SurfaceFormat::B8G8R8A8) {
       MOZ_ASSERT_UNREACHABLE("unexpected to be called");
-      return;
+      return {};
     }
     if (holder->mResourceWrapper && holder->mResourceWrapper->mSharedTexture) {
       // Increment compositable ref to prevent that TextureDataHolder is removed
@@ -531,25 +562,43 @@ void RemoteTextureMap::GetLatestBufferSnapshot(
       textureHostRef = textureHost;
     } else {
       MOZ_ASSERT_UNREACHABLE("unexpected to be called");
-      return;
+      return {};
     }
   }
 
   if (!textureHostRef) {
-    return;
+    return {};
   }
 
-  if (sharedTexture) {
-    sharedTexture->GetSnapshot(aDestShmem, aSize);
-  } else if (auto* bufferTextureHost = textureHostRef->AsBufferTextureHost()) {
-    uint32_t stride = ImageDataSerializer::ComputeRGBStride(
-        bufferTextureHost->GetFormat(), aSize.width);
-    uint32_t bufferSize = stride * aSize.height;
-    uint8_t* dst = aDestShmem.get<uint8_t>();
-    uint8_t* src = bufferTextureHost->GetBuffer();
+  webgpu::FrontBufferSnapshot snapshot;
 
-    MOZ_ASSERT(bufferSize <= aDestShmem.Size<uint8_t>());
-    memcpy(dst, src, bufferSize);
+  if (sharedTexture) {
+    snapshot = sharedTexture->GetSnapshot();
+  } else if (auto* bufferTextureHost = textureHostRef->AsBufferTextureHost()) {
+    const auto src_size = bufferTextureHost->GetSize();
+
+    const size_t bytesPerRow = static_cast<size_t>(src_size.width) * 4;
+    auto handle =
+        ipc::shared_memory::Create(bytesPerRow * size_t(src_size.height));
+    auto mapping = handle.Map();
+    if (handle && mapping) {
+      uint8_t* src = bufferTextureHost->GetBuffer();
+      uint8_t* dst = mapping.DataAs<uint8_t>();
+
+      const Maybe<int32_t> maybe_src_stride = ImageDataSerializer::GetRGBStride(
+          bufferTextureHost->GetBufferDescriptor());
+      MOZ_RELEASE_ASSERT(maybe_src_stride.isSome());
+      const size_t src_stride = static_cast<size_t>(maybe_src_stride.value());
+      MOZ_RELEASE_ASSERT(src_stride >= bytesPerRow);
+
+      for (int y = 0; y < src_size.height; y++) {
+        memcpy(dst, src, bytesPerRow);
+        src += src_stride;
+        dst += bytesPerRow;
+      }
+      snapshot = {std::move(handle), uint32_t(src_size.width),
+                  uint32_t(src_size.height), bytesPerRow};
+    }
   }
 
   {
@@ -559,6 +608,7 @@ void RemoteTextureMap::GetLatestBufferSnapshot(
     releasingTexture = textureHostRef;
     textureHostRef = nullptr;
   }
+  return snapshot;
 }
 
 void RemoteTextureMap::RegisterTextureOwner(
@@ -572,11 +622,11 @@ void RemoteTextureMap::RegisterTextureOwner(
     MOZ_ASSERT_UNREACHABLE("unexpected to be called");
     return;
   }
-  auto owner = MakeUnique<TextureOwner>();
+  auto owner = std::make_unique<TextureOwner>();
   if (aRecycleBin) {
     owner->mRecycleBin = aRecycleBin;
   } else {
-    owner->mRecycleBin = new RemoteTextureRecycleBin(false);
+    owner->mRecycleBin = MakeRefPtr<RemoteTextureRecycleBin>(false);
   }
 
   auto itWaiting = mWaitingTextureOwners.find(key);
@@ -587,6 +637,11 @@ void RemoteTextureMap::RegisterTextureOwner(
   }
 
   mTextureOwners.emplace(key, std::move(owner));
+
+  auto itConsumers = mTextureOwnerConsumers.find(key);
+  if (itConsumers != mTextureOwnerConsumers.end()) {
+    itConsumers->second.mWasRegistered = true;
+  }
 }
 
 void RemoteTextureMap::KeepTextureDataAliveForTextureHostIfNecessary(
@@ -597,6 +652,11 @@ void RemoteTextureMap::KeepTextureDataAliveForTextureHostIfNecessary(
     // SharedResourceWrapper/TextureData alive while the TextureHost is alive.
     if (holder->mTextureHost &&
         holder->mTextureHost->NumCompositableRefs() > 0) {
+      // Clear TextureHost before calling TextureHost::SetDestroyedCallback().
+      if (holder->mResourceWrapper) {
+        holder->mResourceWrapper->ClearTextureHost();
+      }
+
       RefPtr<nsISerialEventTarget> eventTarget = GetCurrentSerialEventTarget();
       RefPtr<Runnable> runnable = NS_NewRunnableFunction(
           "RemoteTextureMap::UnregisterTextureOwner::Runnable",
@@ -634,12 +694,13 @@ RemoteTextureMap::UnregisterTextureOwner(
   // unregistering.
   if (owner->mWaitForTxn) {
     owner->mDeferUnregister = GetCurrentSerialEventTarget();
-    // If another thread is waiting on this owner to produce textures,
-    // it must be notified that owner is going away.
-    if (!owner->mLatestTextureHost &&
-        owner->mWaitingTextureDataHolders.empty()) {
-      aProofOfLock.Notify();
-    }
+    // Anything waiting on this owner to produce textures must be notified
+    // that the owner is going away.
+    aProofOfLock.Notify();
+    // No more textures will be pushed, so anything waiting for one should
+    // check again.
+    GetAllRenderingReadyCallbacks(aProofOfLock, owner,
+                                  aRenderingReadyCallbacks);
     return nullptr;
   }
 
@@ -693,15 +754,12 @@ void RemoteTextureMap::UnregisterTextureOwner(
 
     releasingOwner = UnregisterTextureOwner(
         lock, aOwnerId, aForPid, releasingTextures, renderingReadyCallbacks);
-    if (!releasingOwner) {
-      return;
+    if (releasingOwner) {
+      mMonitor.Notify();
     }
-
-    mMonitor.Notify();
   }
 
-  const auto info =
-      RemoteTextureInfo(RemoteTextureId{0}, RemoteTextureOwnerId{0}, 0);
+  const auto info = RemoteTextureInfo(RemoteTextureId{0}, aOwnerId, aForPid);
   for (auto& callback : renderingReadyCallbacks) {
     callback(info);
   }
@@ -715,6 +773,7 @@ void RemoteTextureMap::UnregisterTextureOwners(
       releasingTextures;  // Release outside the monitor
   std::vector<std::function<void(const RemoteTextureInfo&)>>
       renderingReadyCallbacks;  // Call outside the monitor
+  std::vector<RemoteTextureInfo> renderingReadyInfos;
   {
     MonitorAutoLock lock(mMonitor);
 
@@ -723,19 +782,41 @@ void RemoteTextureMap::UnregisterTextureOwners(
               lock, id, aForPid, releasingTextures, renderingReadyCallbacks)) {
         releasingOwners.push_back(std::move(releasingOwner));
       }
+      while (renderingReadyInfos.size() < renderingReadyCallbacks.size()) {
+        renderingReadyInfos.emplace_back(RemoteTextureId{0}, id, aForPid);
+      }
     }
 
-    if (releasingOwners.empty()) {
-      return;
+    if (!releasingOwners.empty()) {
+      mMonitor.Notify();
     }
-
-    mMonitor.Notify();
   }
 
-  const auto info =
-      RemoteTextureInfo(RemoteTextureId{0}, RemoteTextureOwnerId{0}, 0);
-  for (auto& callback : renderingReadyCallbacks) {
-    callback(info);
+  for (size_t i = 0; i < renderingReadyCallbacks.size(); ++i) {
+    renderingReadyCallbacks[i](renderingReadyInfos[i]);
+  }
+}
+
+void RemoteTextureMap::ClearDestroyedProcess(const base::ProcessId aForPid) {
+  std::vector<UniquePtr<WaitingTextureOwner>>
+      releasingWaitingOwners;  // Release outside the monitor
+  {
+    MonitorAutoLock lock(mMonitor);
+
+    for (auto it = mWaitingTextureOwners.lower_bound(
+             std::pair(aForPid, RemoteTextureOwnerId{0}));
+         it != mWaitingTextureOwners.end() && it->first.first == aForPid;) {
+      releasingWaitingOwners.push_back(std::move(it->second));
+      it = mWaitingTextureOwners.erase(it);
+    }
+
+    // The pid may be reused by a new process, whose owners must not be
+    // mistaken for these.
+    for (auto it = mTextureOwnerConsumers.lower_bound(
+             std::pair(aForPid, RemoteTextureOwnerId{0}));
+         it != mTextureOwnerConsumers.end() && it->first.first == aForPid;) {
+      it = mTextureOwnerConsumers.erase(it);
+    }
   }
 }
 
@@ -747,12 +828,17 @@ RemoteTextureMap::RegisterTxnScheduler(base::ProcessId aForPid,
   const auto key = std::pair(aForPid, aType);
   auto it = mTxnSchedulers.find(key);
   if (it != mTxnSchedulers.end()) {
-    return do_AddRef(it->second);
+    RefPtr<RemoteTextureTxnScheduler> scheduler(it->second);
+    if (scheduler) {
+      return scheduler.forget();
+    }
+    mTxnSchedulers.erase(it);
   }
 
   RefPtr<RemoteTextureTxnScheduler> scheduler(
       new RemoteTextureTxnScheduler(aForPid, aType));
-  mTxnSchedulers.emplace(key, scheduler.get());
+  mTxnSchedulers.emplace(
+      key, ThreadSafeWeakPtr<RemoteTextureTxnScheduler>(scheduler));
   return scheduler.forget();
 }
 
@@ -842,25 +928,44 @@ void RemoteTextureMap::ClearRecycledTextures(
 
 void RemoteTextureMap::NotifyContextLost(
     const RemoteTextureOwnerIdSet& aOwnerIds, const base::ProcessId aForPid) {
-  MonitorAutoLock lock(mMonitor);
+  std::vector<
+      std::pair<RemoteTextureInfo,
+                std::vector<std::function<void(const RemoteTextureInfo&)>>>>
+      renderingReadyCallbacks;  // Call outside the monitor
+  {
+    MonitorAutoLock lock(mMonitor);
 
-  bool changed = false;
-  for (const auto& id : aOwnerIds) {
-    const auto key = std::pair(aForPid, id);
-    auto it = mTextureOwners.find(key);
-    if (it == mTextureOwners.end()) {
-      MOZ_ASSERT_UNREACHABLE("unexpected to be called");
-      continue;
+    bool changed = false;
+    for (const auto& id : aOwnerIds) {
+      const auto key = std::pair(aForPid, id);
+      auto it = mTextureOwners.find(key);
+      if (it == mTextureOwners.end()) {
+        MOZ_ASSERT_UNREACHABLE("unexpected to be called");
+        continue;
+      }
+      auto& owner = it->second;
+      if (!owner->mIsContextLost) {
+        owner->mIsContextLost = true;
+        changed = true;
+
+        // No more textures are expected, so anything waiting for one should
+        // check again rather than wait for a push that may never come.
+        auto& entry = renderingReadyCallbacks.emplace_back(
+            RemoteTextureInfo(owner->mLatestPushedTextureId, id, aForPid),
+            std::vector<std::function<void(const RemoteTextureInfo&)>>());
+        GetAllRenderingReadyCallbacks(lock, owner.get(), entry.second);
+      }
     }
-    auto& owner = it->second;
-    if (!owner->mIsContextLost) {
-      owner->mIsContextLost = true;
-      changed = true;
+
+    if (changed) {
+      mMonitor.Notify();
     }
   }
 
-  if (changed) {
-    mMonitor.Notify();
+  for (auto& [info, callbacks] : renderingReadyCallbacks) {
+    for (auto& callback : callbacks) {
+      callback(info);
+    }
   }
 }
 
@@ -1004,6 +1109,10 @@ bool RemoteTextureMap::WaitForRemoteTextureOwner(
         // If the context was lost, no further updates are expected.
         return false;
       }
+      if (IsTextureOwnerGone(lock, ownerId, forPid)) {
+        // The owner has already gone away, so it will never be pushed to.
+        return false;
+      }
       CVStatus status = mMonitor.Wait(timeout);
       if (status == CVStatus::Timeout) {
         return false;
@@ -1063,7 +1172,7 @@ void RemoteTextureMap::GetRemoteTexture(
       if (it != mRemoteTextureHostWrapperHolders.end() &&
           !it->second->mRemoteTextureHost) {
         it->second->mRemoteTextureHost = owner->mLatestTextureHost;
-      } else {
+      } else if (it != mRemoteTextureHostWrapperHolders.end()) {
         MOZ_ASSERT(it->second->mRemoteTextureHost == owner->mLatestTextureHost);
       }
     }
@@ -1101,35 +1210,41 @@ bool RemoteTextureMap::WaitForTxn(const RemoteTextureOwnerId aOwnerId,
                                   const base::ProcessId aForPid,
                                   RemoteTextureTxnType aTxnType,
                                   RemoteTextureTxnId aTxnId) {
+  // Release the scheduler after unlocking: its destructor locks mMonitor.
+  RefPtr<RemoteTextureTxnScheduler> scheduler;
   MonitorAutoLock lock(mMonitor);
-  if (auto* owner = GetTextureOwner(lock, aOwnerId, aForPid)) {
-    if (owner->mDeferUnregister) {
-      MOZ_ASSERT_UNREACHABLE(
-          "Texture owner must wait for txn before unregistering.");
-      return false;
-    }
-    if (owner->mWaitForTxn) {
-      MOZ_ASSERT_UNREACHABLE("Texture owner already waiting for txn.");
-      return false;
-    }
-    const auto key = std::pair(aForPid, aTxnType);
-    auto it = mTxnSchedulers.find(key);
-    if (it == mTxnSchedulers.end()) {
-      // During shutdown, different toplevel protocols may go away in
-      // disadvantageous orders, causing us to sometimes be processing
-      // waits even though the source of transactions upon which the
-      // wait depends shut down. This is generally harmless to ignore,
-      // as it means no further transactions will be generated of that
-      // type and all such transactions have been processed before it
-      // unregistered.
-      NS_WARNING("Could not find scheduler for txn type.");
-      return false;
-    }
-    if (it->second->WaitForTxn(lock, aOwnerId, aTxnId)) {
-      owner->mWaitForTxn = true;
-    }
-    return true;
+  auto* owner = GetTextureOwner(lock, aOwnerId, aForPid);
+  if (!owner) {
+    return false;
   }
+  if (owner->mDeferUnregister) {
+    MOZ_ASSERT_UNREACHABLE(
+        "Texture owner must wait for txn before unregistering.");
+    return false;
+  }
+  if (owner->mWaitForTxn) {
+    MOZ_ASSERT_UNREACHABLE("Texture owner already waiting for txn.");
+    return false;
+  }
+  const auto key = std::pair(aForPid, aTxnType);
+  auto it = mTxnSchedulers.find(key);
+  if (it != mTxnSchedulers.end()) {
+    scheduler = RefPtr<RemoteTextureTxnScheduler>(it->second);
+    if (scheduler) {
+      if (scheduler->WaitForTxn(lock, aOwnerId, aTxnId)) {
+        owner->mWaitForTxn = true;
+      }
+      return true;
+    }
+  }
+  // During shutdown, different toplevel protocols may go away in
+  // disadvantageous orders, causing us to sometimes be processing
+  // waits even though the source of transactions upon which the
+  // wait depends shut down. This is generally harmless to ignore,
+  // as it means no further transactions will be generated of that
+  // type and all such transactions have been processed before it
+  // unregistered.
+  NS_WARNING("Could not find scheduler for txn type.");
   return false;
 }
 
@@ -1161,9 +1276,16 @@ RefPtr<TextureHost> RemoteTextureMap::GetOrCreateRemoteTextureHostWrapper(
 
   auto wrapper = RemoteTextureHostWrapper::Create(aTextureId, aOwnerId, aForPid,
                                                   aSize, aFlags);
-  auto wrapperHolder = MakeUnique<RemoteTextureHostWrapperHolder>(wrapper);
+  auto wrapperHolder =
+      std::make_unique<RemoteTextureHostWrapperHolder>(wrapper);
 
   mRemoteTextureHostWrapperHolders.emplace(key, std::move(wrapperHolder));
+
+  auto& consumers = mTextureOwnerConsumers[std::pair(aForPid, aOwnerId)];
+  ++consumers.mWrapperCount;
+  if (GetTextureOwner(lock, aOwnerId, aForPid)) {
+    consumers.mWasRegistered = true;
+  }
 
   return wrapper;
 }
@@ -1190,25 +1312,40 @@ void RemoteTextureMap::UnregisterRemoteTextureHostWrapper(
     }
 
     mRemoteTextureHostWrapperHolders.erase(it);
+
+    auto itConsumers =
+        mTextureOwnerConsumers.find(std::pair(aForPid, aOwnerId));
+    if (itConsumers != mTextureOwnerConsumers.end() &&
+        --itConsumers->second.mWrapperCount == 0) {
+      mTextureOwnerConsumers.erase(itConsumers);
+    }
+
     mMonitor.Notify();
   }
 }
 
 bool RemoteTextureMap::CheckRemoteTextureReady(
-    const RemoteTextureInfo& aInfo,
+    const RemoteTextureInfo& aInfo, const void* aRequester,
     std::function<void(const RemoteTextureInfo&)>&& aCallback) {
   MOZ_ASSERT(CompositorThreadHolder::IsInCompositorThread());
 
   MonitorAutoLock lock(mMonitor);
 
+  if (!mRemoteTextureHostWrapperHolders.count(
+          std::pair(aInfo.mForPid, aInfo.mTextureId))) {
+    // Nothing can use the remote texture any more.
+    return true;
+  }
+
   auto* owner = GetTextureOwner(lock, aInfo.mOwnerId, aInfo.mForPid);
-  if (aInfo.mWaitForRemoteTextureOwner && !owner) {
+  if (aInfo.mWaitForRemoteTextureOwner && !owner &&
+      !IsTextureOwnerGone(lock, aInfo.mOwnerId, aInfo.mForPid)) {
     // Remote texture owner is not registered yet. Waiting for remote texture
     // owner
 
     const auto key = std::pair(aInfo.mForPid, aInfo.mOwnerId);
     if (!mWaitingTextureOwners[key]) {
-      auto waitingOwner = MakeUnique<WaitingTextureOwner>();
+      auto waitingOwner = std::make_unique<WaitingTextureOwner>();
       mWaitingTextureOwners[key] = std::move(waitingOwner);
     }
 
@@ -1216,25 +1353,17 @@ bool RemoteTextureMap::CheckRemoteTextureReady(
 
     WaitingTextureOwner* waitingOwner = mWaitingTextureOwners[key].get();
 
-    auto callbackHolder = MakeUnique<RenderingReadyCallbackHolder>(
-        aInfo.mTextureId, std::move(aCallback));
+    auto callbackHolder = std::make_unique<RenderingReadyCallbackHolder>(
+        aInfo.mTextureId, aRequester, std::move(aCallback));
     waitingOwner->mRenderingReadyCallbackHolders.push_back(
         std::move(callbackHolder));
 
     return false;
   }
 
-  if (!owner || owner->mIsContextLost) {
-    // Owner is already removed or context lost. No need to wait texture ready.
-    return true;
-  }
-
-  const auto key = std::pair(aInfo.mForPid, aInfo.mTextureId);
-  auto it = mRemoteTextureHostWrapperHolders.find(key);
-  if (it == mRemoteTextureHostWrapperHolders.end()) {
-    MOZ_ASSERT_UNREACHABLE("unexpected to be called");
-    gfxCriticalNoteOnce << "Remote texture does not exist id:"
-                        << uint64_t(aInfo.mTextureId);
+  if (!owner || owner->mIsContextLost || owner->mDeferUnregister) {
+    // Owner is already removed, context lost, or going away. No need to wait
+    // texture ready.
     return true;
   }
 
@@ -1242,8 +1371,8 @@ bool RemoteTextureMap::CheckRemoteTextureReady(
     return true;
   }
 
-  auto callbackHolder = MakeUnique<RenderingReadyCallbackHolder>(
-      aInfo.mTextureId, std::move(aCallback));
+  auto callbackHolder = std::make_unique<RenderingReadyCallbackHolder>(
+      aInfo.mTextureId, aRequester, std::move(aCallback));
   owner->mRenderingReadyCallbackHolders.push_back(std::move(callbackHolder));
 
   return false;
@@ -1263,6 +1392,13 @@ bool RemoteTextureMap::WaitRemoteTextureReady(const RemoteTextureInfo& aInfo) {
                       owner->mWaitingTextureDataHolders.empty())) {
       if (owner && (owner->mIsContextLost || owner->mDeferUnregister)) {
         // If the context was lost, no further updates are expected.
+        return false;
+      }
+      if (IsTextureOwnerGone(lock, aInfo.mOwnerId, aInfo.mForPid) ||
+          !mRemoteTextureHostWrapperHolders.count(
+              std::pair(aInfo.mForPid, aInfo.mTextureId))) {
+        // The owner has already gone away, so it will never be pushed to, or
+        // nothing can use the remote texture any more.
         return false;
       }
       CVStatus status = mMonitor.Wait(timeout);
@@ -1290,6 +1426,10 @@ bool RemoteTextureMap::WaitRemoteTextureReady(const RemoteTextureInfo& aInfo) {
   const TimeDuration timeout = TimeDuration::FromMilliseconds(1000);
 
   while (owner->mLatestPushedTextureId < aInfo.mTextureId) {
+    if (owner->mDeferUnregister) {
+      // The owner is going away, so no more textures will be pushed.
+      return false;
+    }
     CVStatus status = mMonitor.Wait(timeout);
     if (status == CVStatus::Timeout) {
       MOZ_ASSERT_UNREACHABLE("unexpected to be called");
@@ -1304,7 +1444,7 @@ bool RemoteTextureMap::WaitRemoteTextureReady(const RemoteTextureInfo& aInfo) {
       return false;
     }
 
-    auto* owner = GetTextureOwner(lock, aInfo.mOwnerId, aInfo.mForPid);
+    owner = GetTextureOwner(lock, aInfo.mOwnerId, aInfo.mForPid);
     // When owner is alreay unregistered, remote texture will not be pushed.
     if (!owner || owner->mIsContextLost) {
       // This could happen with IPC abnormal shutdown
@@ -1315,25 +1455,49 @@ bool RemoteTextureMap::WaitRemoteTextureReady(const RemoteTextureInfo& aInfo) {
   return true;
 }
 
-void RemoteTextureMap::SuppressRemoteTextureReadyCheck(
-    const RemoteTextureInfo& aInfo) {
+void RemoteTextureMap::CancelRemoteTextureReadyCheck(
+    const RemoteTextureInfo& aInfo, const void* aRequester) {
   MOZ_ASSERT(CompositorThreadHolder::IsInCompositorThread());
-  MonitorAutoLock lock(mMonitor);
 
-  // Clear if WaitingTextureOwner exists.
-  auto itWaiting =
-      mWaitingTextureOwners.find(std::pair(aInfo.mForPid, aInfo.mOwnerId));
-  if (itWaiting != mWaitingTextureOwners.end()) {
-    mWaitingTextureOwners.erase(itWaiting);
+  std::vector<UniquePtr<RenderingReadyCallbackHolder>> cancelled;
+  auto cancel =
+      [&](std::deque<UniquePtr<RenderingReadyCallbackHolder>>& aHolders) {
+        for (auto it = aHolders.begin(); it != aHolders.end();) {
+          if ((*it)->mRequester == aRequester) {
+            cancelled.push_back(std::move(*it));
+            it = aHolders.erase(it);
+          } else {
+            ++it;
+          }
+        }
+      };
+
+  {
+    MonitorAutoLock lock(mMonitor);
+
+    const auto key = std::pair(aInfo.mForPid, aInfo.mOwnerId);
+    auto itWaiting = mWaitingTextureOwners.find(key);
+    if (itWaiting != mWaitingTextureOwners.end()) {
+      cancel(itWaiting->second->mRenderingReadyCallbackHolders);
+      if (itWaiting->second->mRenderingReadyCallbackHolders.empty()) {
+        mWaitingTextureOwners.erase(itWaiting);
+      }
+    }
+
+    if (auto* owner = GetTextureOwner(lock, aInfo.mOwnerId, aInfo.mForPid)) {
+      cancel(owner->mRenderingReadyCallbackHolders);
+    }
   }
 
-  const auto key = std::pair(aInfo.mForPid, aInfo.mTextureId);
-  auto it = mRemoteTextureHostWrapperHolders.find(key);
-  if (it == mRemoteTextureHostWrapperHolders.end()) {
-    MOZ_ASSERT_UNREACHABLE("unexpected to be called");
+  if (cancelled.empty()) {
     return;
   }
-  it->second->mReadyCheckSuppressed = true;
+
+  // The callbacks may hold the last reference to aRequester, so release them
+  // after it is done with this call.
+  GetCurrentSerialEventTarget()->Dispatch(
+      NS_NewRunnableFunction("RemoteTextureMap::CancelRemoteTextureReadyCheck",
+                             [cancelled = std::move(cancelled)]() {}));
 }
 
 UniquePtr<TextureData> RemoteTextureMap::GetRecycledTextureData(
@@ -1415,6 +1579,16 @@ RemoteTextureMap::TextureOwner* RemoteTextureMap::GetTextureOwner(
   return it->second.get();
 }
 
+bool RemoteTextureMap::IsTextureOwnerGone(const MonitorAutoLock& aProofOfLock,
+                                          const RemoteTextureOwnerId aOwnerId,
+                                          const base::ProcessId aForPid) {
+  if (GetTextureOwner(aProofOfLock, aOwnerId, aForPid)) {
+    return false;
+  }
+  auto it = mTextureOwnerConsumers.find(std::pair(aForPid, aOwnerId));
+  return it != mTextureOwnerConsumers.end() && it->second.mWasRegistered;
+}
+
 RemoteTextureMap::TextureDataHolder::TextureDataHolder(
     const RemoteTextureId aTextureId, RefPtr<TextureHost> aTextureHost,
     UniquePtr<TextureData>&& aTextureData,
@@ -1425,9 +1599,11 @@ RemoteTextureMap::TextureDataHolder::TextureDataHolder(
       mResourceWrapper(std::move(aResourceWrapper)) {}
 
 RemoteTextureMap::RenderingReadyCallbackHolder::RenderingReadyCallbackHolder(
-    const RemoteTextureId aTextureId,
+    const RemoteTextureId aTextureId, const void* aRequester,
     std::function<void(const RemoteTextureInfo&)>&& aCallback)
-    : mTextureId(aTextureId), mCallback(aCallback) {}
+    : mTextureId(aTextureId),
+      mRequester(aRequester),
+      mCallback(std::move(aCallback)) {}
 
 RemoteTextureMap::RemoteTextureHostWrapperHolder::
     RemoteTextureHostWrapperHolder(

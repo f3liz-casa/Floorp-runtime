@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 2; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim:set ts=2 sw=2 sts=2 et cindent: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -10,6 +8,8 @@
 #include "AudioChannelAgent.h"
 #include "AudioChannelService.h"
 #include "AudioNode.h"
+#include "mozilla/StateMirroring.h"
+#include "mozilla/StateWatching.h"
 #include "mozilla/TimeStamp.h"
 
 namespace mozilla::dom {
@@ -18,13 +18,13 @@ class AudioContext;
 class WakeLock;
 
 class AudioDestinationNode final : public AudioNode,
-                                   public nsIAudioChannelAgentCallback,
-                                   public MainThreadMediaTrackListener {
+                                   public nsIAudioChannelAgentCallback {
  public:
   // This node type knows what MediaTrackGraph to use based on
   // whether it's in offline mode.
   AudioDestinationNode(AudioContext* aContext, bool aIsOffline,
-                       uint32_t aNumberOfChannels, uint32_t aLength);
+                       bool aAllowedToStart, uint32_t aNumberOfChannels,
+                       uint32_t aLength);
 
   void DestroyMediaTrack() override;
 
@@ -56,7 +56,12 @@ class AudioDestinationNode final : public AudioNode,
 
   void OfflineShutdown();
 
-  void NotifyMainThreadTrackEnded() override;
+  void OnTrackEnded();
+
+  // The main thread's view of how much data the destination track has
+  // processed.
+  TrackTime CurrentTime() const { return mTrackCurrentTime; }
+
   void FireOfflineCompletionEvent();
 
   const char* NodeType() const override { return "AudioDestinationNode"; }
@@ -84,6 +89,13 @@ class AudioDestinationNode final : public AudioNode,
   void CreateAndStartAudioChannelAgent();
   void DestroyAudioChannelAgentIfExists();
   RefPtr<AudioChannelAgent> mAudioChannelAgent;
+
+  // Registers the AudioContext as an uncontrollable receiver with the
+  // media-control infrastructure, reports audibility, and reacts to media
+  // control keys (e.g. Stop on audio focus loss).
+  class MediaSharedKeysListener;
+  // Started in Init() and stopped in Close().
+  RefPtr<MediaSharedKeysListener> mSharedKeysListener;
 
   // These members are related to audio capturing. We would start capturing
   // audio if we're starting capturing audio from whole window, and MUST stop
@@ -121,6 +133,9 @@ class AudioDestinationNode final : public AudioNode,
   RefPtr<Promise> mOfflineRenderingPromise;
 
   bool mIsOffline;
+  WatchManager<AudioDestinationNode> mWatchManager;
+  Mirror<bool> mTrackEnded;
+  Mirror<TrackTime> mTrackCurrentTime;
 };
 
 }  // namespace mozilla::dom

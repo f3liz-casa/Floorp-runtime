@@ -1,6 +1,4 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*-
- * vim: set ts=8 sts=2 et sw=2 tw=80:
- * This Source Code Form is subject to the terms of the Mozilla Public
+/* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
@@ -19,7 +17,6 @@
 #include "js/ValueArray.h"
 #include "vm/BigIntType.h"
 #include "vm/Compartment.h"
-#include "vm/HelperThreadState.h"
 #include "vm/JSContext.h"
 
 using namespace js;
@@ -30,15 +27,13 @@ using mozilla::LinkedList;
 using JS::AutoGCRooter;
 using JS::SliceBudget;
 
-using RootRange = RootedValueMap::Range;
 using RootEntry = RootedValueMap::Entry;
-using RootEnum = RootedValueMap::Enum;
 
 template <typename Base, typename T>
 inline void TypedRootedGCThingBase<Base, T>::trace(JSTracer* trc,
                                                    const char* name) {
   auto* self = this->template derived<T>();
-  TraceNullableRoot(trc, self->address(), name);
+  TraceRoot(trc, self->address(), name);
 }
 
 template <typename T>
@@ -102,26 +97,26 @@ static inline void TracePersistentRootedTraceableList(
   }
 }
 
-void JSRuntime::tracePersistentRoots(JSTracer* trc) {
-#define TRACE_ROOTS(name, type, _, _1)                                       \
-  TracePersistentRootedList<type*>(trc, heapRoots.ref()[JS::RootKind::name], \
+void GCRuntime::tracePersistentRoots(JSTracer* trc) {
+#define TRACE_ROOTS(name, type, _, _1)                                         \
+  TracePersistentRootedList<type*>(trc, persistentRoots()[JS::RootKind::name], \
                                    "persistent-" #name);
   JS_FOR_EACH_TRACEKIND(TRACE_ROOTS)
 #undef TRACE_ROOTS
-  TracePersistentRootedList<jsid>(trc, heapRoots.ref()[JS::RootKind::Id],
+  TracePersistentRootedList<jsid>(trc, persistentRoots()[JS::RootKind::Id],
                                   "persistent-id");
-  TracePersistentRootedList<Value>(trc, heapRoots.ref()[JS::RootKind::Value],
+  TracePersistentRootedList<Value>(trc, persistentRoots()[JS::RootKind::Value],
                                    "persistent-value");
 
   // RootedTraceable uses virtual dispatch.
   JS::AutoSuppressGCAnalysis nogc;
 
   TracePersistentRootedTraceableList(
-      trc, heapRoots.ref()[JS::RootKind::Traceable], "persistent-traceable");
+      trc, persistentRoots()[JS::RootKind::Traceable], "persistent-traceable");
 }
 
 static void TracePersistentRooted(JSRuntime* rt, JSTracer* trc) {
-  rt->tracePersistentRoots(trc);
+  rt->gc.tracePersistentRoots(trc);
 }
 
 template <typename T>
@@ -132,13 +127,13 @@ static void FinishPersistentRootedChain(
   }
 }
 
-void JSRuntime::finishPersistentRoots() {
+void GCRuntime::finishPersistentRoots() {
 #define FINISH_ROOT_LIST(name, type, _, _1) \
-  FinishPersistentRootedChain<type*>(heapRoots.ref()[JS::RootKind::name]);
+  FinishPersistentRootedChain<type*>(persistentRoots()[JS::RootKind::name]);
   JS_FOR_EACH_TRACEKIND(FINISH_ROOT_LIST)
 #undef FINISH_ROOT_LIST
-  FinishPersistentRootedChain<jsid>(heapRoots.ref()[JS::RootKind::Id]);
-  FinishPersistentRootedChain<Value>(heapRoots.ref()[JS::RootKind::Value]);
+  FinishPersistentRootedChain<jsid>(persistentRoots()[JS::RootKind::Id]);
+  FinishPersistentRootedChain<Value>(persistentRoots()[JS::RootKind::Value]);
 
   // Note that we do not finalize the Traceable list as we do not know how to
   // safely clear members. We instead assert that none escape the RootLists.
@@ -236,11 +231,34 @@ void js::gc::GCRuntime::traceRuntimeForMajorGC(JSTracer* trc,
     // Trace incoming cross compartment edges from uncollected compartments,
     // skipping gray edges which are traced later.
     gcstats::AutoPhase ap(stats(), gcstats::PhaseKind::MARK_CCWS);
-    Compartment::traceIncomingCrossCompartmentEdgesForZoneGC(
-        trc, Compartment::NonGrayEdges);
+    traceIncomingCrossCompartmentEdgesForZoneGC(trc, NonGrayEdges);
   }
 
   traceRuntimeCommon(trc, MarkRuntime);
+}
+
+void js::gc::GCRuntime::traceIncomingCrossCompartmentEdgesForZoneGC(
+    JSTracer* trc, gc::EdgeSelector whichEdges) {
+  MOZ_ASSERT(JS::RuntimeHeapIsMajorCollecting());
+
+  for (ZonesIter zone(trc->runtime(), SkipAtoms); !zone.done(); zone.next()) {
+    if (zone->isCollectingFromAnyThread()) {
+      continue;
+    }
+
+    for (CompartmentsInZoneIter c(zone); !c.done(); c.next()) {
+      c->traceWrapperTargetsInCollectedZones(trc, whichEdges);
+    }
+
+    if (atomsZone()->isGCMarking()) {
+      zone->traceIncomingSymbolEdgesForZoneGC(trc, whichEdges);
+    }
+  }
+
+  // Currently we trace all debugger edges as black.
+  if (whichEdges != gc::GrayEdges) {
+    DebugAPI::traceCrossCompartmentEdges(trc);
+  }
 }
 
 void js::gc::GCRuntime::traceRuntimeForMinorGC(JSTracer* trc,
@@ -300,8 +318,10 @@ void js::gc::GCRuntime::traceRuntimeCommon(JSTracer* trc,
     JSContext* cx = rt->mainContextFromOwnThread();
 
     // Trace active interpreter and JIT stack roots.
-    TraceInterpreterActivations(cx, trc);
-    jit::TraceJitActivations(cx, trc);
+    TraceActivations(cx, trc);
+#ifdef ENABLE_WASM_JSPI
+    jit::TraceWasmSuspendedContStacks(cx, trc);
+#endif
 
     // Trace legacy C stack roots.
     cx->traceAllGCRooters(trc);
@@ -309,8 +329,8 @@ void js::gc::GCRuntime::traceRuntimeCommon(JSTracer* trc,
     // Trace C stack roots.
     TraceExactStackRoots(cx, trc);
 
-    for (RootRange r = rootsHash.ref().all(); !r.empty(); r.popFront()) {
-      const RootEntry& entry = r.front();
+    for (auto iter = rootsHash.ref().iter(); !iter.done(); iter.next()) {
+      const RootEntry& entry = iter.get();
       TraceRoot(trc, entry.key(), entry.value());
     }
   }
@@ -336,19 +356,20 @@ void js::gc::GCRuntime::traceRuntimeCommon(JSTracer* trc,
     // Trace the self-hosting stencil. The contents of this are always tenured.
     rt->traceSelfHostingStencil(trc);
 
+    // Trace JitCode kept alive by BaselineFrames with pending returns into
+    // BaselineScripts recompiled by BaselineDebugModeOSR.
+    jit::JitRuntime::TraceDebugModeOSRReturnSites(trc);
+
     for (ZonesIter zone(this, ZoneSelector::SkipAtoms); !zone.done();
          zone.next()) {
       zone->traceRootsInMajorGC(trc);
     }
-
-    // Trace interpreter entry code generated with --emit-interpreter-entry
-    if (rt->hasJitRuntime() && rt->jitRuntime()->hasInterpreterEntryMap()) {
-      rt->jitRuntime()->getInterpreterEntryMap()->traceTrampolineCode(trc);
-    }
   }
 
-  // Trace helper thread roots.
-  HelperThreadState().trace(trc);
+  // Trace off-thread compilation roots.
+  if (jit::JitRuntime* jitRuntime = rt->jitRuntime()) {
+    jitRuntime->traceOffThreadCompilations(trc);
+  }
 
   // Trace Debugger.Frames that have live hooks, since dropping them would be
   // observable. In effect, they are rooted by the stack frames.
@@ -405,7 +426,7 @@ IncrementalProgress GCRuntime::traceEmbeddingGrayRoots(JSTracer* trc,
 
 #ifdef DEBUG
 class AssertNoRootsTracer final : public JS::CallbackTracer {
-  void onChild(JS::GCCellPtr thing, const char* name) override {
+  bool onChild(JS::GCCellPtr thing, const char* name) override {
     MOZ_CRASH("There should not be any roots during runtime shutdown");
   }
 
@@ -420,14 +441,14 @@ class AssertNoRootsTracer final : public JS::CallbackTracer {
 void js::gc::GCRuntime::finishRoots() {
   AutoNoteSingleThreadedRegion anstr;
 
+  rt->finishSelfHosting();
+
   rt->finishAtoms();
   restoreSharedAtomsZone();
 
   rootsHash.ref().clear();
 
-  rt->finishPersistentRoots();
-
-  rt->finishSelfHosting();
+  finishPersistentRoots();
 
   for (ZonesIter zone(rt, WithAtoms); !zone.done(); zone.next()) {
     zone->finishRoots();
@@ -436,9 +457,6 @@ void js::gc::GCRuntime::finishRoots() {
 #ifdef JS_GC_ZEAL
   clearSelectedForMarking();
 #endif
-
-  // Clear out the interpreter entry map before the final gc.
-  ClearInterpreterEntryMap(rt);
 
   // Clear any remaining roots from the embedding (as otherwise they will be
   // left dangling after we shut down) and remove the callbacks.
@@ -458,10 +476,10 @@ void js::gc::GCRuntime::checkNoRuntimeRoots(AutoGCSession& session) {
 JS_PUBLIC_API void JS::AddPersistentRoot(JS::RootingContext* cx, RootKind kind,
                                          PersistentRootedBase* root) {
   JSRuntime* rt = static_cast<JSContext*>(cx)->runtime();
-  rt->heapRoots.ref()[kind].insertBack(root);
+  rt->gc.persistentRoots()[kind].insertBack(root);
 }
 
 JS_PUBLIC_API void JS::AddPersistentRoot(JSRuntime* rt, RootKind kind,
                                          PersistentRootedBase* root) {
-  rt->heapRoots.ref()[kind].insertBack(root);
+  rt->gc.persistentRoots()[kind].insertBack(root);
 }

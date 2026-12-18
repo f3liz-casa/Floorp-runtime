@@ -21,7 +21,7 @@
 //! ```rust,no_run
 //! # use glean::{ConfigurationBuilder, ClientInfoMetrics, Error, private::*};
 //! let cfg = ConfigurationBuilder::new(true, "/tmp/data", "org.mozilla.glean_core.example").build();
-//! glean::initialize(cfg, ClientInfoMetrics::unknown());
+//! glean::initialize(cfg, ClientInfoMetrics::unknown(), None);
 //!
 //! let prototype_ping = PingType::new("prototype", true, true, true, true, true, vec!(), vec!(), true, vec![]);
 //!
@@ -36,11 +36,12 @@ pub use configuration::{Builder as ConfigurationBuilder, Configuration};
 pub use core_metrics::ClientInfoMetrics;
 pub use glean_core::{
     metrics::{
-        Datetime, DistributionData, MemoryUnit, MetricIdentifier, Rate, RecordedEvent, TimeUnit,
-        TimerId,
+        Datetime, DistributionData, MemoryUnit, MetricIdentifier, Rate, RecordedEvent,
+        TestGetValue, TimeUnit, TimerId,
     },
-    traits, AttributionMetrics, CommonMetricData, DistributionMetrics, Error, ErrorType, Glean,
-    HistogramType, LabeledMetricData, Lifetime, PingRateLimit, RecordedExperiment, Result,
+    traits, AttributionMetrics, CommonMetricData, DistributionMetrics, Error, ErrorType,
+    ExternalBackup, Glean, HistogramType, LabeledMetricData, Lifetime, PingRateLimit,
+    RecordedExperiment, Result, SessionMode, SubmittedPing,
 };
 
 mod configuration;
@@ -63,8 +64,13 @@ const LANGUAGE_BINDING_NAME: &str = "Rust";
 /// * `cfg` - the [`Configuration`] options to initialize with.
 /// * `client_info` - the [`ClientInfoMetrics`] values used to set Glean
 ///   core metrics.
-pub fn initialize(cfg: Configuration, client_info: ClientInfoMetrics) {
-    initialize_internal(cfg, client_info);
+/// * `backup` - an optional [`ExternalBackup`] implementation.
+pub fn initialize(
+    cfg: Configuration,
+    client_info: ClientInfoMetrics,
+    backup: Option<Box<dyn ExternalBackup>>,
+) {
+    initialize_internal(cfg, client_info, backup);
 }
 
 struct GleanEvents {
@@ -99,7 +105,11 @@ impl glean_core::OnGleanEvents for GleanEvents {
     }
 }
 
-fn initialize_internal(cfg: Configuration, client_info: ClientInfoMetrics) -> Option<()> {
+fn initialize_internal(
+    cfg: Configuration,
+    client_info: ClientInfoMetrics,
+    backup: Option<Box<dyn ExternalBackup>>,
+) -> Option<()> {
     // Initialize the ping uploader.
     let upload_manager = net::UploadManager::new(
         cfg.server_endpoint
@@ -129,15 +139,38 @@ fn initialize_internal(cfg: Configuration, client_info: ClientInfoMetrics) -> Op
         ping_schedule: cfg.ping_schedule,
         ping_lifetime_threshold: cfg.ping_lifetime_threshold as u64,
         ping_lifetime_max_time: cfg.ping_lifetime_max_time.as_millis() as u64,
+        max_pending_pings_count: None,
+        max_pending_pings_directory_size: None,
+        session_mode: cfg.session_mode,
+        session_sample_rate: cfg.session_sample_rate,
+        session_inactivity_timeout_ms: cfg.session_inactivity_timeout.as_millis() as u64,
+        events_ping_acceleration_factor: cfg.events_ping_acceleration_factor.map(|x| x as u32),
+        enable_store_submitted_pings: cfg.enable_store_submitted_pings,
     };
 
-    glean_core::glean_initialize(core_cfg, client_info.into(), callbacks);
+    glean_core::glean_initialize(core_cfg, client_info.into(), callbacks, backup);
     Some(())
 }
 
 /// Shuts down Glean in an orderly fashion.
 pub fn shutdown() {
     glean_core::shutdown()
+}
+
+/// Starts a session manually (MANUAL mode only).
+///
+/// In `SessionMode::Manual`, the application is responsible for calling
+/// `session_start` and `session_end` to manage session boundaries.
+pub fn session_start() {
+    glean_core::glean_session_start();
+}
+
+/// Ends a session manually (MANUAL mode only).
+///
+/// `reason` is an optional application-provided string attached to the
+/// `glean.session_end` boundary event for downstream analysis.
+pub fn session_end(reason: Option<String>) {
+    glean_core::glean_session_end(reason);
 }
 
 /// **DEPRECATED** Sets whether upload is enabled or not.
@@ -157,12 +190,38 @@ pub fn set_collection_enabled(enabled: bool) {
     glean_core::glean_set_collection_enabled(enabled)
 }
 
+/// Sets whether storing submitted pings is enabled or not.
+pub fn set_store_submitted_pings_enabled(enabled: bool) {
+    glean_core::glean_set_store_submitted_pings_enabled(enabled)
+}
+
+/// Returns all stored submitted pings.
+///
+/// Requires storing submitted pings to be enabled.
+/// See [`set_store_submitted_pings_enabled`].
+pub fn get_all_stored_submitted_pings() -> Vec<glean_core::SubmittedPing> {
+    glean_core::glean_get_all_stored_submitted_pings()
+}
+
+/// Returns all stored submitted pings with a given ping name.
+///
+/// Requires storing submitted pings to be enabled.
+/// See [`set_store_submitted_pings_enabled`].
+pub fn get_stored_submitted_pings_by_name(ping: String) -> Vec<glean_core::SubmittedPing> {
+    glean_core::glean_get_stored_submitted_pings_by_name(ping)
+}
+
+/// Clears all stored submitted pings.
+pub fn clear_stored_submitted_pings() {
+    glean_core::glean_clear_stored_submitted_pings()
+}
+
 /// Collects and submits a ping for eventual uploading by name.
 ///
 /// Note that this needs to be public in order for RLB consumers to
 /// use Glean debugging facilities.
 ///
-/// See [`glean_core::Glean.submit_ping_by_name`].
+/// See [`glean_core::Glean::submit_ping_by_name`].
 pub fn submit_ping_by_name(ping: &str, reason: Option<&str>) {
     let ping = ping.to_string();
     let reason = reason.map(|s| s.to_string());
@@ -251,7 +310,7 @@ pub(crate) fn destroy_glean(clear_stores: bool, data_path: &Path) {
 /// Resets the Glean state and triggers init again.
 pub fn test_reset_glean(cfg: Configuration, client_info: ClientInfoMetrics, clear_stores: bool) {
     destroy_glean(clear_stores, &cfg.data_path);
-    initialize_internal(cfg, client_info);
+    initialize_internal(cfg, client_info, None);
     glean_core::join_init();
 }
 
@@ -356,6 +415,12 @@ pub fn get_registered_ping_names() -> Vec<String> {
     glean_core::glean_get_registered_ping_names()
 }
 
+/// Clears the core attribution data.
+/// Does not clear glean.attribution.ext (if present).
+pub fn clear_attribution() {
+    glean_core::glean_clear_attribution();
+}
+
 /// Updates attribution fields with new values.
 /// AttributionMetrics fields with `None` values will not overwrite older values.
 pub fn update_attribution(attribution: AttributionMetrics) {
@@ -369,6 +434,12 @@ pub fn test_get_attribution() -> AttributionMetrics {
     glean_core::glean_test_get_attribution()
 }
 
+/// Clears the core distribution data.
+/// Does not clear glean.distribution.ext (if present).
+pub fn clear_distribution() {
+    glean_core::glean_clear_distribution();
+}
+
 /// Updates distribution fields with new values.
 /// DistributionMetrics fields with `None` values will not overwrite older values.
 pub fn update_distribution(distribution: DistributionMetrics) {
@@ -380,6 +451,13 @@ pub fn update_distribution(distribution: DistributionMetrics) {
 /// Returns the current distribution metrics.
 pub fn test_get_distribution() -> DistributionMetrics {
     glean_core::glean_test_get_distribution()
+}
+
+/// Return the heap usage of the `Glean` object and all descendant heap-allocated structures.
+///
+/// Value is in bytes.
+pub fn alloc_size(ops: &mut malloc_size_of::MallocSizeOfOps) -> usize {
+    glean_core::alloc_size(ops)
 }
 
 #[cfg(test)]

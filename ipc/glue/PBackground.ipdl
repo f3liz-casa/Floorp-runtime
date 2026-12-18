@@ -2,7 +2,6 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-include protocol PBackgroundDataBridge;
 include protocol PBackgroundIDBFactory;
 include protocol PBackgroundIndexedDBUtils;
 include protocol PBackgroundSDBConnection;
@@ -21,7 +20,6 @@ include protocol PCacheStorage;
 include protocol PCacheStreamControl;
 include protocol PClientManager;
 include protocol PCookieStore;
-include protocol PEndpointForReport;
 include protocol PFileSystemManager;
 include protocol PFileSystemRequest;
 include protocol PGamepadEventChannel;
@@ -101,7 +99,6 @@ sync protocol PBackground
   manages PCacheStreamControl;
   manages PClientManager;
   manages PCookieStore;
-  manages PEndpointForReport;
   manages PFileSystemRequest;
   manages PGamepadEventChannel;
   manages PGamepadTestChannel;
@@ -155,7 +152,7 @@ parent:
    */
   async PBackgroundLSSimpleRequest(LSSimpleRequestParams params);
 
-  async PBackgroundLocalStorageCache(PrincipalInfo principalInfo,
+  async PBackgroundLocalStorageCache(nsIPrincipal principal,
                                      nsCString originKey,
                                      uint32_t privateBrowsingId);
 
@@ -179,13 +176,18 @@ parent:
   async CreateWebTransportParent(
       nsString aURL,
       nullable nsIPrincipal aPrincipal,
-      IPCClientInfo?  aClientInfo,
+      uint64_t aBrowsingContextID,
+      IPCClientInfo aClientInfo,
       bool aDedicated,
       bool aRequireUnreliable,
       uint32_t aCongestionControl,
+      nsString[] aProtocols,
+      WebTransportHeader[] aHeaders,
       WebTransportHash[] aServerCertHashes,
+      uint16_t? aAnticipatedConcurrentIncomingUnidirectionalStreams,
+      uint16_t? aAnticipatedConcurrentIncomingBidirectionalStreams,
       Endpoint<PWebTransportParent> aParentEndpoint)
-      returns(nsresult rv, uint8_t aReliability); // Actually WebTransportReliabityMode enum
+      returns(nsresult rv, uint8_t aReliability, uint64_t aMaxDatagramSize); // WebTransportReliabityMode enum
 
 
   // XXX(krosylight): This should ultimately use nsID instead of scope, see bug 1881812.
@@ -205,8 +207,8 @@ parent:
 
   async PCameras();
 
-  async PUDPSocket(PrincipalInfo? pInfo, nsCString filter);
-  async PBroadcastChannel(PrincipalInfo pInfo, nsCString origin, nsString channel);
+  async PUDPSocket([NoTaint="Bug 1167039"] nullable nsIPrincipal principal, nsCString filter);
+  async PBroadcastChannel(nsIPrincipal principal, nsCString origin, nsString channel);
 
   async PCookieStore();
 
@@ -270,7 +272,7 @@ parent:
 
   // This method is used to propagate storage activities from the child actor
   // to the parent actor. See StorageActivityService.
-  async StorageActivity(PrincipalInfo principalInfo);
+  async StorageActivity(nsIPrincipal principal);
 
   async PServiceWorker(IPCServiceWorkerDescriptor aDescriptor);
 
@@ -284,11 +286,6 @@ parent:
   // having this actor managed by an actor explicitly tied to a global.
   async PServiceWorkerRegistration(IPCServiceWorkerRegistrationDescriptor aDescriptor,
                                    IPCClientInfo aForClient);
-
-  async PEndpointForReport(nsString aGroupName, PrincipalInfo aPrincipalInfo);
-
-  async RemoveEndpoint(nsString aGroupName, nsCString aEndpointURL,
-                       PrincipalInfo aPrincipalInfo);
 
   async PIdleScheduler();
 

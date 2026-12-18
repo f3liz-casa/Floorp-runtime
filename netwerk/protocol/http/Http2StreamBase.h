@@ -1,4 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -9,13 +8,12 @@
 // HTTP/2 - RFC7540
 // https://www.rfc-editor.org/rfc/rfc7540.txt
 
-#include "mozilla/Attributes.h"
+#include "SimpleBuffer.h"
 #include "mozilla/UniquePtr.h"
 #include "mozilla/WeakPtr.h"
 #include "nsAHttpTransaction.h"
-#include "nsISupportsPriority.h"
-#include "SimpleBuffer.h"
 #include "nsISupportsImpl.h"
+#include "nsISupportsPriority.h"
 #include "nsIURI.h"
 
 class nsISocketTransport;
@@ -207,10 +205,13 @@ class Http2StreamBase : public nsISupports,
     }
   }
 
+  bool Closed() const { return mClosed; }
+
  protected:
   virtual ~Http2StreamBase();
-  friend class DeleteHttp2StreamBase;
-  void DeleteSelfOnSocketThread();
+  // Re-dispatches a release off the socket thread to it. Returns whether it
+  // did.
+  bool DispatchRelease();
   virtual void HandleResponseHeaders(nsACString& aHeadersOut,
                                      int32_t httpResponseCode) {}
   virtual nsresult CallToWriteData(uint32_t count, uint32_t* countRead) = 0;
@@ -287,6 +288,9 @@ class Http2StreamBase : public nsISupports,
   uint32_t mTxInlineFrameSize{0};
   uint32_t mTxInlineFrameUsed{0};
 
+  // A failure to queue a frame for writing, see TransmitFrame().
+  nsresult mTransmitError{NS_OK};
+
   uint32_t mRFC7540Priority = 0;  // geckoish weight
 
   // Buffer for request header compression.
@@ -300,8 +304,10 @@ class Http2StreamBase : public nsISupports,
   // close by setting this to the max value.
   int64_t mRequestBodyLenRemaining{0};
 
+  bool mClosed{false};
+
  private:
-  friend class mozilla::DefaultDelete<Http2StreamBase>;
+  friend std::default_delete<Http2StreamBase>;
 
   [[nodiscard]] nsresult ParseHttpRequestHeaders(const char*, uint32_t,
                                                  uint32_t*);

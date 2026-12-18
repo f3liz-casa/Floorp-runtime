@@ -14,6 +14,18 @@ Services.scriptloader.loadSubScript(
 );
 
 add_task(async function () {
+  // Open styles in the debugger
+  await testContextMenuOnClickLinkedAttr(true);
+  // Open styles in the style editor
+  await testContextMenuOnClickLinkedAttr(false);
+});
+
+async function testContextMenuOnClickLinkedAttr(styleSheetInDebuggerEnabled) {
+  await pushPref(
+    "devtools.debugger.features.stylesheets-in-debugger",
+    styleSheetInDebuggerEnabled
+  );
+
   const { toolbox, inspector } = await openInspectorForURL(TEST_URL);
 
   info("Select a node with a cssresource attribute");
@@ -21,14 +33,21 @@ add_task(async function () {
 
   info("Set the popupNode to the node that contains the uri");
   let { editor } = await getContainerForSelector("link", inspector);
-  openContextMenuAndGetAllItems(inspector, {
-    target: editor.attrElements.get("href").querySelector(".link"),
-  });
+  let contextMenuItem = openContextMenuAndGetLinkFollowItem(
+    inspector,
+    editor.attrElements.get("href").querySelector(".link")
+  );
 
   info("Follow the link and wait for the style-editor to open");
-  const onStyleEditorReady = toolbox.once("styleeditor-ready");
-  inspector.markup.contextMenu._onFollowLink();
-  await onStyleEditorReady;
+  if (!styleSheetInDebuggerEnabled) {
+    const onStyleEditorReady = toolbox.once("styleeditor-ready");
+    contextMenuItem.click();
+    await onStyleEditorReady;
+  } else {
+    const onDebuggerReady = toolbox.once("jsdebugger-ready");
+    contextMenuItem.click();
+    await onDebuggerReady;
+  }
 
   // No real need to test that the editor opened on the right file here as this
   // is already tested in /framework/test/browser_toolbox_view_source_*
@@ -42,19 +61,27 @@ add_task(async function () {
 
   info("Set the popupNode to the node that contains the uri");
   ({ editor } = await getContainerForSelector("script", inspector));
-  openContextMenuAndGetAllItems(inspector, {
-    target: editor.attrElements.get("src").querySelector(".link"),
-  });
+  contextMenuItem = openContextMenuAndGetLinkFollowItem(
+    inspector,
+    editor.attrElements.get("src").querySelector(".link")
+  );
 
   info("Follow the link and wait for the debugger to open");
-  inspector.markup.contextMenu._onFollowLink();
+  contextMenuItem.click();
 
   // Wait for the debugger to have fully processed the opened source
   await toolbox.getPanelWhenReady("jsdebugger");
   const dbg = createDebuggerContext(toolbox);
-  await waitForSelectedSource(dbg, URL_ROOT_SSL + "lib_jquery_1.0.js");
+  await waitForSelectedSource(dbg, URL_ROOT_SSL + "events/lib_jquery_1.0.js");
 
   // No real need to test that the debugger opened on the right file here as
   // this is already tested in /framework/test/browser_toolbox_view_source_*
   ok(true, "The debugger was open");
-});
+}
+
+function openContextMenuAndGetLinkFollowItem(inspector, target) {
+  const items = openContextMenuAndGetAllItems(inspector, {
+    target,
+  });
+  return items.find(({ id }) => id == "node-menu-link-follow");
+}

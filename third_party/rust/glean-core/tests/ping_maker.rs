@@ -41,10 +41,10 @@ fn ping_info_must_contain_a_nonempty_start_and_end_time() {
     let ping_info = ping.content["ping_info"].as_object().unwrap();
 
     let start_time_str = ping_info["start_time"].as_str().unwrap();
-    let start_time_date = iso8601_to_chrono(&iso8601::datetime(start_time_str).unwrap());
+    let start_time_date = chrono::DateTime::parse_from_rfc3339(start_time_str).unwrap();
 
     let end_time_str = ping_info["end_time"].as_str().unwrap();
-    let end_time_date = iso8601_to_chrono(&iso8601::datetime(end_time_str).unwrap());
+    let end_time_date = chrono::DateTime::parse_from_rfc3339(end_time_str).unwrap();
 
     assert!(start_time_date <= end_time_date);
 }
@@ -78,25 +78,35 @@ fn get_client_info_must_report_all_the_available_data() {
 #[test]
 fn test_metrics_must_report_experimentation_id() {
     let (tempdir, _) = tempdir();
-    let mut glean = Glean::new(glean_core::InternalConfiguration {
-        data_path: tempdir.path().display().to_string(),
-        application_id: GLOBAL_APPLICATION_ID.into(),
-        language_binding_name: "Rust".into(),
-        upload_enabled: true,
-        max_events: None,
-        delay_ping_lifetime_io: false,
-        app_build: "Unknown".into(),
-        use_core_mps: false,
-        trim_data_to_registered_pings: false,
-        log_level: None,
-        rate_limit: None,
-        enable_event_timestamps: true,
-        experimentation_id: Some("test-experimentation-id".to_string()),
-        enable_internal_pings: true,
-        ping_schedule: Default::default(),
-        ping_lifetime_threshold: 0,
-        ping_lifetime_max_time: 0,
-    })
+    let mut glean = Glean::new(
+        glean_core::InternalConfiguration {
+            data_path: tempdir.path().display().to_string(),
+            application_id: GLOBAL_APPLICATION_ID.into(),
+            language_binding_name: "Rust".into(),
+            upload_enabled: true,
+            max_events: None,
+            delay_ping_lifetime_io: false,
+            app_build: "Unknown".into(),
+            use_core_mps: false,
+            trim_data_to_registered_pings: false,
+            log_level: None,
+            rate_limit: None,
+            enable_event_timestamps: true,
+            experimentation_id: Some("test-experimentation-id".to_string()),
+            enable_internal_pings: true,
+            ping_schedule: Default::default(),
+            ping_lifetime_threshold: 0,
+            ping_lifetime_max_time: 0,
+            max_pending_pings_count: None,
+            max_pending_pings_directory_size: None,
+            session_mode: glean_core::SessionMode::Auto,
+            session_sample_rate: 1.0,
+            session_inactivity_timeout_ms: 1_800_000,
+            events_ping_acceleration_factor: None,
+            enable_store_submitted_pings: false,
+        },
+        None,
+    )
     .unwrap();
     let ping_maker = PingMaker::new();
     let ping_type = PingBuilder::new("store1").build();
@@ -133,25 +143,35 @@ fn experimentation_id_is_removed_if_send_if_empty_is_false() {
     // Initialize Glean with an experimentation id, it should be removed if the ping is empty
     // and send_if_empty is false.
     let (tempdir, _) = tempdir();
-    let mut glean = Glean::new(glean_core::InternalConfiguration {
-        data_path: tempdir.path().display().to_string(),
-        application_id: GLOBAL_APPLICATION_ID.into(),
-        language_binding_name: "Rust".into(),
-        upload_enabled: true,
-        max_events: None,
-        delay_ping_lifetime_io: false,
-        app_build: "Unknown".into(),
-        use_core_mps: false,
-        trim_data_to_registered_pings: false,
-        log_level: None,
-        rate_limit: None,
-        enable_event_timestamps: true,
-        experimentation_id: Some("test-experimentation-id".to_string()),
-        enable_internal_pings: true,
-        ping_schedule: Default::default(),
-        ping_lifetime_threshold: 0,
-        ping_lifetime_max_time: 0,
-    })
+    let mut glean = Glean::new(
+        glean_core::InternalConfiguration {
+            data_path: tempdir.path().display().to_string(),
+            application_id: GLOBAL_APPLICATION_ID.into(),
+            language_binding_name: "Rust".into(),
+            upload_enabled: true,
+            max_events: None,
+            delay_ping_lifetime_io: false,
+            app_build: "Unknown".into(),
+            use_core_mps: false,
+            trim_data_to_registered_pings: false,
+            log_level: None,
+            rate_limit: None,
+            enable_event_timestamps: true,
+            experimentation_id: Some("test-experimentation-id".to_string()),
+            enable_internal_pings: true,
+            ping_schedule: Default::default(),
+            ping_lifetime_threshold: 0,
+            ping_lifetime_max_time: 0,
+            max_pending_pings_count: None,
+            max_pending_pings_directory_size: None,
+            session_mode: glean_core::SessionMode::Auto,
+            session_sample_rate: 1.0,
+            session_inactivity_timeout_ms: 1_800_000,
+            events_ping_acceleration_factor: None,
+            enable_store_submitted_pings: false,
+        },
+        None,
+    )
     .unwrap();
     let ping_maker = PingMaker::new();
 
@@ -372,4 +392,16 @@ fn attribution_and_distribution_appear_in_client_info() {
         }),
         client_info["attribution"]
     );
+
+    // Now let's test clearing.
+    glean.clear_attribution();
+    glean.clear_distribution();
+
+    let ping = ping_maker
+        .collect(&glean, &ping_type, None, "", "")
+        .unwrap();
+    let client_info = ping.content["client_info"].as_object().unwrap();
+
+    assert_eq!(None, client_info.get("distribution"));
+    assert_eq!(None, client_info.get("attribution"));
 }

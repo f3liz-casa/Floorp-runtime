@@ -1,4 +1,3 @@
-/* -*- Mode: C++; tab-width: 2; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -6,14 +5,14 @@
 #ifndef nsMenuItemX_h_
 #define nsMenuItemX_h_
 
+#import <Cocoa/Cocoa.h>
+
 #include "mozilla/RefPtr.h"
+#include "nsChangeObserver.h"
 #include "nsISupports.h"
 #include "nsMenuGroupOwnerX.h"
 #include "nsMenuItemIconX.h"
-#include "nsChangeObserver.h"
 #include "nsStringFwd.h"
-
-#import <Cocoa/Cocoa.h>
 
 class nsMenuItemIconX;
 class nsMenuX;
@@ -70,15 +69,34 @@ class nsMenuItemX final : public nsChangeObserver,
   void IconUpdated() override;
 
   // nsMenuItemX
-  nsresult SetChecked(bool aIsChecked);
+  nsresult ModifyChecked(bool aIsChecked);
   EMenuItemType GetMenuItemType();
   void DoCommand(NSEventModifierFlags aModifierFlags, int16_t aButton);
   nsresult DispatchDOMEvent(const nsString& eventName,
                             bool* preventDefaultCalled);
   void SetupIcon();
+  bool HasDeferredIconLoad() const { return mIcon->HasDeferredLoad(); }
   nsMenuX* ParentMenu() { return mMenuParent; }
   nsIContent* Content() { return mContent; }
   NSMenuItem* NativeNSMenuItem() { return mNativeMenuItem; }
+
+  // Mirrors a shortcut the user assigned to this item in System Settings into
+  // the XUL key element, or takes it back out. AppKit applies such shortcuts
+  // once the native item is in a menu, so this runs after insertion.
+  void CopyUserKeyEquivalentToKeyElement();
+
+  // The shortcut the item has from its key element, underneath a shortcut the
+  // user assigned in System Settings.
+  NSString* BuiltInKeyEquivalent() { return mBuiltInKeyEquivalent; }
+  NSEventModifierFlags BuiltInKeyEquivalentModifierMask() {
+    return mBuiltInKeyEquivalentModifierMask;
+  }
+
+  // Whether the item's shortcut is internal, so that its key element never
+  // runs the command itself. As in XULKeySetGlobalKeyListener, this is the
+  // internal attribute of the command element the key element points to, or
+  // of the key element when it has no command.
+  bool HasInternalShortcut();
 
   void Dump(uint32_t aIndent) const;
 
@@ -88,8 +106,15 @@ class nsMenuItemX final : public nsChangeObserver,
   void UncheckRadioSiblings(nsIContent* aCheckedElement);
   void SetKeyEquiv();
   void SetBadge();
+  void SetTitle();
+  void SetAttributedTitle();
+  void SetChecked();
+  void SetEnabled();
+  void SetIndentationLevel();
+  void SetTooltip();
 
-  nsCOMPtr<nsIContent> mContent;  // XUL <menuitem> or <menuseparator>
+  // XUL <menucaption>, <menuitem>, or <menuseparator>
+  nsCOMPtr<nsIContent> mContent;
 
   EMenuItemType mType;
 
@@ -98,6 +123,11 @@ class nsMenuItemX final : public nsChangeObserver,
   nsMenuX* mMenuParent = nullptr;                // [weak]
   nsMenuGroupOwnerX* mMenuGroupOwner = nullptr;  // [weak]
   RefPtr<mozilla::dom::Element> mCommandElement;
+  // The <key> element mContent's key attribute resolves to, observed so that
+  // edits to it reach the native menu item.
+  RefPtr<mozilla::dom::Element> mKeyElement;
+  NSString* mBuiltInKeyEquivalent = @"";  // [strong]
+  NSEventModifierFlags mBuiltInKeyEquivalentModifierMask = 0;
   RefPtr<mozilla::dom::Element> mImageElement;
   mozilla::UniquePtr<nsMenuItemIconX> mIcon;  // always non-null
   bool mIsChecked = false;

@@ -23,7 +23,7 @@ task-defaults:
         tier: 1
     index:
         product: firefox
-    worker-type: b-linux-gcp
+    worker-type: b-linux
     run:
         using: spidermonkey
     when:
@@ -60,7 +60,7 @@ task-defaults:
     fetches:
         toolchain:
             by-worker-type:
-                .*-b-win2022:
+                .*-b-win202(2|5):
                     - win64-clang
                     - win64-rust
                 default:

@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -10,6 +8,7 @@
 #include "mozilla/LookAndFeel.h"
 #include "mozilla/StaticPrefs_dom.h"
 #include "mozilla/TextEvents.h"
+#include "mozilla/Utf16.h"
 #include "mozilla/dom/Document.h"
 #include "nsContentUtils.h"
 #include "nsIPrincipal.h"
@@ -141,6 +140,75 @@ void KeyboardEvent::GetInitDict(KeyboardEventInit& aParam) {
   // EventInit
   aParam.mBubbles = internalEvent->mFlags.mBubbles;
   aParam.mCancelable = internalEvent->mFlags.mCancelable;
+}
+
+static uint32_t ConvertCharCodeToUpperCaseIfSafe(uint32_t aCharCode) {
+  if (!IsInBMP(aCharCode)) {
+    return aCharCode;
+  }
+  const uint32_t upperCh = ToUpperCase(aCharCode);
+  if (upperCh == aCharCode) {
+    return aCharCode;
+  }
+  const uint32_t lowerCh = ToLowerCase(upperCh);
+  return lowerCh == aCharCode ? upperCh : aCharCode;
+}
+
+void KeyboardEvent::GetRegisterableShortcutKeys(
+    nsTArray<RegisterableShortcutKey>& aCandidates) const {
+  if (!IsTrusted() || !mEvent ||
+      (mEvent->mMessage != eKeyDown && mEvent->mMessage != eKeyPress)) {
+    return;
+  }
+  MOZ_DIAGNOSTIC_ASSERT(mEvent->AsKeyboardEvent());
+  const WidgetKeyboardEvent& widgetKeyboardEvent =
+      static_cast<WidgetKeyboardEvent&>(*mEvent);
+  // We cannot register a key combination as a shortcut key if it introduces a
+  // dead character or this event was processed by IME.
+  if (widgetKeyboardEvent.mKeyNameIndex == KEY_NAME_INDEX_Dead ||
+      widgetKeyboardEvent.mKeyNameIndex == KEY_NAME_INDEX_Process) {
+    return;
+  }
+  // If the event is a non-printable key like `Backspace`, `Enter`, F1`, etc,
+  // we should set only `mKeyCode`.
+  if (!widgetKeyboardEvent.PseudoCharCode()) {
+    if (widgetKeyboardEvent.IsModifierKeyEvent() ||
+        !widgetKeyboardEvent.mKeyCode) {
+      return;
+    }
+    RegisterableShortcutKey& shortcutKey = *aCandidates.AppendElement();
+    shortcutKey.mKeyCode = widgetKeyboardEvent.mKeyCode;
+    shortcutKey.mAltKey = widgetKeyboardEvent.IsAlt();
+    shortcutKey.mCtrlKey = widgetKeyboardEvent.IsControl();
+    shortcutKey.mMetaKey = widgetKeyboardEvent.IsMeta();
+    shortcutKey.mShiftKey = widgetKeyboardEvent.IsShift();
+    return;
+  }
+  // Otherwise, we need to return candidates with checking the alternative char
+  // codes because the character introduced with current keyboard layout may not
+  // be available with other keyboard layouts. E.g., the key introduces a
+  // Unicode character like Arabic, Cyrillic, Greek or Hebrew, but the user may
+  // want to use the key combination when they change the layout to ASCII
+  // capable keyboard layout like QWERTY en-US layout.
+  using ShiftState = ShortcutKeyCandidate::ShiftState;
+  AutoShortcutKeyCandidateArray candidates;
+  widgetKeyboardEvent.GetRegisterableShortcutKeys(candidates);
+  for (const auto& candidate : candidates) {
+    MOZ_DIAGNOSTIC_ASSERT(candidate.mCharCode);
+    RegisterableShortcutKey& shortcutKey = *aCandidates.AppendElement();
+    AppendUCS4ToUTF16(
+        // UI should display the character in uppercase if it can be converted
+        // back to the original lowercase character (i.e., candidate.mCharCode).
+        // To ensure shortcut character matching uses the same logic as
+        // KeyEventHandler, perform the conversion here rather than in JS.
+        ConvertCharCodeToUpperCaseIfSafe(candidate.mCharCode),
+        shortcutKey.mKey);
+    shortcutKey.mAltKey = widgetKeyboardEvent.IsAlt();
+    shortcutKey.mCtrlKey = widgetKeyboardEvent.IsControl();
+    shortcutKey.mMetaKey = widgetKeyboardEvent.IsMeta();
+    shortcutKey.mShiftKey = widgetKeyboardEvent.IsShift() &&
+                            candidate.mShiftState == ShiftState::MatchExactly;
+  }
 }
 
 bool KeyboardEvent::ShouldUseSameValueForCharCodeAndKeyCode(
@@ -294,25 +362,17 @@ already_AddRefed<KeyboardEvent> KeyboardEvent::ConstructorJS(
     const KeyboardEventInit& aParam) {
   nsCOMPtr<EventTarget> target = do_QueryInterface(aGlobal.GetAsSupports());
   RefPtr<KeyboardEvent> newEvent = new KeyboardEvent(target, nullptr, nullptr);
-  newEvent->InitWithKeyboardEventInit(target, aType, aParam);
+  bool trusted = newEvent->Init(target);
+  newEvent->InitUIEvent(aType, aParam.mBubbles, aParam.mCancelable,
+                        aParam.mView, aParam.mDetail);
+  newEvent->InitModifiers(aParam);
+  newEvent->SetTrusted(trusted);
+  newEvent->mInitializedByJS = true;
+  newEvent->mInitializedByCtor = true;
+  newEvent->mInitializedWhichValue = aParam.mWhich;
 
-  return newEvent.forget();
-}
-
-void KeyboardEvent::InitWithKeyboardEventInit(EventTarget* aOwner,
-                                              const nsAString& aType,
-                                              const KeyboardEventInit& aParam) {
-  bool trusted = Init(aOwner);
-  InitKeyEventJS(aType, aParam.mBubbles, aParam.mCancelable, aParam.mView,
-                 false, false, false, false, aParam.mKeyCode, aParam.mCharCode);
-  InitModifiers(aParam);
-  SetTrusted(trusted);
-  mDetail = aParam.mDetail;
-  mInitializedByJS = true;
-  mInitializedByCtor = true;
-  mInitializedWhichValue = aParam.mWhich;
-
-  WidgetKeyboardEvent* internalEvent = mEvent->AsKeyboardEvent();
+  WidgetKeyboardEvent* internalEvent =
+      newEvent->WidgetEventPtr()->AsKeyboardEvent();
   internalEvent->mLocation = aParam.mLocation;
   internalEvent->mIsRepeat = aParam.mRepeat;
   internalEvent->mIsComposing = aParam.mIsComposing;
@@ -326,35 +386,10 @@ void KeyboardEvent::InitWithKeyboardEventInit(EventTarget* aOwner,
   if (internalEvent->mCodeNameIndex == CODE_NAME_INDEX_USE_STRING) {
     internalEvent->mCodeValue = aParam.mCode;
   }
-}
+  internalEvent->mCharCode = aParam.mCharCode;
+  internalEvent->mKeyCode = aParam.mKeyCode;
 
-// static
-bool KeyboardEvent::IsInitKeyEventAvailable(JSContext* aCx, JSObject*) {
-  if (StaticPrefs::dom_keyboardevent_init_key_event_enabled()) {
-    return true;
-  }
-  if (!StaticPrefs::dom_keyboardevent_init_key_event_enabled_in_addons()) {
-    return false;
-  }
-  nsIPrincipal* principal = nsContentUtils::SubjectPrincipal(aCx);
-  return principal && principal->GetIsAddonOrExpandedAddonPrincipal();
-}
-
-void KeyboardEvent::InitKeyEventJS(const nsAString& aType, bool aCanBubble,
-                                   bool aCancelable, nsGlobalWindowInner* aView,
-                                   bool aCtrlKey, bool aAltKey, bool aShiftKey,
-                                   bool aMetaKey, uint32_t aKeyCode,
-                                   uint32_t aCharCode) {
-  NS_ENSURE_TRUE_VOID(!mEvent->mFlags.mIsBeingDispatched);
-  mInitializedByJS = true;
-  mInitializedByCtor = false;
-
-  UIEvent::InitUIEvent(aType, aCanBubble, aCancelable, aView, 0);
-
-  WidgetKeyboardEvent* keyEvent = mEvent->AsKeyboardEvent();
-  keyEvent->InitBasicModifiers(aCtrlKey, aAltKey, aShiftKey, aMetaKey);
-  keyEvent->mKeyCode = aKeyCode;
-  keyEvent->mCharCode = aCharCode;
+  return newEvent.forget();
 }
 
 void KeyboardEvent::InitKeyboardEventJS(

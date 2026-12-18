@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -7,7 +5,13 @@
 #ifndef mozilla_dom_localstorage_LSWriteOptimizerImpl_h
 #define mozilla_dom_localstorage_LSWriteOptimizerImpl_h
 
+#include <memory>
+#include <utility>
+
 #include "LSWriteOptimizer.h"
+#include "mozilla/UniquePtr.h"
+#include "nsString.h"
+#include "nsTArray.h"
 
 namespace mozilla::dom {
 
@@ -27,11 +31,12 @@ void LSWriteOptimizer<T, U>::InsertItem(const nsAString& aKey, const T& aValue,
       // deletion followed by an insertion. We use the UpdateWithMove flag for
       // this.
 
-      entry.Update(MakeUnique<UpdateItemInfo>(NextSerialNumber(), aKey, aValue,
-                                              /* aUpdateWithMove */ true));
+      entry.Update(
+          std::make_unique<UpdateItemInfo>(NextSerialNumber(), aKey, aValue,
+                                           /* aUpdateWithMove */ true));
     } else {
       entry.InsertOrUpdate(
-          MakeUnique<InsertItemInfo>(NextSerialNumber(), aKey, aValue));
+          std::make_unique<InsertItemInfo>(NextSerialNumber(), aKey, aValue));
     }
   });
 
@@ -46,15 +51,58 @@ void LSWriteOptimizer<T, U>::UpdateItem(const nsAString& aKey, const T& aValue,
   mWriteInfos.WithEntryHandle(aKey, [&](auto&& entry) {
     if (entry && entry.Data()->GetType() == WriteInfo::InsertItem) {
       entry.Update(
-          MakeUnique<InsertItemInfo>(NextSerialNumber(), aKey, aValue));
+          std::make_unique<InsertItemInfo>(NextSerialNumber(), aKey, aValue));
     } else {
       entry.InsertOrUpdate(
-          MakeUnique<UpdateItemInfo>(NextSerialNumber(), aKey, aValue,
-                                     /* aUpdateWithMove */ false));
+          std::make_unique<UpdateItemInfo>(NextSerialNumber(), aKey, aValue,
+                                           /* aUpdateWithMove */ false));
     }
   });
 
   mTotalDelta += aDelta;
+}
+
+template <typename T, typename U>
+void LSWriteOptimizer<T, U>::MergeFrom(LSWriteOptimizer&& aOlder) {
+  AssertIsOnOwningThread();
+
+  mTotalDelta += aOlder.mTotalDelta;
+
+  if (mTruncateInfo) {
+    return;
+  }
+
+  if (aOlder.mTruncateInfo) {
+    mTruncateInfo = std::move(aOlder.mTruncateInfo);
+  }
+
+  for (auto& olderEntry : aOlder.mWriteInfos) {
+    UniquePtr<WriteInfo>& olderWriteInfo = *olderEntry.GetModifiableData();
+    const nsAString& key = olderEntry.GetKey();
+
+    mWriteInfos.WithEntryHandle(key, [&](auto&& newerEntry) {
+      if (!newerEntry) {
+        newerEntry.Insert(std::move(olderWriteInfo));
+        return;
+      }
+
+      UniquePtr<WriteInfo>& newerWriteInfo = *newerEntry;
+      if (olderWriteInfo->GetType() == WriteInfo::DeleteItem &&
+          newerWriteInfo->GetType() == WriteInfo::InsertItem) {
+        // The older delete failed, so the key still exists in the database. The
+        // newer insert must become an update, otherwise a later delete would be
+        // optimized away (see LSWriteOptimizerBase::DeleteItem) and the key
+        // would never be removed from the database.
+        const InsertItemInfo* insertItemInfo =
+            static_cast<const InsertItemInfo*>(newerWriteInfo.get());
+        newerWriteInfo = std::make_unique<UpdateItemInfo>(
+            newerWriteInfo->SerialNumber(), key, insertItemInfo->GetValue(),
+            /* aUpdateWithMove */ true);
+      }
+    });
+  }
+
+  aOlder.mWriteInfos.Clear();
 }
 
 }  // namespace mozilla::dom

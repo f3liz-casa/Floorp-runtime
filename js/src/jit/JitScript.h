@@ -1,6 +1,4 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*-
- * vim: set ts=8 sts=2 et sw=2 tw=80:
- * This Source Code Form is subject to the terms of the Mozilla Public
+/* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
@@ -55,29 +53,6 @@ class IonScript;
 class JitScript;
 class JitZone;
 
-// Magic values indicating compilation has been disabled or the script
-// is already scheduled for background compilation.
-static constexpr uintptr_t DisabledScript = 0x1;
-static constexpr uintptr_t QueuedScript = 0x3;
-static constexpr uintptr_t CompilingScript = 0x5;
-
-static constexpr uint32_t SpecialScriptBit = 0x1;
-static_assert((DisabledScript & SpecialScriptBit) != 0);
-static_assert((QueuedScript & SpecialScriptBit) != 0);
-static_assert((CompilingScript & SpecialScriptBit) != 0);
-
-static BaselineScript* const BaselineDisabledScriptPtr =
-    reinterpret_cast<BaselineScript*>(DisabledScript);
-static BaselineScript* const BaselineQueuedScriptPtr =
-    reinterpret_cast<BaselineScript*>(QueuedScript);
-static BaselineScript* const BaselineCompilingScriptPtr =
-    reinterpret_cast<BaselineScript*>(CompilingScript);
-
-static IonScript* const IonDisabledScriptPtr =
-    reinterpret_cast<IonScript*>(DisabledScript);
-static IonScript* const IonCompilingScriptPtr =
-    reinterpret_cast<IonScript*>(CompilingScript);
-
 /* [SMDOC] ICScript Lifetimes
  *
  * An ICScript owns an array of ICEntries, each of which owns a linked
@@ -126,6 +101,7 @@ class alignas(uintptr_t) ICScript final : public TrailingArray<ICScript> {
            InliningRoot* inliningRoot = nullptr)
       : inliningRoot_(inliningRoot),
         warmUpCount_(warmUpCount),
+        ionThreshold_(JitOptions.normalIonWarmUpThreshold),
         fallbackStubsOffset_(fallbackStubsOffset),
         endOffset_(endOffset),
         depth_(depth),
@@ -173,6 +149,9 @@ class alignas(uintptr_t) ICScript final : public TrailingArray<ICScript> {
   static constexpr Offset offsetOfWarmUpCount() {
     return offsetof(ICScript, warmUpCount_);
   }
+  static constexpr Offset offsetOfIonThreshold() {
+    return offsetof(ICScript, ionThreshold_);
+  }
   static constexpr Offset offsetOfDepth() { return offsetof(ICScript, depth_); }
 
   static constexpr Offset offsetOfICEntries() { return sizeof(ICScript); }
@@ -203,9 +182,12 @@ class alignas(uintptr_t) ICScript final : public TrailingArray<ICScript> {
   void setActive() { active_ = true; }
   void resetActive() { active_ = false; }
 
-  gc::AllocSite* getOrCreateAllocSite(JSScript* outerScript, uint32_t pcOffset);
+  gc::AllocSite* getOrCreateAllocSite(JSScript* outerScript, uint32_t pcOffset,
+                                      const gc::AutoMarkingLock& lock);
 
-  void ensureEnvAllocSite(JSScript* outerScript);
+  void ensureEnvAllocSite(JSScript* outerScript,
+                          const gc::AutoMarkingLock& lock);
+
   gc::AllocSite* maybeEnvAllocSite() const { return envAllocSite_; }
 
   void prepareForDestruction(Zone* zone);
@@ -213,8 +195,10 @@ class alignas(uintptr_t) ICScript final : public TrailingArray<ICScript> {
   void trace(JSTracer* trc);
   bool traceWeak(JSTracer* trc);
 
+  gc::MarkingLock& markingLock() { return markingLock_; }
+
 #ifdef DEBUG
-  mozilla::HashNumber hash();
+  mozilla::HashNumber hash(JSContext* cx);
 #endif
 
  private:
@@ -234,7 +218,8 @@ class alignas(uintptr_t) ICScript final : public TrailingArray<ICScript> {
   // ICScripts that have been inlined into this ICScript.
   js::UniquePtr<Vector<CallSite>> inlinedChildren_;
 
-  // List of allocation sites referred to by ICs in this script.
+  // List of allocation sites referred to by ICs in this script, sorted by
+  // pcOffset.
   static constexpr size_t AllocSiteChunkSize = 256;
   LifoAlloc allocSitesSpace_{AllocSiteChunkSize, js::BackgroundMallocArena};
   Vector<gc::AllocSite*, 0, SystemAllocPolicy> allocSites_;
@@ -247,6 +232,8 @@ class alignas(uintptr_t) ICScript final : public TrailingArray<ICScript> {
   // See also the ScriptWarmUpData class.
   mozilla::Atomic<uint32_t, mozilla::Relaxed> warmUpCount_ = {};
 
+  uint32_t ionThreshold_;
+
   // The offset of the ICFallbackStub array.
   Offset fallbackStubsOffset_;
 
@@ -258,6 +245,9 @@ class alignas(uintptr_t) ICScript final : public TrailingArray<ICScript> {
 
   // Bytecode size of the JSScript corresponding to this ICScript.
   uint32_t bytecodeSize_;
+
+  // Lock used to synchronise mutation during concurrent marking.
+  gc::MarkingLock markingLock_;
 
   // Flag set when discarding JIT code to indicate this script is on the stack
   // and should not be discarded.
@@ -334,34 +324,45 @@ class alignas(uintptr_t) JitScript final
   // Profile string used by the profiler for Baseline Interpreter frames.
   const char* profileString_ = nullptr;
 
-  HeapPtr<JSScript*> owningScript_;
-
-  // Baseline code for the script. Either nullptr, BaselineDisabledScriptPtr,
-  // BaselineQueuedScriptPtr, BaselineCompilingScriptPtr,
-  // or a valid BaselineScript*.
-  GCStructPtr<BaselineScript*> baselineScript_;
-
-  // Ion code for this script. Either nullptr, IonDisabledScriptPtr,
-  // IonCompilingScriptPtr or a valid IonScript*.
-  GCStructPtr<IonScript*> ionScript_;
+  GCPtr<JSScript*> owningScript_;
 
   // For functions that need a CallObject and/or NamedLambdaObject, the template
   // objects used by the Baseline JIT and Ion. If the function needs both a
   // named lambda object and a call object, the named lambda object template is
   // linked via the call object's enclosing environment. This field is set the
-  // first time the Baseline JIT compiles this script.
-  mozilla::Maybe<HeapPtr<EnvironmentObject*>> templateEnv_;
+  // first time the Baseline JIT compiles this script and
+  // |initializedTemplateEnv| records whether this has happened.
+  GCPtr<EnvironmentObject*> templateEnv_;
+
+  // Baseline code for the script or nullptr.
+  GCBuffer<BaselineScript*> baselineScript_;
+
+  // Ion code for this script or nullptr.
+  GCBuffer<IonScript*> ionScript_;
 
   // The size of this allocation.
   Offset endOffset_ = 0;
 
   // Analysis data computed lazily the first time this script is compiled or
   // inlined by WarpBuilder.
-  mozilla::Maybe<bool> usesEnvironmentChain_;
+  enum class UsesEnvironmentChain : uint8_t { Unknown = 0, Yes, No };
+  UsesEnvironmentChain usesEnvironmentChain_ = UsesEnvironmentChain::Unknown;
+
+  enum class ScriptState : uint8_t {
+    None = 0,
+    HasScript,
+    Queued,  // Only used for BaselineScript.
+    Compiling,
+    Disabled,
+  };
+  ScriptState baselineState_ = ScriptState::None;
+  ScriptState ionState_ = ScriptState::None;
 
   struct Flags {
     // True if this script entered Ion via OSR at a loop header.
     bool hadIonOSR : 1;
+    bool ranBytecodeAnalysis : 1;
+    bool initializedTemplateEnv : 1;
   };
   Flags flags_ = {};  // Zero-initialize flags.
 
@@ -402,6 +403,9 @@ class alignas(uintptr_t) JitScript final
   void setHadIonOSR() { flags_.hadIonOSR = true; }
   bool hadIonOSR() const { return flags_.hadIonOSR; }
 
+  void setRanBytecodeAnalysis() { flags_.ranBytecodeAnalysis = true; }
+  bool ranBytecodeAnalysis() const { return flags_.ranBytecodeAnalysis; }
+
   uint32_t numICEntries() const { return icScript_.numICEntries(); }
 
 #ifdef DEBUG
@@ -410,6 +414,7 @@ class alignas(uintptr_t) JitScript final
   void resetAllActiveFlags();
 
   void ensureProfileString(JSContext* cx, JSScript* script);
+  void ensureProfilerScriptSource(JSContext* cx, JSScript* script);
 
   const char* profileString() const {
     MOZ_ASSERT(profileString_);
@@ -423,8 +428,14 @@ class alignas(uintptr_t) JitScript final
   static constexpr size_t offsetOfBaselineScript() {
     return offsetof(JitScript, baselineScript_);
   }
+  static constexpr size_t offsetOfBaselineState() {
+    return offsetof(JitScript, baselineState_);
+  }
   static constexpr size_t offsetOfIonScript() {
     return offsetof(JitScript, ionScript_);
+  }
+  static constexpr size_t offsetOfIonState() {
+    return offsetof(JitScript, ionState_);
   }
   static constexpr size_t offsetOfICScript() {
     return offsetof(JitScript, icScript_);
@@ -433,9 +444,21 @@ class alignas(uintptr_t) JitScript final
     return offsetOfICScript() + ICScript::offsetOfWarmUpCount();
   }
 
+  static constexpr uint32_t firstSpecialScriptState() {
+    static_assert(ScriptState::HasScript < ScriptState::Queued);
+    static_assert(ScriptState::Compiling > ScriptState::Queued);
+    static_assert(ScriptState::Disabled > ScriptState::Queued);
+    return uint32_t(ScriptState::Queued);
+  }
+  static constexpr uint32_t queuedScriptState() {
+    return uint32_t(ScriptState::Queued);
+  }
+
   uint32_t warmUpCount() const { return icScript_.warmUpCount_; }
   void incWarmUpCount() { icScript_.warmUpCount_++; }
   void resetWarmUpCount(uint32_t count);
+
+  void setIonThreshold(uint32_t count) { icScript_.ionThreshold_ = count; }
 
   void prepareForDestruction(Zone* zone);
 
@@ -457,7 +480,7 @@ class alignas(uintptr_t) JitScript final
 
   void trace(JSTracer* trc);
   void traceWeak(JSTracer* trc);
-  void purgeStubs(JSScript* script, ICStubSpace& newStubSpace);
+  void purgeStubs(JSScript* script);
 
   void purgeInactiveICScripts();
 
@@ -467,12 +490,18 @@ class alignas(uintptr_t) JitScript final
 
   size_t allocBytes() const { return endOffset(); }
 
-  EnvironmentObject* templateEnvironment() const { return templateEnv_.ref(); }
+  EnvironmentObject* templateEnvironment() const {
+    MOZ_ASSERT(flags_.initializedTemplateEnv);
+    return templateEnv_;
+  }
 
   std::pair<CallObject*, NamedLambdaObject*> functionEnvironmentTemplates(
       JSFunction* fun) const;
 
-  bool usesEnvironmentChain() const { return *usesEnvironmentChain_; }
+  bool usesEnvironmentChain() const {
+    MOZ_RELEASE_ASSERT(usesEnvironmentChain_ != UsesEnvironmentChain::Unknown);
+    return usesEnvironmentChain_ == UsesEnvironmentChain::Yes;
+  }
 
   bool resetAllocSites(bool resetNurserySites, bool resetPretenuredSites);
   bool hasPretenuredAllocSites();
@@ -483,62 +512,88 @@ class alignas(uintptr_t) JitScript final
   bool hasEnvAllocSite() const { return icScript_.envAllocSite_; }
 
  private:
-  // Methods to set baselineScript_ to a BaselineScript*, nullptr, or
-  // BaselineDisabledScriptPtr.
-  void setBaselineScriptImpl(JSScript* script, BaselineScript* baselineScript);
-  void setBaselineScriptImpl(JS::GCContext* gcx, JSScript* script,
-                             BaselineScript* baselineScript);
+  void checkBaselineState() const {
+    MOZ_ASSERT((baselineState_ == ScriptState::HasScript) ==
+               bool(baselineScript_));
+  }
+  // Methods to set baselineScript_ and state flags.
+  void setBaselineScriptImpl(JSScript* script, BaselineScript* baselineScript,
+                             ScriptState baselineState);
+  void maybeRemoveFromCompileQueue(JSScript* script) {
+    if (isBaselineQueued()) {
+      script->realm()->jitRealm().removeFromCompileQueue(script);
+    }
+  }
 
  public:
   // Methods for getting/setting/clearing a BaselineScript*.
   bool hasBaselineScript() const {
-    bool res = baselineScript_ &&
-               baselineScript_ != BaselineDisabledScriptPtr &&
-               baselineScript_ != BaselineQueuedScriptPtr &&
-               baselineScript_ != BaselineCompilingScriptPtr;
-    MOZ_ASSERT_IF(!res, !hasIonScript());
-    return res;
+    checkBaselineState();
+    MOZ_ASSERT_IF(!baselineScript_, !hasIonScript());
+    return baselineScript_;
   }
   BaselineScript* baselineScript() const {
     MOZ_ASSERT(hasBaselineScript());
     return baselineScript_;
   }
+  BaselineScript* maybeBaselineScriptForProfiler() const {
+    // May be called by a profiler thread.
+    return baselineScript_;
+  }
   void setBaselineScript(JSScript* script, BaselineScript* baselineScript) {
+    MOZ_ASSERT(baselineScript);
     MOZ_ASSERT(!hasBaselineScript());
-    setBaselineScriptImpl(script, baselineScript);
+
+    maybeRemoveFromCompileQueue(script);
+    setBaselineScriptImpl(script, baselineScript, ScriptState::HasScript);
     MOZ_ASSERT(hasBaselineScript());
   }
   [[nodiscard]] BaselineScript* clearBaselineScript(JS::GCContext* gcx,
-                                                    JSScript* script) {
-    BaselineScript* baseline = baselineScript();
-    setBaselineScriptImpl(gcx, script, nullptr);
-    return baseline;
+                                                    JSScript* script);
+  void clearBaselineScriptOnFinalize(JS::GCContext* gcx);
+  bool isBaselineDisabled() const {
+    checkBaselineState();
+    return baselineState_ == ScriptState::Disabled;
+  }
+  void setIsBaselineDisabled() {
+    checkBaselineState();
+    MOZ_ASSERT(baselineScript_ == nullptr);
+    baselineState_ = ScriptState::Disabled;
   }
   bool isBaselineQueued() const {
-    return baselineScript_ == BaselineQueuedScriptPtr;
+    checkBaselineState();
+    return baselineState_ == ScriptState::Queued;
   }
   void clearIsBaselineQueued(JSScript* script) {
     MOZ_ASSERT(isBaselineQueued());
-    setBaselineScriptImpl(script, nullptr);
+    setBaselineScriptImpl(script, nullptr, ScriptState::None);
   }
   bool isBaselineCompiling() const {
-    return baselineScript_ == BaselineCompilingScriptPtr;
+    checkBaselineState();
+    return baselineState_ == ScriptState::Compiling;
   }
   void setIsBaselineCompiling(JSScript* script) {
     MOZ_ASSERT(baselineScript_ == nullptr);
-    setBaselineScriptImpl(script, BaselineCompilingScriptPtr);
+    MOZ_ASSERT(baselineState_ == ScriptState::None);
+    maybeRemoveFromCompileQueue(script);
+    baselineState_ = ScriptState::Compiling;
   }
   void clearIsBaselineCompiling(JSScript* script) {
     MOZ_ASSERT(isBaselineCompiling());
-    setBaselineScriptImpl(script, nullptr);
+    baselineState_ = ScriptState::None;
   }
 
  private:
-  // Methods to set ionScript_ to an IonScript*, nullptr, or one of the special
-  // Ion{Disabled,Compiling}ScriptPtr values.
+  void checkIonState() const {
+    MOZ_ASSERT(ionState_ != ScriptState::Queued);
+    MOZ_ASSERT((ionState_ == ScriptState::HasScript) == bool(ionScript_));
+  }
+
+  // Methods to set ionScript_ and state flags.
   void setIonScriptImpl(JS::GCContext* gcx, JSScript* script,
-                        IonScript* ionScript);
-  void setIonScriptImpl(JSScript* script, IonScript* ionScript);
+                        IonScript* ionScript, ScriptState ionState);
+  void setIonScriptImpl(JSScript* script, IonScript* ionScript,
+                        ScriptState ionState);
 
   // Helper that calls the passed function for the outer ICScript and for each
   // inlined ICScript.
@@ -550,38 +605,50 @@ class alignas(uintptr_t) JitScript final
  public:
   // Methods for getting/setting/clearing an IonScript*.
   bool hasIonScript() const {
-    bool res = ionScript_ && ionScript_ != IonDisabledScriptPtr &&
-               ionScript_ != IonCompilingScriptPtr;
-    MOZ_ASSERT_IF(res, baselineScript_);
-    return res;
+    checkIonState();
+    MOZ_ASSERT_IF(ionScript_, baselineScript_);
+    return ionScript_;
   }
   IonScript* ionScript() const {
     MOZ_ASSERT(hasIonScript());
     return ionScript_;
   }
+  IonScript* maybeIonScriptForProfiler() const {
+    // May be called by a profiler thread.
+    return ionScript_;
+  }
   void setIonScript(JSScript* script, IonScript* ionScript) {
+    MOZ_ASSERT(ionScript);
     MOZ_ASSERT(!hasIonScript());
-    setIonScriptImpl(script, ionScript);
+    setIonScriptImpl(script, ionScript, ScriptState::HasScript);
     MOZ_ASSERT(hasIonScript());
   }
-  [[nodiscard]] IonScript* clearIonScript(JS::GCContext* gcx,
-                                          JSScript* script) {
-    IonScript* ion = ionScript();
-    setIonScriptImpl(gcx, script, nullptr);
-    return ion;
+  [[nodiscard]] IonScript* clearIonScript(JS::GCContext* gcx, JSScript* script);
+  void clearIonScriptOnFinalize(JS::GCContext* gcx);
+
+  bool isIonDisabled() const {
+    checkIonState();
+    return ionState_ == ScriptState::Disabled;
+  }
+  void setIsIonDisabled() {
+    checkIonState();
+    MOZ_ASSERT(ionScript_ == nullptr);
+    ionState_ = ScriptState::Disabled;
   }
 
   // Methods for off-thread compilation.
   bool isIonCompilingOffThread() const {
-    return ionScript_ == IonCompilingScriptPtr;
+    checkIonState();
+    return ionState_ == ScriptState::Compiling;
   }
   void setIsIonCompilingOffThread(JSScript* script) {
     MOZ_ASSERT(ionScript_ == nullptr);
-    setIonScriptImpl(script, IonCompilingScriptPtr);
+    MOZ_ASSERT(ionState_ == ScriptState::None);
+    setIonScriptImpl(script, nullptr, ScriptState::Compiling);
   }
   void clearIsIonCompilingOffThread(JSScript* script) {
     MOZ_ASSERT(isIonCompilingOffThread());
-    setIonScriptImpl(script, nullptr);
+    setIonScriptImpl(script, nullptr, ScriptState::None);
   }
   ICScript* icScript() { return &icScript_; }
 
@@ -620,17 +687,19 @@ class MOZ_RAII AutoKeepJitScripts {
   jit::JitZone* zone_;
   bool prev_;
 
-  AutoKeepJitScripts(const AutoKeepJitScripts&) = delete;
-  void operator=(const AutoKeepJitScripts&) = delete;
-
  public:
   explicit inline AutoKeepJitScripts(JSContext* cx);
   inline ~AutoKeepJitScripts();
+
+  AutoKeepJitScripts(const AutoKeepJitScripts&) = delete;
+  void operator=(const AutoKeepJitScripts&) = delete;
 };
 
 // Mark ICScripts on the stack as active, so that they are not discarded
-// during GC, and copy active Baseline IC stubs to the new stub space.
-void MarkActiveICScriptsAndCopyStubs(Zone* zone, ICStubSpace& newStubSpace);
+// during GC, and copy active Baseline IC stubs to their realm's stub space.
+// Frames in realms that are preserving their JIT code are ignored because
+// their stubs are not discarded.
+void MarkActiveICScriptsAndCopyStubs(Zone* zone);
 
 #ifdef JS_STRUCTURED_SPEW
 void JitSpewBaselineICStats(JSScript* script, const char* dumpReason);

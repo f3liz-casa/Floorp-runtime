@@ -9,15 +9,13 @@ const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
   AppInfo: "chrome://remote/content/shared/AppInfo.sys.mjs",
   assert: "chrome://remote/content/shared/webdriver/Assert.sys.mjs",
+  browserVersionMatches:
+    "chrome://remote/content/shared/webdriver/BrowserVersion.sys.mjs",
   error: "chrome://remote/content/shared/webdriver/Errors.sys.mjs",
   pprint: "chrome://remote/content/shared/Format.sys.mjs",
   truncate: "chrome://remote/content/shared/Format.sys.mjs",
   UserPromptHandler:
     "chrome://remote/content/shared/webdriver/UserPromptHandler.sys.mjs",
-});
-
-ChromeUtils.defineLazyGetter(lazy, "isHeadless", () => {
-  return Cc["@mozilla.org/gfx/info;1"].getService(Ci.nsIGfxInfo).isHeadless;
 });
 
 ChromeUtils.defineLazyGetter(lazy, "userAgent", () => {
@@ -28,9 +26,17 @@ ChromeUtils.defineLazyGetter(lazy, "userAgent", () => {
 
 XPCOMUtils.defineLazyPreferenceGetter(
   lazy,
-  "shutdownTimeout",
+  "asyncShutdownCrashTimeout",
   "toolkit.asyncshutdown.crash_timeout"
 );
+
+XPCOMUtils.defineLazyPreferenceGetter(
+  lazy,
+  "asyncShutdownCrashAdditionalWait",
+  "toolkit.asyncshutdown.crash_timeout_additional_wait"
+);
+
+const TIMEOUT_SHUTDOWN_EXTRA_WAIT = 3000;
 
 // List of capabilities which are only relevant for Webdriver Classic.
 export const WEBDRIVER_CLASSIC_CAPABILITIES = [
@@ -84,39 +90,23 @@ export class Timeouts {
     let t = new Timeouts();
 
     for (let [type, ms] of Object.entries(json)) {
-      switch (type) {
-        case "implicit":
-          t.implicit = lazy.assert.positiveInteger(
-            ms,
-            `Expected "${type}" to be a positive integer, ` +
-              lazy.pprint`got ${ms}`
-          );
-          break;
-
-        case "script":
-          if (ms !== null) {
-            lazy.assert.positiveInteger(
-              ms,
-              `Expected "${type}" to be a positive integer, ` +
-                lazy.pprint`got ${ms}`
-            );
-          }
-          t.script = ms;
-          break;
-
-        case "pageLoad":
-          t.pageLoad = lazy.assert.positiveInteger(
-            ms,
-            `Expected "${type}" to be a positive integer, ` +
-              lazy.pprint`got ${ms}`
-          );
-          break;
-
-        default:
-          throw new lazy.error.InvalidArgumentError(
-            `Unrecognized timeout: ${type}`
-          );
+      const supportedTimeouts = ["implicit", "pageLoad", "script"];
+      if (!supportedTimeouts.includes(type)) {
+        throw new lazy.error.InvalidArgumentError(
+          `Expected type of timeout to be one of "${supportedTimeouts.join(", ")}", ` +
+            lazy.pprint`got ${type}`
+        );
       }
+
+      if (ms !== null) {
+        lazy.assert.positiveInteger(
+          ms,
+          `Expected "${type}" to be a positive integer, ` +
+            lazy.pprint`got ${ms}`
+        );
+      }
+
+      t[type] = ms;
     }
 
     return t;
@@ -486,6 +476,8 @@ export class ProxyConfiguration {
 }
 
 export class Capabilities extends Map {
+  #isBidi;
+
   /**
    * WebDriver session capabilities representation.
    *
@@ -500,16 +492,17 @@ export class Capabilities extends Map {
       ["browserVersion", lazy.AppInfo.version],
       ["platformName", getWebDriverPlatformName()],
       ["proxy", new ProxyConfiguration()],
+      ["setWindowRect", !lazy.AppInfo.isAndroid],
       ["unhandledPromptBehavior", new lazy.UserPromptHandler()],
       ["userAgent", lazy.userAgent],
 
       // Gecko specific capabilities
       ["moz:buildID", lazy.AppInfo.appBuildID],
-      ["moz:headless", lazy.isHeadless],
+      ["moz:headless", lazy.AppInfo.isHeadless],
       ["moz:platformVersion", Services.sysinfo.getProperty("version")],
       ["moz:processID", lazy.AppInfo.processID],
       ["moz:profile", maybeProfile()],
-      ["moz:shutdownTimeout", lazy.shutdownTimeout],
+      ["moz:shutdownTimeout", getShutdownTimeout()],
     ];
 
     if (!isBidi) {
@@ -517,9 +510,9 @@ export class Capabilities extends Map {
       defaults.push(
         ["pageLoadStrategy", PageLoadStrategy.Normal],
         ["timeouts", new Timeouts()],
-        ["setWindowRect", !lazy.AppInfo.isAndroid],
         ["strictFileInteractability", false],
 
+        // Gecko specific capabilities
         ["moz:accessibilityChecks", false],
         ["moz:webdriverClick", true],
         ["moz:windowless", false]
@@ -527,6 +520,8 @@ export class Capabilities extends Map {
     }
 
     super(defaults);
+
+    this.#isBidi = isBidi;
   }
 
   /**
@@ -557,12 +552,17 @@ export class Capabilities extends Map {
   toJSON() {
     let marshalled = marshal(this);
 
-    // Always return the proxy capability even if it's empty
-    if (!("proxy" in marshalled)) {
-      marshalled.proxy = {};
+    if (!this.#isBidi) {
+      // For classic WebDriver, proxy is always returned at the moment even when not configured.
+      // See as well: https://github.com/w3c/webdriver/issues/1813
+      if (!("proxy" in marshalled)) {
+        marshalled.proxy = {};
+      }
+
+      // Don't add timeouts which is a WebDriver classic specific capability.
+      marshalled.timeouts = super.get("timeouts");
     }
 
-    marshalled.timeouts = super.get("timeouts");
     marshalled.unhandledPromptBehavior = super.get("unhandledPromptBehavior");
 
     return marshalled;
@@ -728,6 +728,11 @@ export class Capabilities extends Map {
             );
           }
           break;
+
+        case "moz:userContext":
+          throw new lazy.error.InvalidArgumentError(
+            `"${k}" is a readonly capability and cannot be requested`
+          );
       }
       capabilities.set(k, v);
     }
@@ -863,6 +868,11 @@ export class Capabilities extends Map {
         }
         return value;
 
+      case "moz:userContext":
+        throw new lazy.error.InvalidArgumentError(
+          `"${name}" is a readonly capability and cannot be requested`
+        );
+
       default:
         lazy.assert.string(
           name,
@@ -880,6 +890,17 @@ export class Capabilities extends Map {
         );
     }
   }
+}
+
+function getShutdownTimeout() {
+  // Clients should wait at least this long before forcefully terminating
+  // Firefox. This gives the shutdown hang monitor enough time to detect
+  // and terminate the process in case of a shutdown hang.
+  return (
+    lazy.asyncShutdownCrashTimeout +
+    lazy.asyncShutdownCrashAdditionalWait +
+    TIMEOUT_SHUTDOWN_EXTRA_WAIT
+  );
 }
 
 function getWebDriverBrowserName() {
@@ -1056,7 +1077,7 @@ export function validateCapabilities(capabilities) {
  * @param {object} params.capabilities
  *     Capabilities which need to be processed.
  *
- * @returns {object} Processed capabilities.
+ * @returns {object|null} Processed capabilities, or null if none match.
  *
  * @throws {InvalidArgumentError}
  *     If <var>capabilities</var> do not satisfy the criteria.
@@ -1092,11 +1113,30 @@ export function processCapabilities(params) {
     mergedCapabilities.push(merged);
   });
 
-  // TODO: Bug 1836288. Implement the capability matching logic
-  // for "browserName", "browserVersion", "platformName", and
-  // "unhandledPromptBehavior" features,
-  // for now we can just pick the first merged capability.
-  const matchedCapabilities = mergedCapabilities[0];
+  const browserName = getWebDriverBrowserName();
+  const platformName = getWebDriverPlatformName();
+  const browserVersion = lazy.AppInfo.version;
+  for (const candidate of mergedCapabilities) {
+    if (
+      ("browserName" in candidate && candidate.browserName !== browserName) ||
+      ("platformName" in candidate && candidate.platformName !== platformName)
+    ) {
+      continue;
+    }
 
-  return matchedCapabilities;
+    if ("browserVersion" in candidate) {
+      if (
+        !lazy.browserVersionMatches(browserVersion, candidate.browserVersion)
+      ) {
+        continue;
+      }
+      candidate.browserVersion = browserVersion;
+    }
+
+    // TODO Bug 1862018. Reconsider when supporting multiple sessions.
+    // With only one session allowed, no existing prompt handler can conflict
+    // with a validated unhandledPromptBehavior capability.
+    return candidate;
+  }
+  return null;
 }

@@ -5,19 +5,20 @@
 
 import itertools
 import json
-import math
 import os
 import posixpath
 import sys
 
 import mozinfo
 
+TEST_SUMMARY_FILENAME = "summary.jsonl"
+
 
 class SingleTestMixin:
     """Utility functions for per-test testing like test verification and per-test coverage."""
 
     def __init__(self, **kwargs):
-        super(SingleTestMixin, self).__init__(**kwargs)
+        super().__init__(**kwargs)
 
         self.suites = {}
         self.tests_downloaded = False
@@ -27,6 +28,7 @@ class SingleTestMixin:
         # Use self._map_test_path_to_source(test_machine_path, source_path) to add a mapping.
         self.test_src_path = {}
         self.per_test_log_index = 1
+        self.test_summary_started = False
 
     def _map_test_path_to_source(self, test_machine_path, source_path):
         test_machine_path = test_machine_path.replace(os.sep, posixpath.sep)
@@ -38,7 +40,20 @@ class SingleTestMixin:
             return True
         return False
 
-    def _find_misc_tests(self, dirs, changed_files, gpu=False):
+    @staticmethod
+    def _tests_under(tests_by_path, paths):
+        prefixes = []
+        for path in paths:
+            path = path.replace(posixpath.sep, os.sep).rstrip(os.sep)
+            prefixes.append((path, path + os.sep))
+
+        return [
+            test
+            for test in tests_by_path
+            if any(test == path or test.startswith(prefix) for path, prefix in prefixes)
+        ]
+
+    def _find_misc_tests(self, dirs, changed_files, mozinfo, gpu=False):
         manifests = [
             (
                 os.path.join(dirs["abs_mochitest_dir"], "tests", "mochitest.toml"),
@@ -63,7 +78,6 @@ class SingleTestMixin:
                 "xpcshell",
             ),
         ]
-        is_fission = "fission.autostart=true" in self.config.get("extra_prefs", [])
         tests_by_path = {}
         all_disabled = []
         #  HACK: import here so we don't need import for rest of class
@@ -163,6 +177,15 @@ class SingleTestMixin:
                 % (path, len(man.files))
             )
 
+        if self.config.get("verify_paths"):
+            requested_paths = changed_files
+            changed_files = self._tests_under(tests_by_path, requested_paths)
+            if not changed_files:
+                self.warning(
+                    "Per-test run found no test under the requested paths: "
+                    + ", ".join(sorted(requested_paths))
+                )
+
         # for each changed file, determine if it is a test file, and what suite it is in
         for file in changed_files:
             # manifest paths use os.sep (like backslash on Windows) but
@@ -189,7 +212,7 @@ class SingleTestMixin:
                 )
                 continue
 
-            if is_fission and (
+            if mozinfo.info["fission"] and (
                 (entry[0] == "mochitest-a11y") or (entry[0] == "mochitest-chrome")
             ):
                 self.info(
@@ -276,6 +299,9 @@ class SingleTestMixin:
         import manifest as wptmanifest
 
         tests_root = os.path.join(dirs["abs_wpttest_dir"], "tests")
+        test_types = {"testharness", "reftest", "wdspec", "crashtest"}
+        if mozinfo.info.get("buildapp") != "mobile/android":
+            test_types.add("print-reftest")
 
         for extra in ("", "mozilla"):
             base_path = os.path.join(dirs["abs_wpttest_dir"], extra)
@@ -286,13 +312,7 @@ class SingleTestMixin:
             repo_tests_path = os.path.join("testing", "web-platform", extra, "tests")
             tests_path = os.path.join("tests", "web-platform", extra, "tests")
             for type, path, test in man:
-                if type not in [
-                    "testharness",
-                    "reftest",
-                    "wdspec",
-                    "crashtest",
-                    "print-reftest",
-                ]:
+                if type not in test_types:
                     continue
                 repo_path = os.path.join(repo_tests_path, path)
                 # manifest paths use os.sep (like backslash on Windows) but
@@ -342,19 +362,60 @@ class SingleTestMixin:
 
         dirs = self.query_abs_dirs()
         mozinfo.find_and_update_from_json(dirs["abs_test_install_dir"])
-        e10s = self.config.get("e10s", False)
-        mozinfo.update({"e10s": e10s})
-        is_fission = "fission.autostart=true" in self.config.get("extra_prefs", [])
-        mozinfo.update({"fission": is_fission})
-        headless = self.config.get("headless", False)
-        mozinfo.update({"headless": headless})
         if mozinfo.info["buildapp"] == "mobile/android":
             # extra android mozinfo normally comes from device queries, but this
             # code may run before the device is ready, so rely on configuration
-            mozinfo.update(
-                {"android_version": str(self.config.get("android_version", 24))}
-            )
+            from mozinfo.platforminfo import android_api_to_os_version
+
+            mozinfo.update({
+                "android_version": str(self.config.get("android_version", 34))
+            })
+            mozinfo.update({
+                "os_version": android_api_to_os_version(
+                    self.config.get("android_version", 34)
+                )
+            })
             mozinfo.update({"is_emulator": self.config.get("is_emulator", True)})
+
+        # variants
+        mozinfo.update({"e10s": self.config.get("e10s", True)})
+        mozinfo.update({
+            "fission": "fission.autostart=false"
+            not in self.config.get("extra_prefs", [])
+        })
+        mozinfo.update({"headless": self.config.get("headless", False)})
+        mozinfo.update({"a11y_checks": self.config.get("a11y_checks", False)})
+        mozinfo.update({
+            "swgl": "gfx.webrender.software=true" in self.config.get("extra_prefs", [])
+        })
+        mozinfo.update({
+            "wmfme": "media-engine-compatible" in self.config.get("test_tags", [])
+        })
+        mozinfo.update({
+            "emewmf": "media.wmf.media-engine.enabled=2"
+            in self.config.get("extra_prefs", [])
+        })
+        mozinfo.update({"mda_gpu": "media-gpu" in self.config.get("test_tags", [])})
+        mozinfo.update({
+            "nogpu": "layers.gpu-process.enabled=false"
+            in self.config.get("extra_prefs", [])
+        })
+        mozinfo.update({"msix": "msix" in self.config.get("variant", "")})
+        mozinfo.update({
+            "vertical_tab": "vertical-tabs" in self.config.get("test_tags", [])
+        })
+        mozinfo.update({
+            "inc_origin_init": "inc-origin-init" in self.config.get("test_tags", [])
+        })
+        mozinfo.update({
+            "privateBrowsing": "privatebrowsing" in self.config.get("test_tags", [])
+        })
+        mozinfo.update({"sessionHistoryInParent": True})
+        mozinfo.update({"http2": self.config.get("useHttp2Server", False)})
+        mozinfo.update({"http3": self.config.get("useHttp3Server", False)})
+        mozinfo.update({"xorigin": self.config.get("enable_xorigin_tests", False)})
+        mozinfo.update({"condprof": self.config.get("conditioned_profile", False)})
+
         mozinfo.update({"verify": True})
         self.info("Per-test run using mozinfo: %s" % str(mozinfo.info))
 
@@ -385,11 +446,11 @@ class SingleTestMixin:
                     if changed.startswith(specified):
                         changed_and_specified.add(changed)
                         break
-            if changed_and_specified:
+            if changed_and_specified and not self.config.get("verify_paths"):
                 changed_files = changed_and_specified
             else:
-                # if specified paths do not match changed files, assume the
-                # specified paths are explicitly requested tests
+                # verify the specified paths themselves when asked to or when
+                # they do not match changed files
                 changed_files = set()
                 changed_files.update(specified_paths)
             self.info("Per-test run found explicit request in MOZHARNESS_TEST_PATHS:")
@@ -398,9 +459,9 @@ class SingleTestMixin:
         if self.config.get("per_test_category") == "web-platform":
             self._find_wpt_tests(dirs, changed_files)
         elif self.config.get("gpu_required", False) is not False:
-            self._find_misc_tests(dirs, changed_files, gpu=True)
+            self._find_misc_tests(dirs, changed_files, mozinfo, gpu=True)
         else:
-            self._find_misc_tests(dirs, changed_files)
+            self._find_misc_tests(dirs, changed_files, mozinfo)
 
         # per test mode run specific tests from any given test suite
         # _find_*_tests organizes tests to run into suites so we can
@@ -415,26 +476,31 @@ class SingleTestMixin:
             self.tests_downloaded = True
             return
 
-        files_per_chunk = total_tests / float(self.config.get("total_chunks", 1))
-        files_per_chunk = int(math.ceil(files_per_chunk))
-
-        chunk_number = int(self.config.get("this_chunk", 1))
-        suites = {}
-        start = (chunk_number - 1) * files_per_chunk
-        end = chunk_number * files_per_chunk
-        current = -1
-        for suite in self.suites:
-            for test in self.suites[suite]:
-                current += 1
-                if current >= start and current < end:
-                    if suite not in suites:
-                        suites[suite] = []
-                    suites[suite].append(test)
-            if current >= end:
-                break
-
-        self.suites = suites
+        self.suites = self._chunk_suites(
+            int(self.config.get("total_chunks", 1)),
+            int(self.config.get("this_chunk", 1)),
+        )
         self.tests_downloaded = True
+
+    def _chunk_suites(self, total_chunks, this_chunk):
+        """Return the share of self.suites that this chunk should run.
+
+        Each chunk takes every total_chunks-th test, so that all chunks get the
+        same mix of suites, as the decision task sizes them from the time each
+        suite takes. The suites are sorted because they are built by iterating
+        a set of paths, whose order varies between processes: every chunk has
+        to stride through the same list for the chunks to together cover each
+        test once.
+        """
+        tests = [
+            (suite, test)
+            for suite in sorted(self.suites)
+            for test in sorted(self.suites[suite])
+        ]
+        suites = {}
+        for suite, test in tests[this_chunk - 1 :: total_chunks]:
+            suites.setdefault(suite, []).append(test)
+        return suites
 
     def query_args(self, suite):
         """
@@ -502,13 +568,12 @@ class SingleTestMixin:
                     if key in all_suites.keys()
                 )
                 self.info("Per-test suites: %s" % suites)
-            else:
-                # Until test zips are downloaded, manifests are not available,
-                # so it is not possible to determine which suites are active/
-                # required for per-test mode; assume all suites from supported
-                # suite categories are required.
-                if category in ["mochitest", "xpcshell", "reftest"]:
-                    suites = all_suites
+            # Until test zips are downloaded, manifests are not available,
+            # so it is not possible to determine which suites are active/
+            # required for per-test mode; assume all suites from supported
+            # suite categories are required.
+            elif category in ["mochitest", "xpcshell", "reftest"]:
+                suites = all_suites
         return suites
 
     def log_per_test_status(self, test_name, tbpl_status, log_level):
@@ -537,8 +602,8 @@ class SingleTestMixin:
 
     def get_indexed_logs(self, dir, test_suite):
         """
-        Per-test tasks need distinct file names for the raw and errorsummary logs
-        on each run.
+        Per-test tasks need distinct file names for the raw and errorsummary
+        logs on each run.
         """
         index = ""
         if self.verify_enabled or self.per_test_coverage:
@@ -549,3 +614,20 @@ class SingleTestMixin:
             dir, "%s%s_errorsummary.log" % (test_suite, index)
         )
         return raw_log_file, error_summary_file
+
+    def query_test_summary_file(self, dir, suite_definition):
+        """
+        Path of the task's summary.jsonl if the suite definition opts in with
+        `test_summary`, else None.
+
+        Every harness run of the task appends to the same file, so the first
+        call starts it over.
+        """
+        if not suite_definition.get("test_summary"):
+            return None
+        path = os.path.join(dir, TEST_SUMMARY_FILENAME)
+        if not self.test_summary_started:
+            self.test_summary_started = True
+            os.makedirs(dir, exist_ok=True)
+            open(path, "w", encoding="utf-8").close()
+        return path

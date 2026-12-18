@@ -34,10 +34,6 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #ifndef _ice_socket_h
 #define _ice_socket_h
-#ifdef __cplusplus
-using namespace std;
-extern "C" {
-#endif /* __cplusplus */
 
 typedef struct nr_ice_stun_ctx_ {
   int type;
@@ -83,7 +79,7 @@ typedef struct nr_ice_socket_ {
 typedef STAILQ_HEAD(nr_ice_socket_head_,nr_ice_socket_) nr_ice_socket_head;
 
 int nr_ice_socket_create(struct nr_ice_ctx_ *ctx, struct nr_ice_component_ *comp, nr_socket *nsock, int type, nr_ice_socket **sockp);
-int nr_ice_socket_destroy(nr_ice_socket **isock);
+void nr_ice_socket_destroy(nr_ice_socket **isock);
 int nr_ice_socket_close(nr_ice_socket *isock);
 int nr_ice_socket_register_stun_client(nr_ice_socket *sock, nr_stun_client_ctx *srv,void **handle);
 int nr_ice_socket_register_stun_server(nr_ice_socket *sock, nr_stun_server_ctx *srv,void **handle);
@@ -91,8 +87,5 @@ int nr_ice_socket_register_turn_client(nr_ice_socket *sock, nr_turn_client_ctx *
 int nr_ice_socket_deregister(nr_ice_socket *sock, void *handle);
 void nr_ice_socket_failed(nr_ice_socket *sock);
 
-#ifdef __cplusplus
-}
-#endif /* __cplusplus */
 #endif
 

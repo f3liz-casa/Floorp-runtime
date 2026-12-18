@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -15,7 +13,6 @@
 #include "mozilla/OriginAttributes.h"
 #include "mozilla/PrincipalHashKey.h"
 #include "mozilla/ScopeExit.h"
-#include "mozilla/StoragePrincipalHelper.h"
 #include "mozilla/dom/CanonicalBrowsingContext.h"
 #include "mozilla/dom/ContentChild.h"
 #include "mozilla/dom/LocalStorageCommon.h"
@@ -33,6 +30,21 @@
 namespace mozilla::dom {
 
 using namespace StorageUtils;
+
+static bool ExactDomainMatch(const nsACString& aOriginKey,
+                             const nsACString& aOriginScope) {
+  // aOriginScope is reversed domain with trailing dot.
+  // e.g: example.com => moc.elpmaxe. (see StorageUtils.cpp)
+  // aOriginKey is reversed domain with trailing dot, plus ":",
+  // scheme, and optional port. e.g: moc.elpmaxe.:http:80 (see
+  // https://searchfox.org/firefox-main/rev/987f566373ea82403c5c1235b219bd9e7d56a4aa/caps/BasePrincipal.cpp#1539)
+  // To check if it is an exact match, we need to ensure that aOriginKey starts
+  // with aOriginScope and the first character immediately following the
+  // matching part is ":". i.e: Domain part of aOriginKey is identical to
+  // aOriginScope.
+  return StringBeginsWith(aOriginKey, aOriginScope) &&
+         aOriginKey.CharAt(aOriginScope.Length()) == ':';
+}
 
 // Parent process, background thread hashmap that stores top context id and
 // manager pair.
@@ -95,12 +107,8 @@ bool RecvLoadSessionStorageData(
   }
 
   for (const auto& cacheInit : aCacheCopyList) {
-    OriginAttributes attrs;
-    StoragePrincipalHelper::GetOriginAttributes(cacheInit.principalInfo(),
-                                                attrs);
-
     nsAutoCString originAttrs;
-    attrs.CreateSuffix(originAttrs);
+    cacheInit.principal()->OriginAttributesRef().CreateSuffix(originAttrs);
 
     manager->UpdateData(originAttrs, cacheInit.originKey(), cacheInit.data());
   }
@@ -151,7 +159,10 @@ bool RecvClearStoragesForOrigin(const nsACString& aOriginAttrs,
 }
 
 void SessionStorageManagerBase::ClearStoragesInternal(
-    const OriginAttributesPattern& aPattern, const nsACString& aOriginScope) {
+    const OriginAttributesPattern& aPattern, const nsACString& aOriginScope,
+    DomainMatchingMode aMode) {
+  const bool isExactMatch = aMode == DomainMatchingMode::EXACT_MATCH;
+
   for (const auto& oaEntry : mOATable) {
     OriginAttributes oa;
     DebugOnly<bool> ok = oa.PopulateFromSuffix(oaEntry.GetKey());
@@ -161,10 +172,13 @@ void SessionStorageManagerBase::ClearStoragesInternal(
       continue;
     }
 
-    OriginKeyHashTable* table = oaEntry.GetWeak();
+    OriginKeyHashTable* table = oaEntry.GetRawPtr();
     for (const auto& originKeyEntry : *table) {
       if (aOriginScope.IsEmpty() ||
-          StringBeginsWith(originKeyEntry.GetKey(), aOriginScope)) {
+          (!isExactMatch &&
+           StringBeginsWith(originKeyEntry.GetKey(), aOriginScope)) ||
+          (isExactMatch &&
+           ExactDomainMatch(originKeyEntry.GetKey(), aOriginScope))) {
         const auto cache = originKeyEntry.GetData()->mCache;
         cache->Clear(false);
         cache->ResetWriteInfos();
@@ -181,7 +195,7 @@ void SessionStorageManagerBase::ClearStoragesForOriginInternal(
       continue;
     }
 
-    OriginKeyHashTable* table = oaEntry.GetWeak();
+    OriginKeyHashTable* table = oaEntry.GetRawPtr();
     for (const auto& originKeyEntry : *table) {
       // Match exact origin (without origin attrs).
       if (originKeyEntry.GetKey() != aOriginKey) {
@@ -207,7 +221,7 @@ SessionStorageManagerBase::GetOriginRecord(
         ->LookupOrInsertWith(
             aOriginKey,
             [&] {
-              auto newOriginRecord = MakeUnique<OriginRecord>();
+              auto newOriginRecord = std::make_unique<OriginRecord>();
               if (aCloneFrom) {
                 newOriginRecord->mCache = aCloneFrom->Clone();
               } else {
@@ -444,7 +458,7 @@ void SessionStorageManager::CheckpointDataInternal(
     return;
   }
 
-  Unused << cacheActor->SendCheckpoint(writeInfos);
+  (void)cacheActor->SendCheckpoint(writeInfos);
 
   aCache.ResetWriteInfos();
 }
@@ -626,22 +640,28 @@ SessionStorageManager::CheckStorage(nsIPrincipal* aPrincipal, Storage* aStorage,
 }
 
 void SessionStorageManager::ClearStorages(
-    const OriginAttributesPattern& aPattern, const nsACString& aOriginScope) {
+    const OriginAttributesPattern& aPattern, const nsACString& aOriginScope,
+    DomainMatchingMode aMode) {
   if (CanLoadData()) {
     nsresult rv = EnsureManager();
     if (NS_WARN_IF(NS_FAILED(rv))) {
       return;
     }
 
-    mActor->SendClearStorages(aPattern, nsCString(aOriginScope));
+    mActor->SendClearStorages(aPattern, nsCString(aOriginScope), aMode);
   }
 
-  ClearStoragesInternal(aPattern, aOriginScope);
+  ClearStoragesInternal(aPattern, aOriginScope, aMode);
 }
 
 nsresult SessionStorageManager::Observe(
     const char* aTopic, const nsAString& aOriginAttributesPattern,
     const nsACString& aOriginScope) {
+  // StorageObserver only holds a weak pointer to us. Parsing the pattern can
+  // GC, which can finish an in-progress cycle collection and destroy this
+  // manager if its BrowsingContext has been discarded.
+  RefPtr<SessionStorageManager> kungFuDeathGrip = this;
+
   OriginAttributesPattern pattern;
   if (!pattern.Init(aOriginAttributesPattern)) {
     NS_ERROR("Cannot parse origin attributes pattern");
@@ -665,6 +685,13 @@ nsresult SessionStorageManager::Observe(
   // for the given domain and subdomains.
   if (!strcmp(aTopic, "browser:purge-sessionStorage")) {
     ClearStorages(pattern, aOriginScope);
+    return NS_OK;
+  }
+
+  // Clear everything (including so and pb data) from caches and database
+  // for the given domain.
+  if (!strcmp(aTopic, "extension:purge-sessionStorage")) {
+    ClearStorages(pattern, aOriginScope, DomainMatchingMode::EXACT_MATCH);
     return NS_OK;
   }
 
@@ -831,14 +858,14 @@ void BackgroundSessionStorageManager::GetData(
     for (auto* cacheActor :
          managerActor->ManagedPBackgroundSessionStorageCacheParent()) {
       auto* cache = static_cast<SessionStorageCacheParent*>(cacheActor);
-      ::mozilla::ipc::PrincipalInfo info = cache->PrincipalInfo();
-
-      OriginAttributes attributes;
-      StoragePrincipalHelper::GetOriginAttributes(cache->PrincipalInfo(),
-                                                  attributes);
+      auto principalOrErr = PrincipalInfoToPrincipal(cache->PrincipalInfo());
+      if (NS_WARN_IF(principalOrErr.isErr())) {
+        continue;
+      }
+      RefPtr<nsIPrincipal> principal = principalOrErr.unwrap().forget();
 
       nsAutoCString originAttrs;
-      attributes.CreateSuffix(originAttrs);
+      principal->OriginAttributesRef().CreateSuffix(originAttrs);
 
       auto* record =
           GetOriginRecord(originAttrs, cache->OriginKey(), false, nullptr);
@@ -856,10 +883,9 @@ void BackgroundSessionStorageManager::GetData(
         continue;
       }
 
-      SSCacheCopy& cacheCopy = *aCacheCopyList.AppendElement();
-      cacheCopy.originKey() = cache->OriginKey();
-      cacheCopy.principalInfo() = info;
-      cacheCopy.data().SwapElements(data);
+      aCacheCopyList.AppendElement(
+          SSCacheCopy(nsCString(cache->OriginKey()),
+                      WrapNotNull(std::move(principal)), std::move(data)));
     }
   }
 }
@@ -893,10 +919,11 @@ void BackgroundSessionStorageManager::UpdateData(
 }
 
 void BackgroundSessionStorageManager::ClearStorages(
-    const OriginAttributesPattern& aPattern, const nsACString& aOriginScope) {
+    const OriginAttributesPattern& aPattern, const nsACString& aOriginScope,
+    DomainMatchingMode aMode) {
   MOZ_ASSERT(XRE_IsParentProcess());
   ::mozilla::ipc::AssertIsOnBackgroundThread();
-  ClearStoragesInternal(aPattern, aOriginScope);
+  ClearStoragesInternal(aPattern, aOriginScope, aMode);
 }
 
 void BackgroundSessionStorageManager::ClearStoragesForOrigin(
@@ -939,7 +966,7 @@ void BackgroundSessionStorageManager::MaybeScheduleSessionStoreUpdate() {
       },
       this, StaticPrefs::browser_sessionstore_interval(),
       nsITimer::TYPE_ONE_SHOT,
-      "BackgroundSessionStorageManager::DispatchSessionStoreUpdate");
+      "BackgroundSessionStorageManager::DispatchSessionStoreUpdate"_ns);
 
   if (result.isErr()) {
     return;

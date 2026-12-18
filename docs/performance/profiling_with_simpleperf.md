@@ -14,7 +14,7 @@ format.
 
 `simpleperf` is in the Android NDK. It’s at `ndk-path/simpleperf/`.
 Make sure your Android NDK is somewhat recent. `r26c` seems to work well.
-If you have a mozilla-central checkout, you can run `./mach bootstrap` in it,
+If you have a Firefox checkout, you can run `./mach bootstrap` in it,
 pick `4. GeckoView/Firefox for Android`, accept all the licenses, and it
 will download the NDK to `~/.mozbuild/android-ndk-<version>`.
 
@@ -42,7 +42,7 @@ directory once profiling is done.
 `samply`.
 
 ```
-samply import perf.data --breakpad-symbol-server https://symbols.mozilla.org/
+samply import perf.data --breakpad-symbol-server https://symbols.mozilla.org/try/
 ```
 
 And that’s it! This should open a browser with the profile data. Example:
@@ -50,8 +50,8 @@ And that’s it! This should open a browser with the profile data. Example:
 
 The `--breakpad-symbol-server` argument is needed when you profile official
 Firefox Release / Nightly builds, in order to get Firefox C++ / Rust symbols. If
-you’re profiling a build with your own Gecko, you need to tell samply about your
-object directory: `--symbol-dir gecko-android-objdir/dist/bin`
+you’re profiling a local build (non-artifact), you need to tell samply about your
+object directory, with `--symbol-dir gecko-android-objdir/dist/bin`
 
 ## Advanced Usage
 

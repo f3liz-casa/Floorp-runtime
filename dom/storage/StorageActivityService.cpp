@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -34,11 +32,16 @@ static bool gStorageActivityShutdown = false;
 
 /* static */
 void StorageActivityService::SendActivity(nsIPrincipal* aPrincipal) {
-  MOZ_ASSERT(NS_IsMainThread());
-
   if (!aPrincipal || BasePrincipal::Cast(aPrincipal)->Kind() !=
                          BasePrincipal::eContentPrincipal) {
     // Only content principals.
+    return;
+  }
+
+  if (!NS_IsMainThread()) {
+    SchedulerGroup::Dispatch(NS_NewRunnableFunction(
+        "StorageActivityService::SendActivity",
+        [principal = nsCOMPtr{aPrincipal}]() { SendActivity(principal); }));
     return;
   }
 
@@ -59,24 +62,13 @@ void StorageActivityService::SendActivity(
     return;
   }
 
-  RefPtr<Runnable> r = NS_NewRunnableFunction(
-      "StorageActivityService::SendActivity", [aPrincipalInfo]() {
-        MOZ_ASSERT(NS_IsMainThread());
+  auto principalOrErr = mozilla::ipc::PrincipalInfoToPrincipal(aPrincipalInfo);
+  if (NS_WARN_IF(principalOrErr.isErr())) {
+    return;
+  }
 
-        auto principalOrErr =
-            mozilla::ipc::PrincipalInfoToPrincipal(aPrincipalInfo);
-
-        if (principalOrErr.isOk()) {
-          nsCOMPtr<nsIPrincipal> principal = principalOrErr.unwrap();
-          StorageActivityService::SendActivity(principal);
-        } else {
-          NS_WARNING(
-              "Could not obtain principal from "
-              "mozilla::ipc::PrincipalInfoToPrincipal");
-        }
-      });
-
-  SchedulerGroup::Dispatch(r.forget());
+  nsCOMPtr<nsIPrincipal> principal = principalOrErr.unwrap();
+  SendActivity(principal);
 }
 
 /* static */
@@ -99,7 +91,7 @@ void StorageActivityService::SendActivity(const nsACString& aOrigin) {
       });
 
   if (NS_IsMainThread()) {
-    Unused << r->Run();
+    (void)r->Run();
   } else {
     NS_DispatchToMainThread(r.forget());
   }
@@ -184,14 +176,12 @@ void StorageActivityService::SendActivityToParent(nsIPrincipal* aPrincipal) {
     return;
   }
 
-  mozilla::ipc::PrincipalInfo principalInfo;
-  nsresult rv =
-      mozilla::ipc::PrincipalToPrincipalInfo(aPrincipal, &principalInfo);
-  if (NS_WARN_IF(NS_FAILED(rv))) {
+  if (!::mozilla::ipc::BackgroundChild::ValidatePrincipal(aPrincipal, {})) {
+    MOZ_ASSERT_UNREACHABLE("ValidatePrincipal failure in SendActivityToParent");
     return;
   }
 
-  actor->SendStorageActivity(principalInfo);
+  actor->SendStorageActivity(WrapNotNull(aPrincipal));
 }
 
 NS_IMETHODIMP
@@ -279,13 +269,20 @@ StorageActivityService::MoveOriginInTime(nsIPrincipal* aPrincipal,
     return rv;
   }
 
-  mActivities.InsertOrUpdate(origin, aWhen / PR_USEC_PER_SEC);
+  mActivities.InsertOrUpdate(origin, aWhen);
   return NS_OK;
 }
 
 NS_IMETHODIMP
 StorageActivityService::TestOnlyReset() {
+  const bool shouldRemoveObserver = mActivities.Count() > 0;
   mActivities.Clear();
+  if (shouldRemoveObserver) {
+    nsCOMPtr<nsIObserverService> obs = mozilla::services::GetObserverService();
+    if (obs) {
+      obs->RemoveObserver(this, OBSERVER_TOPIC_IDLE_DAILY);
+    }
+  }
   return NS_OK;
 }
 

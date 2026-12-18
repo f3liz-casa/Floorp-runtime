@@ -18,6 +18,8 @@ class TestDispatcher(unittest.TestCase):
     """Tests dispatch related code"""
 
     def get_parser(self, config=None):
+        import mach.settings  # noqa need @SettingsProvider hook to execute
+
         mach = self.get_mach(Path("basic.py"))
 
         for provider in Registrar.settings_providers:
@@ -55,6 +57,39 @@ cmd_bar = cmd_bar --baz
         assert_bar_baz(["bar", "--baz"])
         assert_bar_baz(["baz"])
         assert_bar_baz(["cmd_bar"])
+
+    def test_custom_parser_extra_args_passthrough(self):
+        """Extra args captured by a custom parser's parse_known_args override
+        must not be clobbered by the dispatcher's REMAINDER handling."""
+        result, stdout, stderr = self._run_mach(
+            ["cmd_custom_parser", "-l", "test", "--no-configuration-cache"],
+            provider_files=Path("custom_parser.py"),
+        )
+        self.assertEqual(result, 0)
+        self.assertIn("--no-configuration-cache", stdout)
+
+    def test_custom_parser_no_extra_args(self):
+        result, stdout, stderr = self._run_mach(
+            ["cmd_custom_parser", "-l", "test"],
+            provider_files=Path("custom_parser.py"),
+        )
+        self.assertEqual(result, 0)
+
+    def assert_help_keeps_raw_description(self, argv):
+        _, stdout, _ = self._run_mach(argv, provider_files=Path("custom_parser.py"))
+        self.assertIn(
+            "Raw description.\n\n  first   column\n  second  column\n", stdout
+        )
+
+    def test_custom_parser_help_raw_description(self):
+        self.assert_help_keeps_raw_description(["help", "cmd_raw_description"])
+
+    def test_custom_parser_subcommand_help_raw_description(self):
+        self.assert_help_keeps_raw_description([
+            "help",
+            "cmd_raw_description_main",
+            "sub",
+        ])
 
 
 if __name__ == "__main__":

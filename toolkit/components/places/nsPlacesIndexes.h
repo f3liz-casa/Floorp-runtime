@@ -1,15 +1,16 @@
-/* -*- Mode: C++; tab-width: 2; indent-tabs-mode: nil; c-basic-offset: 2 -*-
- * vim: sw=2 ts=2 et lcs=trail\:.,tab\:>~ :
- * This Source Code Form is subject to the terms of the Mozilla Public
+/* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#ifndef nsPlacesIndexes_h__
-#define nsPlacesIndexes_h__
+#ifndef nsPlacesIndexes_h_
+#define nsPlacesIndexes_h_
 
-#define CREATE_PLACES_IDX(__name, __table, __columns, __type)                  \
-  nsLiteralCString("CREATE " __type " INDEX IF NOT EXISTS " __table "_" __name \
-                   " ON " __table " (" __columns ")")
+#define CREATE_IDX_IN_SCHEMA(__schema, __name, __table, __columns, __type)   \
+  nsLiteralCString("CREATE " __type " INDEX IF NOT EXISTS " __schema __table \
+                   "_" __name " ON " __table " (" __columns ")")
+
+#define CREATE_PLACES_IDX(__name, __table, __columns, __type) \
+  CREATE_IDX_IN_SCHEMA("", __name, __table, __columns, __type)
 
 /**
  * moz_places
@@ -106,6 +107,13 @@
 #define CREATE_IDX_MOZ_ICONS_ICONURLHASH \
   CREATE_PLACES_IDX("iconurlhashindex", "moz_icons", "fixed_icon_url_hash", "")
 
+// moz_icons_to_pages
+// Indexes the referencing column of the FOREIGN KEY (icon_id), so cascading
+// deletes from moz_icons and orphan-icon lookups don't scan the table.
+#define CREATE_IDX_MOZ_ICONS_TO_PAGES_ICON(__schema)                           \
+  CREATE_IDX_IN_SCHEMA(__schema, "iconindex", "moz_icons_to_pages", "icon_id", \
+                       "")
+
 // moz_places_metadata
 #define CREATE_IDX_MOZ_PLACES_METADATA_PLACECREATED                    \
   CREATE_PLACES_IDX("placecreated_uniqueindex", "moz_places_metadata", \
@@ -133,4 +141,4 @@
   CREATE_PLACES_IDX("placeidindex", "moz_newtab_shortcuts_interaction", \
                     "place_id", "")
 
-#endif  // nsPlacesIndexes_h__
+#endif  // nsPlacesIndexes_h_

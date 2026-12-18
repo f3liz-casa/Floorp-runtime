@@ -14,9 +14,12 @@
 #ifndef ProfileAdditionalInformation_h
 #define ProfileAdditionalInformation_h
 
-#include "SharedLibraries.h"
 #include "js/Value.h"
+#include "js/Utility.h"
+#include "js/ProfilingSources.h"
+#include "mozilla/SharedLibraries.h"
 #include "nsString.h"
+#include "nsTArray.h"
 
 namespace IPC {
 class MessageReader;
@@ -26,25 +29,72 @@ struct ParamTraits;
 }  // namespace IPC
 
 namespace mozilla {
+
+// Entry pairing ID strings with JS source data for WebChannel requests
+struct JSSourceEntry {
+  nsCString id;
+  ProfilerJSSourceData sourceData;
+
+  JSSourceEntry() = default;
+  JSSourceEntry(nsCString&& aId, ProfilerJSSourceData&& aSourceData)
+      : id(std::move(aId)), sourceData(std::move(aSourceData)) {}
+
+  // Size of the data written inline in an IPC message. The source map URL and
+  // the source text are excluded, as they're sent in a BigBuffer, which uses
+  // shared memory above BigBuffer::kShmemThreshold.
+  size_t InlineIPCSize() const {
+    return id.Length() + 3 * sizeof(uint32_t) +
+           sourceData.filePathLength() * sizeof(char);
+  }
+};
+
 // This structure contains additional information gathered while generating the
 // profile json and iterating the buffer.
 struct ProfileGenerationAdditionalInformation {
   ProfileGenerationAdditionalInformation() = default;
   explicit ProfileGenerationAdditionalInformation(
-      SharedLibraryInfo&& aSharedLibraries)
-      : mSharedLibraries(std::move(aSharedLibraries)) {}
+      SharedLibraryInfo&& aSharedLibraries,
+      nsTArray<JSSourceEntry>&& aJSSourceEntries)
+      : mSharedLibraries(std::move(aSharedLibraries)),
+        mJSSourceEntries(std::move(aJSSourceEntries)) {}
 
-  size_t SizeOf() const { return mSharedLibraries.SizeOf(); }
+  size_t InlineIPCSize() const {
+    size_t size = mSharedLibraries.SizeOf();
+
+    for (const auto& entry : mJSSourceEntries) {
+      size += entry.InlineIPCSize();
+    }
+
+    return size;
+  }
+
+  ProfileGenerationAdditionalInformation(
+      const ProfileGenerationAdditionalInformation& other) = delete;
+  ProfileGenerationAdditionalInformation& operator=(
+      const ProfileGenerationAdditionalInformation&) = delete;
+
+  ProfileGenerationAdditionalInformation(
+      ProfileGenerationAdditionalInformation&& other) = default;
+  ProfileGenerationAdditionalInformation& operator=(
+      ProfileGenerationAdditionalInformation&& other) = default;
 
   void Append(ProfileGenerationAdditionalInformation&& aOther) {
     mSharedLibraries.AddAllSharedLibraries(aOther.mSharedLibraries);
+    mJSSourceEntries.AppendElements(std::move(aOther.mJSSourceEntries));
   }
 
   void FinishGathering() { mSharedLibraries.DeduplicateEntries(); }
 
   void ToJSValue(JSContext* aCx, JS::MutableHandle<JS::Value> aRetVal) const;
 
+  friend IPC::ParamTraits<mozilla::ProfileGenerationAdditionalInformation>;
+
+ private:
+  JSString* MaybeCreateJSStringFromSourceData(
+      JSContext* aCx, const ProfilerJSSourceData& aSourceData) const;
+
   SharedLibraryInfo mSharedLibraries;
+  nsTArray<JSSourceEntry> mJSSourceEntries;
 };
 
 struct ProfileAndAdditionalInformation {
@@ -58,10 +108,19 @@ struct ProfileAndAdditionalInformation {
       : mProfile(std::move(aProfile)),
         mAdditionalInformation(Some(std::move(aAdditionalInformation))) {}
 
-  size_t SizeOf() const {
+  ProfileAndAdditionalInformation(const ProfileAndAdditionalInformation&) =
+      delete;
+  ProfileAndAdditionalInformation& operator=(
+      const ProfileAndAdditionalInformation&) = delete;
+
+  ProfileAndAdditionalInformation(ProfileAndAdditionalInformation&&) = default;
+  ProfileAndAdditionalInformation& operator=(
+      ProfileAndAdditionalInformation&&) = default;
+
+  size_t InlineIPCSize() const {
     size_t size = mProfile.Length();
     if (mAdditionalInformation.isSome()) {
-      size += mAdditionalInformation->SizeOf();
+      size += mAdditionalInformation->InlineIPCSize();
     }
     return size;
   }
@@ -75,6 +134,14 @@ namespace IPC {
 template <>
 struct ParamTraits<mozilla::ProfileGenerationAdditionalInformation> {
   typedef mozilla::ProfileGenerationAdditionalInformation paramType;
+
+  static void Write(MessageWriter* aWriter, const paramType& aParam);
+  static bool Read(MessageReader* aReader, paramType* aResult);
+};
+
+template <>
+struct ParamTraits<mozilla::ProfileAndAdditionalInformation> {
+  typedef mozilla::ProfileAndAdditionalInformation paramType;
 
   static void Write(MessageWriter* aWriter, const paramType& aParam);
   static bool Read(MessageReader* aReader, paramType* aResult);

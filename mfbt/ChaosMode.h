@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -7,11 +5,10 @@
 #ifndef mozilla_ChaosMode_h
 #define mozilla_ChaosMode_h
 
-#include "mozilla/Atomics.h"
-#include "mozilla/EnumSet.h"
+#include <cstdint>
 
-#include <stdint.h>
-#include <stdlib.h>
+#include "mozilla/Assertions.h"
+#include "mozilla/Atomics.h"
 
 namespace mozilla {
 
@@ -38,7 +35,7 @@ enum class ChaosFeature : uint32_t {
 
 namespace detail {
 extern MFBT_DATA Atomic<uint32_t, Relaxed> gChaosModeCounter;
-extern MFBT_DATA ChaosFeature gChaosFeatures;
+extern MFBT_DATA Atomic<uint32_t, Relaxed> gChaosFeatures;
 }  // namespace detail
 
 /**
@@ -49,12 +46,12 @@ extern MFBT_DATA ChaosFeature gChaosFeatures;
 class ChaosMode {
  public:
   static void SetChaosFeature(ChaosFeature aChaosFeature) {
-    detail::gChaosFeatures = aChaosFeature;
+    detail::gChaosFeatures = uint32_t(aChaosFeature);
   }
 
   static bool isActive(ChaosFeature aFeature) {
     return detail::gChaosModeCounter > 0 &&
-           (uint32_t(detail::gChaosFeatures) & uint32_t(aFeature));
+           (detail::gChaosFeatures & uint32_t(aFeature));
   }
 
   /**

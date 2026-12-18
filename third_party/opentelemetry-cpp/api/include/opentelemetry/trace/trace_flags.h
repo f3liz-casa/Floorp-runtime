@@ -5,6 +5,7 @@
 
 #include <cstdint>
 
+#include "opentelemetry/common/detail/ascii.h"
 #include "opentelemetry/nostd/span.h"
 #include "opentelemetry/version.h"
 
@@ -29,7 +30,7 @@ public:
 
   /**
    * Valid flags in W3C Trace Context version 2.
-   * See https://www.w3.org/TR/trace-context-1/#trace-flags
+   * See https://www.w3.org/TR/trace-context-2/#trace-flags
    */
   static constexpr uint8_t kAllW3CTraceContext2Flags = kIsSampled | kIsRandom;
 
@@ -44,9 +45,8 @@ public:
   // Populates the buffer with the lowercase base16 representation of the flags.
   void ToLowerBase16(nostd::span<char, 2> buffer) const noexcept
   {
-    constexpr char kHex[] = "0123456789ABCDEF";
-    buffer[0]             = kHex[(rep_ >> 4) & 0xF];
-    buffer[1]             = kHex[(rep_ >> 0) & 0xF];
+    buffer[0] = common::detail::UpperHexDigit(rep_ >> 4);
+    buffer[1] = common::detail::UpperHexDigit(rep_);
   }
 
   uint8_t flags() const noexcept { return rep_; }

@@ -1,4 +1,3 @@
-/* -*- Mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -135,12 +134,10 @@ void WebGLContext::ColorMask(const Maybe<GLuint> i, const uint8_t mask) {
                         "MAX_DRAW_BUFFERS", limit);
       return;
     }
-    if (*i == 0) {
-      mColorWriteMask0 = mask;
-    }
+    mColorWriteMasks[*i] = mask;
     mColorWriteMaskNonzero[*i] = bool(mask);
   } else {
-    mColorWriteMask0 = mask;
+    mColorWriteMasks.fill(mask);
     if (mask) {
       mColorWriteMaskNonzero.set();
     } else {

@@ -1,6 +1,4 @@
-/* -*- indent-tabs-mode: nil; js-indent-level: 2 -*-
- * vim: sw=4 ts=4 sts=4 et
- * This Source Code Form is subject to the terms of the Mozilla Public
+/* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
@@ -9,8 +7,8 @@
 // 1.  We verify that we can forcefully opt-in to (particular branches of)
 //     experiments, that the resulting Firefox Messaging Experiment applies, and
 //     that the Firefox Messaging System respects lifetime frequency caps.
-// 2.  We verify that Nimbus randomization works with specific Normandy
-//     randomization IDs.
+// 2.  We verify that Nimbus randomization works with specific profile
+//     group IDs.
 // 3.  We verify that relevant opt-out prefs disable the Nimbus and Firefox
 //     Messaging System experience.
 
@@ -23,7 +21,7 @@ const { NimbusTestUtils } = ChromeUtils.importESModule(
 
 NimbusTestUtils.init(this);
 
-// These randomization IDs were extracted by hand from Firefox instances.
+// These profile group IDs were extracted by hand from Firefox instances.
 // Randomization is sufficiently stable to hard-code these IDs rather than
 // generating new ones at test time.
 const BRANCH_MAP = {
@@ -58,7 +56,8 @@ add_setup(async () => {
   taskProfD.append("test_backgroundtask_experiments_task");
   taskProfile = profileService.createUniqueProfile(
     taskProfD,
-    "test_backgroundtask_experiments_task"
+    "test_backgroundtask_experiments_task",
+    "tests"
   );
 
   registerCleanupFunction(() => {
@@ -217,8 +216,8 @@ add_task(async function test_backgroundtask_caps() {
   Assert.ok(!("showAlert" in infoMap), "No alert shown");
 });
 
-// Test that background tasks are enrolled into branches based on the Normandy
-// randomization ID as expected.  Run the message task with a hard-coded list of
+// Test that background tasks are enrolled into branches based on the profile
+// group ID as expected.  Run the message task with a hard-coded list of
 // a single experiment and known randomization IDs, and verify that the enrolled
 // branches are as expected.
 add_task(async function test_backgroundtask_randomization() {
@@ -240,6 +239,12 @@ add_task(async function test_backgroundtask_randomization() {
           branchDetails.randomizationId,
         ],
       });
+
+      Assert.equal(
+        infoMap.randomizationId,
+        branchDetails.randomizationId,
+        "Randomization ID is the one passed on the command line"
+      );
 
       // Verify that only the correct experiment and branch generated an impression.
       let impressions = infoMap.ASRouterState.messageImpressions;
@@ -422,6 +427,12 @@ add_task(async function test_backgroundtask_Messaging_targeting() {
       ],
     });
 
+    Assert.equal(
+      infoMap.randomizationId,
+      treatmentARandomizationId,
+      "Randomization ID is the one passed on the command line"
+    );
+
     // Verify that the given targeting generated the expected number of impressions.
     let impressions = infoMap.ASRouterState.messageImpressions;
     Assert.equal(
@@ -450,6 +461,25 @@ add_task(async function test_backgroundtask_Messaging_targeting() {
       );
     }
   }
+});
+
+// Verify that the background task emits color scheme and motion preference
+// values for use by ToastNotification's image variant selection. The exact
+// values depend on the user's default profile prefs and OS settings, so we
+// only assert that they are present and have the correct type.
+add_task(async function test_backgroundtask_system_color_scheme_and_motion() {
+  let { infoMap } = await doMessage({});
+
+  Assert.equal(
+    typeof infoMap.chromeColorSchemeIsDark,
+    "boolean",
+    "Background task emits boolean chromeColorSchemeIsDark"
+  );
+  Assert.equal(
+    typeof infoMap.prefersReducedMotion,
+    "boolean",
+    "Background task emits boolean prefersReducedMotion"
+  );
 });
 
 // Verify that `RemoteSettingsClient.sync` is invoked before any
