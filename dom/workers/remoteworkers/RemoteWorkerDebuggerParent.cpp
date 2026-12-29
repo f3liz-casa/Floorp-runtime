@@ -4,6 +4,7 @@
 
 #include "RemoteWorkerDebuggerParent.h"
 
+#include "mozilla/dom/ContentParent.h"
 #include "mozilla/dom/WorkerDebuggerManager.h"
 #include "mozilla/dom/WorkerPrivate.h"
 
@@ -11,8 +12,9 @@ namespace mozilla::dom {
 
 RemoteWorkerDebuggerParent::RemoteWorkerDebuggerParent(
     const RemoteWorkerDebuggerInfo& aWorkerDebuggerInfo,
-    Endpoint<PRemoteWorkerDebuggerParent>&& aParentEp)
-    : mWorkerDebuggerInfo(std::move(aWorkerDebuggerInfo)) {
+    Endpoint<PRemoteWorkerDebuggerParent>&& aParentEp,
+    ThreadsafeContentParentHandle* aProcess)
+    : mWorkerDebuggerInfo(std::move(aWorkerDebuggerInfo)), mProcess(aProcess) {
   MOZ_ASSERT_DEBUG_OR_FUZZING(XRE_IsParentProcess() && NS_IsMainThread());
   MOZ_ASSERT_DEBUG_OR_FUZZING(aParentEp.IsValid());
   aParentEp.Bind(this);
@@ -33,12 +35,16 @@ mozilla::ipc::IPCResult RemoteWorkerDebuggerParent::RecvUnregister() {
 
   MOZ_ASSERT_DEBUG_OR_FUZZING(manager);
   manager->UnregisterDebugger(this);
+  // Unregistering means the worker is gone, so the debugger is now closed.
+  // This mirrors the local WorkerDebugger, whose Close() (called on unregister)
+  // makes nsIWorkerDebugger.isClosed return true and property accesses throw.
+  mIsClosed = true;
   for (const auto& listener : mListeners.Clone()) {
     listener->OnClose();
   }
 
   if (CanSend()) {
-    Unused << SendUnregisterDone();
+    (void)SendUnregisterDone();
   }
 
   return IPC_OK();
@@ -79,6 +85,9 @@ mozilla::ipc::IPCResult RemoteWorkerDebuggerParent::RecvSetAsClosed() {
 mozilla::ipc::IPCResult RemoteWorkerDebuggerParent::RecvAddWindowID(
     const uint64_t& aWindowID) {
   MOZ_ASSERT_DEBUG_OR_FUZZING(XRE_IsParentProcess() && NS_IsMainThread());
+  if (mProcess && mWorkerDebuggerInfo.type() != WorkerKindShared) {
+    return IPC_FAIL(this, "Only SharedWorkers update their window IDs");
+  }
   mWindowIDs.AppendElement(aWindowID);
   return IPC_OK();
 }
@@ -86,6 +95,9 @@ mozilla::ipc::IPCResult RemoteWorkerDebuggerParent::RecvAddWindowID(
 mozilla::ipc::IPCResult RemoteWorkerDebuggerParent::RecvRemoveWindowID(
     const uint64_t& aWindowID) {
   MOZ_ASSERT_DEBUG_OR_FUZZING(XRE_IsParentProcess() && NS_IsMainThread());
+  if (mProcess && mWorkerDebuggerInfo.type() != WorkerKindShared) {
+    return IPC_FAIL(this, "Only SharedWorkers update their window IDs");
+  }
   mWindowIDs.RemoveElement(aWindowID);
   return IPC_OK();
 }
@@ -107,6 +119,10 @@ RemoteWorkerDebuggerParent::GetIsChrome(bool* aResult) {
   AssertIsOnMainThread();
   MOZ_ASSERT_DEBUG_OR_FUZZING(aResult);
 
+  if (mIsClosed) {
+    return NS_ERROR_UNEXPECTED;
+  }
+
   *aResult = mWorkerDebuggerInfo.isChrome();
   return NS_OK;
 }
@@ -121,9 +137,22 @@ RemoteWorkerDebuggerParent::GetIsRemote(bool* aResult) {
 }
 
 NS_IMETHODIMP
+RemoteWorkerDebuggerParent::GetIsOutOfProcess(bool* aResult) {
+  AssertIsOnMainThread();
+  MOZ_ASSERT_DEBUG_OR_FUZZING(aResult);
+
+  *aResult = !!mProcess;
+  return NS_OK;
+}
+
+NS_IMETHODIMP
 RemoteWorkerDebuggerParent::GetIsInitialized(bool* aResult) {
   AssertIsOnMainThread();
   MOZ_ASSERT_DEBUG_OR_FUZZING(aResult);
+
+  if (mIsClosed) {
+    return NS_ERROR_UNEXPECTED;
+  }
 
   *aResult = mIsInitialized;
   return NS_OK;
@@ -133,6 +162,10 @@ NS_IMETHODIMP
 RemoteWorkerDebuggerParent::GetParent(nsIWorkerDebugger** aResult) {
   AssertIsOnMainThread();
   MOZ_ASSERT_DEBUG_OR_FUZZING(aResult);
+
+  if (mIsClosed) {
+    return NS_ERROR_UNEXPECTED;
+  }
 
   nsCOMPtr<nsIWorkerDebugger> parent;
   if (!mWorkerDebuggerInfo.parentId().IsEmpty()) {
@@ -150,6 +183,10 @@ RemoteWorkerDebuggerParent::GetType(uint32_t* aResult) {
   AssertIsOnMainThread();
   MOZ_ASSERT_DEBUG_OR_FUZZING(aResult);
 
+  if (mIsClosed) {
+    return NS_ERROR_UNEXPECTED;
+  }
+
   *aResult = mWorkerDebuggerInfo.type();
   return NS_OK;
 }
@@ -158,6 +195,10 @@ NS_IMETHODIMP
 RemoteWorkerDebuggerParent::GetUrl(nsAString& aResult) {
   AssertIsOnMainThread();
 
+  if (mIsClosed) {
+    return NS_ERROR_UNEXPECTED;
+  }
+
   aResult = mWorkerDebuggerInfo.url();
   return NS_OK;
 }
@@ -165,12 +206,28 @@ RemoteWorkerDebuggerParent::GetUrl(nsAString& aResult) {
 NS_IMETHODIMP
 RemoteWorkerDebuggerParent::GetWindow(mozIDOMWindow** aResult) {
   AssertIsOnMainThread();
-  return NS_ERROR_NOT_IMPLEMENTED;
+  MOZ_ASSERT_DEBUG_OR_FUZZING(aResult);
+
+  if (mIsClosed) {
+    return NS_ERROR_UNEXPECTED;
+  }
+
+  // A remote worker runs in a content process, so there is no associated
+  // window object in this (parent) process. Consumers that need the owning
+  // document should use the inner window id(s) exposed through windowIDs
+  // instead. Return null rather than throwing so that `debugger.window`
+  // behaves like an absent optional value.
+  *aResult = nullptr;
+  return NS_OK;
 }
 
 NS_IMETHODIMP
 RemoteWorkerDebuggerParent::GetWindowIDs(nsTArray<uint64_t>& aResult) {
   AssertIsOnMainThread();
+
+  if (mIsClosed) {
+    return NS_ERROR_UNEXPECTED;
+  }
 
   aResult = mWindowIDs.Clone();
   return NS_OK;
@@ -180,6 +237,10 @@ NS_IMETHODIMP
 RemoteWorkerDebuggerParent::GetPrincipal(nsIPrincipal** aResult) {
   AssertIsOnMainThread();
   MOZ_ASSERT_DEBUG_OR_FUZZING(aResult);
+
+  if (mIsClosed) {
+    return NS_ERROR_UNEXPECTED;
+  }
 
   nsCOMPtr<nsIPrincipal> principal = mWorkerDebuggerInfo.principal();
   principal.forget(aResult);
@@ -192,6 +253,10 @@ RemoteWorkerDebuggerParent::GetServiceWorkerID(uint32_t* aResult) {
   AssertIsOnMainThread();
   MOZ_ASSERT_DEBUG_OR_FUZZING(aResult);
 
+  if (mIsClosed) {
+    return NS_ERROR_UNEXPECTED;
+  }
+
   *aResult = mWorkerDebuggerInfo.serviceWorkerID();
   return NS_OK;
 }
@@ -199,6 +264,10 @@ RemoteWorkerDebuggerParent::GetServiceWorkerID(uint32_t* aResult) {
 NS_IMETHODIMP
 RemoteWorkerDebuggerParent::GetId(nsAString& aResult) {
   AssertIsOnMainThread();
+
+  if (mIsClosed) {
+    return NS_ERROR_UNEXPECTED;
+  }
 
   aResult = mWorkerDebuggerInfo.Id();
   return NS_OK;
@@ -208,6 +277,10 @@ NS_IMETHODIMP
 RemoteWorkerDebuggerParent::GetName(nsAString& aResult) {
   AssertIsOnMainThread();
 
+  if (mIsClosed) {
+    return NS_ERROR_UNEXPECTED;
+  }
+
   aResult = mWorkerDebuggerInfo.name();
   return NS_OK;
 }
@@ -215,9 +288,12 @@ RemoteWorkerDebuggerParent::GetName(nsAString& aResult) {
 NS_IMETHODIMP
 RemoteWorkerDebuggerParent::Initialize(const nsAString& aURL) {
   AssertIsOnMainThread();
+  if (mIsClosed) {
+    return NS_ERROR_UNEXPECTED;
+  }
   if (CanSend()) {
     nsAutoString url(aURL);
-    Unused << SendInitialize(url);
+    (void)SendInitialize(url);
   }
   return NS_OK;
 }
@@ -225,9 +301,12 @@ RemoteWorkerDebuggerParent::Initialize(const nsAString& aURL) {
 NS_IMETHODIMP
 RemoteWorkerDebuggerParent::PostMessageMoz(const nsAString& aMessage) {
   AssertIsOnMainThread();
+  if (mIsClosed) {
+    return NS_ERROR_UNEXPECTED;
+  }
   if (CanSend()) {
     nsAutoString message(aMessage);
-    Unused << SendPostMessage(message);
+    (void)SendPostMessage(message);
   }
   return NS_OK;
 }
@@ -259,7 +338,7 @@ NS_IMETHODIMP
 RemoteWorkerDebuggerParent::SetDebuggerReady(bool aReady) {
   AssertIsOnMainThread();
   if (CanSend()) {
-    Unused << SendSetDebuggerReady(aReady);
+    (void)SendSetDebuggerReady(aReady);
   }
   return NS_OK;
 }

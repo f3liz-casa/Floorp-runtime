@@ -29,7 +29,6 @@ add_task(async function testOpenDebuggerReload() {
 
   const { document, tab, window } = await openAboutDebugging();
   await selectThisFirefoxPage(document, window.AboutDebugging.store);
-
   await installTemporaryExtensionFromXPI(
     {
       background() {
@@ -95,7 +94,6 @@ add_task(async function testOpenDebuggerReload() {
   info("Reload the addon using a toolbox reload shortcut");
   toolbox.win.focus();
   synthesizeKeyShortcut(L10N.getStr("toolbox.reload.key"), toolbox.win);
-
   await onDomCompleteResource;
 
   info("Wait until a new background log message is logged");
@@ -146,10 +144,10 @@ add_task(async function testAddAndRemoveBreakpoint() {
   is(
     sourceTreeThreads.length,
     1,
-    "There is only one thread with source in the Source Tree"
+    "There is one thread with source in the Source Tree"
   );
   is(
-    sourceTreeThreads[0].textContent,
+    sourceTreeThreads[sourceTreeThreads.length - 1].textContent,
     "/_generated_background_page.html",
     "That thread is the background page"
   );
@@ -160,10 +158,13 @@ add_task(async function testAddAndRemoveBreakpoint() {
   is(threadLabels[1].textContent, "/_generated_background_page.html");
 
   info("Select the source and add a breakpoint");
-  // Note: the background script filename is dynamically generated id, so we
-  // simply get the first source from the list.
+  // Note: Style sheet sources are included and the background script filename is dynamically generated id, so we
+  // use a regex pattern to match it.
   const displayedSources = dbg.selectors.getDisplayedSourcesList();
-  const backgroundScript = displayedSources[0];
+  const backgroundScriptRegex = /source-url-moz-extension:\/\/.+\.js/g;
+  const backgroundScript = displayedSources.find(source =>
+    backgroundScriptRegex.test(source.id)
+  );
   await selectSource(dbg, backgroundScript);
   await addBreakpoint(dbg, backgroundScript, 3);
 

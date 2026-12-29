@@ -11,13 +11,11 @@ const { NimbusTestUtils } = ChromeUtils.importESModule(
 );
 
 add_task(async function test_nimbus_experiment_enabled() {
-  if (!NimbusFeatures.newtabOhttpImages) {
-    Assert.ok(
-      true,
-      "Skipping because the app does not have OHTTP image support."
-    );
-    return;
-  }
+  await SpecialPowers.pushPrefEnv({
+    set: [
+      ["browser.newtabpage.activity-stream.feeds.discoverystreamfeed", true],
+    ],
+  });
 
   const onActionSpy = sinon.spy(DiscoveryStreamFeed.prototype, "onAction");
 
@@ -51,4 +49,5 @@ add_task(async function test_nimbus_experiment_enabled() {
 
   await doExperimentCleanup();
   onActionSpy.restore();
+  await SpecialPowers.popPrefEnv();
 });

@@ -1,5 +1,4 @@
-/* -*- Mode: Java; c-basic-offset: 4; tab-width: 20; indent-tabs-mode: nil; -*-
- * This Source Code Form is subject to the terms of the Mozilla Public
+/* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
@@ -12,7 +11,7 @@ import android.telephony.TelephonyManager;
 public class NetworkUtils {
   /*
    * Keep the below constants in sync with
-   * http://searchfox.org/mozilla-central/source/netwerk/base/nsINetworkLinkService.idl
+   * http://searchfox.org/firefox-main/source/netwerk/base/nsINetworkLinkService.idl
    */
   public enum ConnectionSubType {
     CELL_2G("2g"),
@@ -32,7 +31,7 @@ public class NetworkUtils {
 
   /*
    * Keep the below constants in sync with
-   * http://searchfox.org/mozilla-central/source/netwerk/base/nsINetworkLinkService.idl
+   * http://searchfox.org/firefox-main/source/netwerk/base/nsINetworkLinkService.idl
    */
   public enum NetworkStatus {
     UP("up"),
@@ -74,7 +73,12 @@ public class NetworkUtils {
     return networkInfo != null && networkInfo.isConnected();
   }
 
-  /** For mobile connections, maps particular connection subtype to a general 2G, 3G, 4G bucket. */
+  /**
+   * For mobile connections, maps particular connection subtype to a general 2G, 3G, 4G bucket.
+   *
+   * @param connectivityManager the connectivity manager, may be null
+   * @return the connection subtype
+   */
   public static ConnectionSubType getConnectionSubType(
       final ConnectivityManager connectivityManager) {
     if (connectivityManager == null) {

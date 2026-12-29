@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -7,12 +5,13 @@
 #ifndef mozilla_layers_CanvasChild_h
 #define mozilla_layers_CanvasChild_h
 
+#include "mozilla/WeakPtr.h"
 #include "mozilla/gfx/RecordedEvent.h"
 #include "mozilla/ipc/CrossProcessSemaphore.h"
 #include "mozilla/ipc/SharedMemoryMapping.h"
 #include "mozilla/layers/PCanvasChild.h"
 #include "mozilla/layers/SourceSurfaceSharedData.h"
-#include "mozilla/WeakPtr.h"
+#include "nsITimer.h"
 
 class nsICanvasRenderingContextInternal;
 
@@ -46,8 +45,6 @@ class CanvasChild final : public PCanvasChild, public SupportsWeakPtr {
    * Release resources until they are next required.
    */
   void ClearCachedResources();
-
-  ipc::IPCResult RecvNotifyDeviceChanged();
 
   ipc::IPCResult RecvNotifyDeviceReset(
       const nsTArray<RemoteTextureOwnerId>& aOwnerIds);
@@ -111,11 +108,13 @@ class CanvasChild final : public PCanvasChild, public SupportsWeakPtr {
    * @param aTextureOwnerId the id of the new texture
    * @param aSize size for the DrawTarget
    * @param aFormat SurfaceFormat for the DrawTarget
+   * @param aPreferAcceleration prefer acceleration even when aSize is below
+   *        the usual minimum size
    * @returns newly created DrawTargetRecording
    */
   already_AddRefed<gfx::DrawTargetRecording> CreateDrawTarget(
       const RemoteTextureOwnerId& aTextureOwnerId, gfx::IntSize aSize,
-      gfx::SurfaceFormat aFormat);
+      gfx::SurfaceFormat aFormat, bool aPreferAcceleration);
 
   /**
    * Record an event for processing by the CanvasParent's CanvasTranslator.
@@ -181,6 +180,9 @@ class CanvasChild final : public PCanvasChild, public SupportsWeakPtr {
 
   ~CanvasChild() final;
 
+  size_t SizeOfDataSurfaceShmem(gfx::IntSize, gfx::SurfaceFormat aFormat);
+  bool ShouldGrowDataSurfaceShmem(size_t aSizeRequired);
+  bool EnsureDataSurfaceShmem(size_t aSizeRequired);
   bool EnsureDataSurfaceShmem(gfx::IntSize aSize, gfx::SurfaceFormat aFormat);
 
   static void ReleaseDataShmemHolder(void* aClosure);
@@ -193,9 +195,11 @@ class CanvasChild final : public PCanvasChild, public SupportsWeakPtr {
 
   RefPtr<dom::ThreadSafeWorkerRef> mWorkerRef;
   RefPtr<CanvasDrawEventRecorder> mRecorder;
+  nsCOMPtr<nsITimer> mDormantTimer;
 
   std::shared_ptr<ipc::ReadOnlySharedMemoryMapping> mDataSurfaceShmem;
   bool mDataSurfaceShmemAvailable = false;
+  uint32_t mNextDataSurfaceShmemId = 0;
   int64_t mLastWriteLockCheckpoint = 0;
   uint32_t mTransactionsSinceGetDataSurface = kCacheDataSurfaceThreshold;
   struct TextureInfo {

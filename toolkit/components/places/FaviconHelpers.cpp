@@ -1,6 +1,4 @@
-/* -*- Mode: C++; tab-width: 2; indent-tabs-mode: nil; c-basic-offset: 2 -*-
- * vim: sw=2 ts=2 et lcs=trail\:.,tab\:>~ :
- * This Source Code Form is subject to the terms of the Mozilla Public
+/* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
@@ -136,14 +134,14 @@ nsresult FetchPageInfo(const RefPtr<Database>& aDB, PageData& _page) {
       // The page is not bookmarked.  Since updating the icon with a disabled
       // history would be a privacy leak, bail out as if the page did not exist.
       return NS_ERROR_NOT_AVAILABLE;
-    } else {
-      // The page, or a redirect to it, is bookmarked.  If the bookmarked spec
-      // is different from the requested one, use it.
-      if (!_page.bookmarkedSpec.Equals(_page.spec)) {
-        _page.spec = _page.bookmarkedSpec;
-        rv = FetchPageInfo(aDB, _page);
-        NS_ENSURE_SUCCESS(rv, rv);
-      }
+    }
+
+    // The page, or a redirect to it, is bookmarked.  If the bookmarked spec
+    // is different from the requested one, use it.
+    if (!_page.bookmarkedSpec.Equals(_page.spec)) {
+      _page.spec = _page.bookmarkedSpec;
+      rv = FetchPageInfo(aDB, _page);
+      NS_ENSURE_SUCCESS(rv, rv);
     }
   }
 
@@ -305,16 +303,19 @@ nsresult FetchMostFrecentSubPageIcon(const UniquePtr<ConnectionAdapter>& aConn,
                                      const nsACString& aPageRoot,
                                      const nsACString& aPageHost,
                                      IconData& aIconData) {
+  // width is a uint16, so packing it under frecency makes the single max()
+  // rank rows exactly like ORDER BY frecency DESC, width DESC, without a sort.
+  // The HAVING avoids the all-NULL row a bare aggregate returns on no match.
   nsCOMPtr<mozIStorageStatement> stmt = aConn->GetStatement(
-      "SELECT i.icon_url, i.id, i.expire_ms, i.data, i.width, i.root "
+      "SELECT i.icon_url, i.id, i.expire_ms, i.data, i.width, i.root, "
+      "max(p.frecency * 65536 + i.width) "
       "FROM moz_pages_w_icons pwi "
-      "JOIN moz_icons_to_pages itp ON pwi.id = itp.page_id "
-      "JOIN moz_icons i ON itp.icon_id = i.id "
+      "JOIN moz_icons_to_pages itp ON itp.page_id = pwi.id "
+      "JOIN moz_icons i ON i.id = itp.icon_id "
       "JOIN moz_places p ON p.url_hash = pwi.page_url_hash "
       "WHERE p.rev_host = get_unreversed_host(:pageHost || '.') || '.' "
-      "AND p.url BETWEEN :pageRoot AND :pageRoot || X'FFFF' "
-      "ORDER BY p.frecency DESC, i.width DESC "
-      "LIMIT 1"_ns);
+      "AND p.url BETWEEN :pageRoot || '/' AND :pageRoot || '/'  || X'FFFF' "
+      "HAVING count(*) > 0"_ns);
   NS_ENSURE_STATE(stmt);
   mozStorageStatementScoper scoperFallback(stmt);
 
@@ -399,7 +400,7 @@ nsresult FetchIconInfo(const UniquePtr<ConnectionAdapter>& aConn,
 
   nsAutoCString pageHostAndPort;
   // It's expected that some URIs may not have a host/port.
-  Unused << aPageURI->GetHostPort(pageHostAndPort);
+  (void)aPageURI->GetHostPort(pageHostAndPort);
 
   const uint16_t THRESHOLD_WIDTH = 64;
 
@@ -454,8 +455,13 @@ nsresult FetchIconInfo(const UniquePtr<ConnectionAdapter>& aConn,
   // than 4 times greater than the difference between the preferred width and
   // the smaller icon, we prefer the smaller icon.
   // Non-rich icons are prioritized over rich ones for preferred widths <=
-  // THRESHOLD_WIDTH. After the inital selection, we check if a suitable SVG
+  // THRESHOLD_WIDTH. After the initial selection, we check if a suitable SVG
   // icon exists that could override the initial selection.
+  // Finally, if the main selection chose a root domain icon but an associated
+  // icon exists with an acceptable rescale factor, we prefer the associated
+  // icon. Any downscale is acceptable; the risk of quality degradation from
+  // downscaling a large image is limited because we already skip rich icons for
+  // small sizes. For upscales we cap at 4x.
 
   bool hasResult;
 
@@ -474,14 +480,15 @@ nsresult FetchIconInfo(const UniquePtr<ConnectionAdapter>& aConn,
     int64_t id = -1;
     nsCString data;
     PRTime expiration = 0;
-    bool isRich = 0;
-    bool rootIcon = 0;
+    bool isRich = false;
+    bool rootIcon = false;
     uint16_t width = 0;
     nsAutoCString spec;
   };
 
   UniquePtr<IconInfo> svgIcon;
   UniquePtr<IconInfo> selectedIcon;
+  UniquePtr<IconInfo> bestAssociatedIcon;
   uint16_t lastIconWidth = 0;
 
   bool preferNonRichIcons = aPreferredWidth <= THRESHOLD_WIDTH;
@@ -523,8 +530,8 @@ nsresult FetchIconInfo(const UniquePtr<ConnectionAdapter>& aConn,
     int32_t isSVG = (width == UINT16_MAX);
     if (isSVG && !svgIcon) {
       if ((preferNonRichIcons && !isRich) || !preferNonRichIcons) {
-        svgIcon = MakeUnique<IconInfo>(iconId, data, expiration, isRich,
-                                       rootIcon, width, iconURL);
+        svgIcon = std::make_unique<IconInfo>(iconId, data, expiration, isRich,
+                                             rootIcon, width, iconURL);
       }
     }
 
@@ -532,6 +539,17 @@ nsresult FetchIconInfo(const UniquePtr<ConnectionAdapter>& aConn,
       // If we already found a non-rich icon, we prefer it to rich icons
       // for small sizes.
       break;
+    }
+
+    // Track the best-fitting non-SVG associated icon. Icons arrive in width
+    // DESC order, so we update while width >= aPreferredWidth (giving the
+    // smallest icon still at or above preferred = closest from above), and
+    // set once on first encounter if all are below preferred (giving the
+    // largest below = closest from below).
+    if (!isSVG && !rootIcon &&
+        (!bestAssociatedIcon || width >= aPreferredWidth)) {
+      bestAssociatedIcon = std::make_unique<IconInfo>(
+          iconId, data, expiration, isRich, false, width, iconURL);
     }
 
     if (!_icon.spec.IsEmpty() && width < aPreferredWidth) {
@@ -542,8 +560,8 @@ nsresult FetchIconInfo(const UniquePtr<ConnectionAdapter>& aConn,
       // larger icon is more than 4 times the difference between the preferred
       // size and the smaller icon, choose the smaller icon.
       if (aPreferredWidth - width < abs(lastIconWidth - aPreferredWidth) / 4) {
-        selectedIcon = MakeUnique<IconInfo>(iconId, data, expiration, isRich,
-                                            rootIcon, width, EmptyCString());
+        selectedIcon = std::make_unique<IconInfo>(
+            iconId, data, expiration, isRich, rootIcon, width, EmptyCString());
         rv = stmt->GetUTF8String(4, _icon.spec);
         NS_ENSURE_SUCCESS(rv, rv);
       }
@@ -551,10 +569,16 @@ nsresult FetchIconInfo(const UniquePtr<ConnectionAdapter>& aConn,
     }
 
     lastIconWidth = width;
-    selectedIcon = MakeUnique<IconInfo>(iconId, data, expiration, isRich,
-                                        rootIcon, width, EmptyCString());
+    selectedIcon = std::make_unique<IconInfo>(iconId, data, expiration, isRich,
+                                              rootIcon, width, EmptyCString());
     rv = stmt->GetUTF8String(4, _icon.spec);
     NS_ENSURE_SUCCESS(rv, rv);
+  }
+
+  if (selectedIcon && selectedIcon->rootIcon && bestAssociatedIcon &&
+      static_cast<uint32_t>(bestAssociatedIcon->width) * 4 >= aPreferredWidth) {
+    _icon.spec = bestAssociatedIcon->spec;
+    selectedIcon = std::move(bestAssociatedIcon);
   }
 
   // Check to see if we should overwrite the original icon selection with an
@@ -645,9 +669,9 @@ class Favicon final : public nsIFavicon {
   }
 
   NS_IMETHOD GetRawData(nsTArray<uint8_t>& aRawData) override {
-    Unused << aRawData.ReplaceElementsAt(0, aRawData.Length(),
-                                         TO_INTBUFFER(mRawData),
-                                         mRawData.Length(), fallible);
+    (void)aRawData.ReplaceElementsAt(0, aRawData.Length(),
+                                     TO_INTBUFFER(mRawData), mRawData.Length(),
+                                     fallible);
     return NS_OK;
   }
 
@@ -671,6 +695,43 @@ class Favicon final : public nsIFavicon {
 };
 NS_IMPL_ISUPPORTS(Favicon, nsIFavicon)
 
+/**
+ * Removes the given icons if they're orphans, see moz_orphan_icons.
+ *
+ * @param aDB
+ *        Database connection.
+ * @param aIconIds
+ *        Ids of the icons that may have become orphans.
+ */
+nsresult RemoveOrphanIcons(const RefPtr<Database>& aDB,
+                           const nsTArray<int64_t>& aIconIds) {
+  if (aIconIds.IsEmpty()) {
+    return NS_OK;
+  }
+  nsCOMPtr<mozIStorageStatement> stmt = aDB->GetStatement(
+      "DELETE FROM moz_icons WHERE id IN ( "
+      "  SELECT id FROM moz_orphan_icons WHERE id IN carray(:icon_ids) "
+      ")");
+  NS_ENSURE_STATE(stmt);
+  mozStorageStatementScoper scoper(stmt);
+  nsresult rv = stmt->BindArrayOfIntegersByName("icon_ids"_ns, aIconIds);
+  NS_ENSURE_SUCCESS(rv, rv);
+  return stmt->Execute();
+}
+
+/**
+ * Executes a statement returning icon ids, and appends them to aIconIds.
+ */
+nsresult CollectIconIds(mozIStorageStatement* aStmt,
+                        nsTArray<int64_t>& aIconIds) {
+  bool hasResult = false;
+  nsresult rv;
+  while (NS_SUCCEEDED(rv = aStmt->ExecuteStep(&hasResult)) && hasResult) {
+    aIconIds.AppendElement(aStmt->AsInt64(0));
+  }
+  return rv;
+}
+
 }  // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -690,14 +751,12 @@ AsyncAssociateIconToPage::Run() {
   MOZ_ASSERT(mPage.canAddToHistory || !mPage.bookmarkedSpec.IsEmpty(),
              "The page should be addable to history or a bookmark");
 
-  bool shouldUpdateIcon = mIcon.status & ICON_STATUS_CHANGED;
-  if (!shouldUpdateIcon) {
-    for (const auto& payload : mIcon.payloads) {
-      // If the entry is missing from the database, we should add it.
-      if (payload.id == 0) {
-        shouldUpdateIcon = true;
-        break;
-      }
+  bool shouldUpdateIcon = false;
+  for (const auto& payload : mIcon.payloads) {
+    // If the entry is missing from the database, we should add it.
+    if (payload.id == 0) {
+      shouldUpdateIcon = true;
+      break;
     }
   }
 
@@ -708,7 +767,7 @@ AsyncAssociateIconToPage::Run() {
       DB->MainConn(), false, mozIStorageConnection::TRANSACTION_IMMEDIATE);
 
   // XXX Handle the error, bug 1696133.
-  Unused << NS_WARN_IF(NS_FAILED(transaction.Start()));
+  (void)NS_WARN_IF(NS_FAILED(transaction.Start()));
 
   nsresult rv;
   if (shouldUpdateIcon) {
@@ -736,20 +795,20 @@ AsyncAssociateIconToPage::Run() {
   // Note that here we could also be in the process of adding further payloads
   // to a page, and we don't want to expire just added payloads. For this
   // reason we only remove expired payloads.
-  // Oprhan icons are not removed at this time because it'd be expensive. The
-  // privacy implications are limited, since history removal methods also expire
-  // orphan icons.
+  // Icons left orphan are removed once the new relations have been added.
+  nsTArray<int64_t> expiredIconIds;
   if (mPage.id > 0) {
     nsCOMPtr<mozIStorageStatement> stmt;
     stmt = DB->GetStatement(
         "DELETE FROM moz_icons_to_pages "
         "WHERE page_id = :page_id "
-        "AND expire_ms < strftime('%s','now','localtime','utc') * 1000 ");
+        "AND expire_ms < strftime('%s','now','localtime','utc') * 1000 "
+        "RETURNING icon_id");
     NS_ENSURE_STATE(stmt);
     mozStorageStatementScoper scoper(stmt);
     rv = stmt->BindInt64ByName("page_id"_ns, mPage.id);
     NS_ENSURE_SUCCESS(rv, rv);
-    rv = stmt->Execute();
+    rv = CollectIconIds(stmt, expiredIconIds);
     NS_ENSURE_SUCCESS(rv, rv);
   }
 
@@ -765,9 +824,7 @@ AsyncAssociateIconToPage::Run() {
     // other side, we could also be in the process of adding more payloads to
     // this page, and we should not expire the payloads we just added. For this,
     // we use the expiration field as an indicator and remove relations based on
-    // it being elapsed. We don't remove orphan icons at this time since it
-    // would have a cost. The privacy hit is limited since history removal
-    // methods already expire orphan icons.
+    // it being elapsed.
     if (mPage.id == 0) {
       // We need to create the page entry.
       nsCOMPtr<mozIStorageStatement> stmt;
@@ -787,10 +844,9 @@ AsyncAssociateIconToPage::Run() {
     stmt = DB->GetStatement(
         "INSERT INTO moz_icons_to_pages (page_id, icon_id, expire_ms) "
         "VALUES ((SELECT id from moz_pages_w_icons WHERE page_url_hash = "
-        "hash(:page_url) AND page_url = :page_url), "
-        ":icon_id, :expire) "
+        "  hash(:page_url) AND page_url = :page_url), :icon_id, :expire) "
         "ON CONFLICT(page_id, icon_id) DO "
-        "UPDATE SET expire_ms = :expire ");
+        "  UPDATE SET expire_ms = :expire ");
     NS_ENSURE_STATE(stmt);
 
     // For some reason using BindingParamsArray here fails execution, so we must
@@ -810,6 +866,11 @@ AsyncAssociateIconToPage::Run() {
       NS_ENSURE_SUCCESS(rv, rv);
     }
   }
+
+  // This must happen after adding the new relations, since the icon may have
+  // been replaced by itself.
+  rv = RemoveOrphanIcons(DB, expiredIconIds);
+  NS_ENSURE_SUCCESS(rv, rv);
 
   mIcon.status |= ICON_STATUS_ASSOCIATED;
 
@@ -832,7 +893,7 @@ AsyncAssociateIconToPage::Run() {
     if (DB && NS_SUCCEEDED(FetchPageInfo(DB, bookmarkedPage))) {
       RefPtr<AsyncAssociateIconToPage> event =
           new AsyncAssociateIconToPage(mIcon, bookmarkedPage);
-      Unused << event->Run();
+      (void)event->Run();
     }
   }
 
@@ -925,17 +986,18 @@ AsyncGetFaviconForPageRunnable::Run() {
   UniquePtr<ConnectionAdapter> adapter;
   if (!mOnConcurrentConn) {
     RefPtr<Database> DB = Database::GetDatabase();
-    MOZ_ASSERT(DB);
-    adapter = MakeUnique<ConnectionAdapter>(DB);
+    if (DB) {
+      adapter = std::make_unique<ConnectionAdapter>(DB);
+    }
   } else {
     auto conn = ConcurrentConnection::GetInstance();
     MOZ_ASSERT(conn);
     if (conn.isSome()) {
-      adapter = MakeUnique<ConnectionAdapter>(conn.value());
+      adapter = std::make_unique<ConnectionAdapter>(conn.value());
     }
   }
-  // In certain circumstances, like when ConcurrentConnection is initialized
-  // during shutdown, we may not have a connection.
+  // In certain circumstances, like when the database or ConcurrentConnection
+  // is being shut down, we may not have a connection.
   if (!adapter) {
     return (rv = NS_ERROR_UNEXPECTED);
   }
@@ -997,7 +1059,7 @@ NS_IMETHODIMP AsyncTryCopyFaviconsRunnable::Run() {
 
   RefPtr<Database> DB = Database::GetDatabase();
   NS_ENSURE_STATE(DB);
-  UniquePtr<ConnectionAdapter> adapter = MakeUnique<ConnectionAdapter>(DB);
+  auto adapter = std::make_unique<ConnectionAdapter>(DB);
   rv = FetchIconInfo(adapter, mFromPageURI, UINT16_MAX, fromIconData);
   NS_ENSURE_SUCCESS(rv, rv);
   if (fromIconData.payloads.IsEmpty()) {
@@ -1036,11 +1098,13 @@ NS_IMETHODIMP AsyncTryCopyFaviconsRunnable::Run() {
 
   // Create the relations.
   nsCOMPtr<mozIStorageStatement> stmt = DB->GetStatement(
-      "INSERT OR IGNORE INTO moz_icons_to_pages (page_id, icon_id, expire_ms) "
+      "INSERT INTO moz_icons_to_pages (page_id, icon_id, expire_ms) "
       "SELECT :id, icon_id, expire_ms "
       "FROM moz_icons_to_pages "
-      "WHERE page_id = (SELECT id FROM moz_pages_w_icons WHERE page_url_hash = "
-      "hash(:url) AND page_url = :url) ");
+      "WHERE page_id = (SELECT id FROM moz_pages_w_icons "
+      "                 WHERE page_url_hash = hash(:url) AND page_url = :url) "
+      "ON CONFLICT (page_id, icon_id) DO "
+      "  UPDATE SET expire_ms = max(excluded.expire_ms, :min_expiration_ms)");
   NS_ENSURE_STATE(stmt);
   mozStorageStatementScoper scoper(stmt);
   rv = stmt->BindInt64ByName("id"_ns, toPageData.id);
@@ -1049,12 +1113,90 @@ NS_IMETHODIMP AsyncTryCopyFaviconsRunnable::Run() {
   mFromPageURI->GetSpec(fromPageSpec);
   rv = URIBinder::Bind(stmt, "url"_ns, fromPageSpec);
   NS_ENSURE_SUCCESS(rv, rv);
+  rv = stmt->BindInt64ByName("min_expiration_ms"_ns,
+                             (PR_Now() + MIN_FAVICON_EXPIRATION) / 1000);
+  NS_ENSURE_SUCCESS(rv, rv);
   rv = stmt->Execute();
   NS_ENSURE_SUCCESS(rv, rv);
 
   // Setting this will make us send pageChanged notifications.
   // The scope exit will take care of the callback and notifications.
   fromIconData.status |= ICON_STATUS_ASSOCIATED;
+
+  return NS_OK;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+//// AsyncExpireFaviconsForPage
+
+AsyncExpireFaviconsForPage::AsyncExpireFaviconsForPage(
+    const nsCOMPtr<nsIURI>& aPageURI, dom::Promise* aPromise)
+    : Runnable("places::AsyncExpireFaviconsForPage"),
+      mPageURI(aPageURI),
+      mPromise(new nsMainThreadPtrHolder<dom::Promise>(
+          "AsyncExpireFaviconsForPage::Promise", aPromise, false)) {}
+
+NS_IMETHODIMP
+AsyncExpireFaviconsForPage::Run() {
+  MOZ_ASSERT(!NS_IsMainThread());
+
+  nsresult rv = NS_OK;
+  auto guard = MakeScopeExit([&]() {
+    NS_DispatchToMainThread(
+        NS_NewRunnableFunction("AsyncExpireFaviconsForPage::Promise",
+                               [rv, promise = std::move(mPromise)]() {
+                                 if (NS_SUCCEEDED(rv)) {
+                                   promise->MaybeResolveWithUndefined();
+                                 } else {
+                                   promise->MaybeReject(rv);
+                                 }
+                               }));
+  });
+
+  RefPtr<Database> DB = Database::GetDatabase();
+  if (MOZ_UNLIKELY(!DB)) {
+    return (rv = NS_ERROR_UNEXPECTED);
+  }
+
+  mozStorageTransaction transaction(
+      DB->MainConn(), false, mozIStorageConnection::TRANSACTION_IMMEDIATE);
+  (void)NS_WARN_IF(NS_FAILED(transaction.Start()));
+
+  // Delete all icon associations for the given page, using the same page
+  // lookup logic as FetchIconInfo: match the exact URL and, if it has a
+  // fragment, also match the fragment-stripped URL (since bookmarks typically
+  // point to the URL without fragment).
+  nsTArray<int64_t> iconIds;
+  {
+    nsCOMPtr<mozIStorageStatement> stmt = DB->GetStatement(
+        "DELETE FROM moz_icons_to_pages WHERE page_id IN ( "
+        "  SELECT id FROM moz_pages_w_icons "
+        "  WHERE (page_url_hash = hash(:page_url) AND page_url = :page_url) "
+        "  OR (:hash_idx AND page_url_hash = hash(substr(:page_url, 0, "
+        ":hash_idx)) "
+        "      AND page_url = substr(:page_url, 0, :hash_idx)) "
+        ") RETURNING icon_id");
+    if (MOZ_UNLIKELY(!stmt)) {
+      return (rv = NS_ERROR_UNEXPECTED);
+    }
+    mozStorageStatementScoper scoper(stmt);
+    nsAutoCString spec;
+    rv = mPageURI->GetSpec(spec);
+    NS_ENSURE_SUCCESS(rv, rv);
+    int32_t hashIdx = spec.RFind("#") + 1;
+    rv = URIBinder::Bind(stmt, "page_url"_ns, spec);
+    NS_ENSURE_SUCCESS(rv, rv);
+    rv = stmt->BindInt32ByName("hash_idx"_ns, hashIdx);
+    NS_ENSURE_SUCCESS(rv, rv);
+    rv = CollectIconIds(stmt, iconIds);
+    NS_ENSURE_SUCCESS(rv, rv);
+  }
+
+  rv = RemoveOrphanIcons(DB, iconIds);
+  NS_ENSURE_SUCCESS(rv, rv);
+
+  rv = transaction.Commit();
+  NS_ENSURE_SUCCESS(rv, rv);
 
   return NS_OK;
 }

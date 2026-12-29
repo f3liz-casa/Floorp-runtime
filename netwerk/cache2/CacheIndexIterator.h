@@ -2,13 +2,13 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#ifndef CacheIndexIterator__h__
-#define CacheIndexIterator__h__
+#ifndef CacheIndexIterator_h_
+#define CacheIndexIterator_h_
 
-#include "nsTArray.h"
-#include "nsCOMPtr.h"
 #include "mozilla/SHA1.h"
 #include "mozilla/StaticMutex.h"
+#include "nsCOMPtr.h"
+#include "nsTHashSet.h"
 
 namespace mozilla {
 namespace net {
@@ -18,12 +18,18 @@ class CacheIndexRecordWrapper;
 
 class CacheIndexIterator {
  public:
-  NS_INLINE_DECL_THREADSAFE_REFCOUNTING(CacheIndexIterator)
+  NS_INLINE_DECL_THREADSAFE_REFCOUNTING_WITH_DESTROY(CacheIndexIterator,
+                                                     Destroy())
 
   CacheIndexIterator(CacheIndex* aIndex, bool aAddNew);
 
  protected:
   virtual ~CacheIndexIterator();
+
+ private:
+  // Unregisters from CacheIndex under sLock before destruction starts, so
+  // CacheIndex can't call into a partially destroyed iterator.
+  void Destroy();
 
  public:
   // Returns a hash of a next entry. If there is no entry NS_ERROR_NOT_AVAILABLE
@@ -52,7 +58,7 @@ class CacheIndexIterator {
 
   nsresult mStatus;
   RefPtr<CacheIndex> mIndex;
-  nsTArray<RefPtr<CacheIndexRecordWrapper>> mRecords;
+  nsTHashSet<RefPtr<CacheIndexRecordWrapper>> mRecords;
   bool mAddNew;
 };
 

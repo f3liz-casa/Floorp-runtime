@@ -24,6 +24,8 @@ const {TestUtils} = ChromeUtils.importESModule(
   "resource://testing-common/TestUtils.sys.mjs"
 );
 
+SimpleTest.expectAssertions(0, 2); // calls SchedulePaint() mid hiding an iframe bug 1818799
+
 var mainWindow = window.browsingContext.topChromeWindow;
 const SJS = "mochi.test:8888/chrome/toolkit/components/url-classifier/tests/mochitest/report.sjs";
 const BASE_URL = "http://" + SJS + "?";
@@ -73,7 +75,7 @@ async function testOnWindow(aTestData, aCallback, aTestCreater) {
   let notification = await BrowserTestUtils.waitForNotificationBar(win.gBrowser, browser, "blocked-badware-page");
   ok(notification, "Notification box should be displayed");
 
-  let buttons = notification.buttonContainer.getElementsByTagName("button");
+  let buttons = notification.buttonContainer.getElementsByTagName("moz-button");
   let button = buttons[1];
   if (aTestData.provider != "google" && aTestData.provider != "google4") {
     is(button, undefined, "Report button should not be showed");
@@ -186,6 +188,11 @@ SpecialPowers.pushPrefEnv(
            ["browser.safebrowsing.phishing.enabled", true],
            ["browser.safebrowsing.only_top_level", false]]},
   test);
+
+// Clicking "ignore the risk" grants a session-long "safe-browsing" permission.
+SimpleTest.registerCleanupFunction(() => {
+  Services.perms.removeByType("safe-browsing");
+});
 
 function test() {
   (async function() {

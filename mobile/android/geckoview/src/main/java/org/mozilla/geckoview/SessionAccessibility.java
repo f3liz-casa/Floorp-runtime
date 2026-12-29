@@ -1,5 +1,4 @@
-/* -*- Mode: Java; c-basic-offset: 4; tab-width: 20; indent-tabs-mode: nil; -*-
- * This Source Code Form is subject to the terms of the Mozilla Public
+/* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
@@ -11,7 +10,9 @@ import android.graphics.Rect;
 import android.os.Build;
 import android.os.Bundle;
 import android.text.InputType;
+import android.text.SpannableString;
 import android.text.TextUtils;
+import android.text.style.LocaleSpan;
 import android.util.Log;
 import android.view.InputDevice;
 import android.view.MotionEvent;
@@ -20,13 +21,18 @@ import android.view.ViewParent;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityManager;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction;
 import android.view.accessibility.AccessibilityNodeInfo.CollectionInfo;
 import android.view.accessibility.AccessibilityNodeInfo.CollectionItemInfo;
 import android.view.accessibility.AccessibilityNodeInfo.RangeInfo;
 import android.view.accessibility.AccessibilityNodeProvider;
+import androidx.annotation.AnyThread;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.annotation.UiThread;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
 import org.mozilla.gecko.GeckoAppShell;
 import org.mozilla.gecko.GeckoThread;
 import org.mozilla.gecko.annotation.WrapForJNI;
@@ -34,6 +40,7 @@ import org.mozilla.gecko.mozglue.JNIObject;
 import org.mozilla.gecko.util.GeckoBundle;
 import org.mozilla.gecko.util.ThreadUtils;
 
+/** Accessibility support for GeckoSession. */
 @UiThread
 public class SessionAccessibility {
   private static final String LOGTAG = "GeckoAccessibility";
@@ -62,6 +69,8 @@ public class SessionAccessibility {
   @WrapForJNI static final int FLAG_SELECTABLE = 1 << 16;
   @WrapForJNI static final int FLAG_EXPANDABLE = 1 << 17;
   @WrapForJNI static final int FLAG_EXPANDED = 1 << 18;
+  @WrapForJNI static final int FLAG_MIXED = 1 << 19;
+  @WrapForJNI static final int FLAG_REQUIRED = 1 << 20;
 
   static final int CLASSNAME_UNKNOWN = -1;
   @WrapForJNI static final int CLASSNAME_VIEW = 0;
@@ -183,7 +192,7 @@ public class SessionAccessibility {
                 + virtualDescendantId
                 + " mAttached="
                 + mAttached);
-        node = AccessibilityNodeInfo.obtain(mView, View.NO_ID);
+        node = obtainNodeInfo(View.NO_ID);
         if (mView.getDisplay() != null) {
           // When running junit tests we don't have a display
           mView.onInitializeAccessibilityNodeInfo(node);
@@ -232,8 +241,7 @@ public class SessionAccessibility {
                     ScreenLength.fromVisualViewportHeight(0.8),
                     PanZoomController.SCROLL_BEHAVIOR_AUTO);
           } else {
-            // XXX: It looks like we never call scroll on virtual views.
-            // If we did, we should synthesize a wheel event on it's center coordinate.
+            nativeProvider.changeValueBySteps(virtualViewId, 1.0);
           }
           return true;
         case AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD:
@@ -246,8 +254,7 @@ public class SessionAccessibility {
                     ScreenLength.fromVisualViewportHeight(-0.8),
                     PanZoomController.SCROLL_BEHAVIOR_AUTO);
           } else {
-            // XXX: It looks like we never call scroll on virtual views.
-            // If we did, we should synthesize a wheel event on it's center coordinate.
+            nativeProvider.changeValueBySteps(virtualViewId, -1.0);
           }
           return true;
         case AccessibilityNodeInfo.ACTION_SELECT:
@@ -353,15 +360,19 @@ public class SessionAccessibility {
       return super.findFocus(focus);
     }
 
+    @SuppressWarnings("deprecation")
+    private AccessibilityNodeInfo obtainNodeInfo(final int virtualViewId) {
+      return AccessibilityNodeInfo.obtain(mView, virtualViewId);
+    }
+
     private AccessibilityNodeInfo getNodeFromGecko(final int virtualViewId) {
       ThreadUtils.assertOnUiThread();
-      final AccessibilityNodeInfo node = AccessibilityNodeInfo.obtain(mView, virtualViewId);
+      final AccessibilityNodeInfo node = obtainNodeInfo(virtualViewId);
       nativeProvider.getNodeInfo(virtualViewId, node);
 
-      // We set the bounds in parent here because we need to use the client-to-screen matrix
-      // and it is only available in the UI thread.
+      // Convert to screen bounds here; the client-to-screen matrix is UI-thread only.
       final Rect bounds = new Rect();
-      node.getBoundsInParent(bounds);
+      node.getBoundsInScreen(bounds);
 
       final Matrix matrix = new Matrix();
       mSession.getClientToScreenMatrix(matrix);
@@ -394,6 +405,7 @@ public class SessionAccessibility {
     Settings.updateAccessibilitySettings();
   }
 
+  @AnyThread
   /* package */ static void setForceEnabled(final boolean forceEnabled) {
     Settings.setForceEnabled(forceEnabled);
   }
@@ -568,11 +580,23 @@ public class SessionAccessibility {
 
     if (mViewFocusRequested && className == CLASSNAME_WEBVIEW) {
       // If the view was focused from an accessiblity action or
-      // explore-by-touch, we supress this focus event to avoid noise.
+      // explore-by-touch, we suppress this focus event to avoid noise.
       mViewFocusRequested = false;
       return;
     }
 
+    if (eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED
+        && eventData == null
+        && (sourceId == mAccessibilityFocusedNode || sourceId == mFocusedNode)) {
+      // This is a scroll event that signifies a value change of a slider. We know this because
+      // there is no event data like scrollY.
+      // If the slider has focus or accessibility focus send a AccessibilityEvent.TYPE_VIEW_SELECTED
+      // instead.
+      sendEvent(AccessibilityEvent.TYPE_VIEW_SELECTED, sourceId, className, eventData);
+      return;
+    }
+
+    @SuppressWarnings("deprecation")
     final AccessibilityEvent event = AccessibilityEvent.obtain(eventType);
     event.setPackageName(GeckoAppShell.getApplicationContext().getPackageName());
     event.setSource(mView, sourceId);
@@ -601,6 +625,8 @@ public class SessionAccessibility {
       event.setMaxScrollX(eventData.getInt("maxScrollX", -1));
       event.setMaxScrollY(eventData.getInt("maxScrollY", -1));
       event.setChecked((eventData.getInt("flags") & FLAG_CHECKED) != 0);
+      event.setContentChangeTypes(
+          eventData.getInt("contentChangeType", AccessibilityEvent.CONTENT_CHANGE_TYPE_UNDEFINED));
     }
 
     // Update stored state from this event.
@@ -679,6 +705,9 @@ public class SessionAccessibility {
     @WrapForJNI(dispatchTo = "gecko")
     public native void click(int id);
 
+    @WrapForJNI(dispatchTo = "gecko")
+    public native void changeValueBySteps(int id, double steps);
+
     @WrapForJNI(dispatchTo = "current", stubName = "Pivot")
     public native boolean pivotNative(int id, int granularity, boolean forward, boolean inclusive);
 
@@ -713,6 +742,22 @@ public class SessionAccessibility {
           });
     }
 
+    private CharSequence addSpansToText(
+        @Nullable final String text, @Nullable final String language) {
+      if (text == null || language == null) {
+        return text;
+      }
+
+      final Locale locale = Locale.forLanguageTag(language);
+      if (locale == null || locale.equals(Locale.getDefault())) {
+        return text;
+      }
+
+      final SpannableString spannable = new SpannableString(text);
+      spannable.setSpan(new LocaleSpan(locale), 0, spannable.length(), 0);
+      return spannable;
+    }
+
     @WrapForJNI
     private void populateNodeInfo(
         final AccessibilityNodeInfo node,
@@ -728,7 +773,10 @@ public class SessionAccessibility {
         @Nullable final String geckoRole,
         @Nullable final String roleDescription,
         @Nullable final String viewIdResourceName,
-        final int inputType) {
+        @Nullable final String containerTitle,
+        @Nullable final String language,
+        final int inputType,
+        final int liveRegion) {
       if (mView == null) {
         return;
       }
@@ -739,8 +787,8 @@ public class SessionAccessibility {
           // When running junit tests we don't have a display
           mView.onInitializeAccessibilityNodeInfo(node);
         }
-        node.addAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD);
-        node.addAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD);
+        node.addAction(AccessibilityAction.ACTION_SCROLL_BACKWARD);
+        node.addAction(AccessibilityAction.ACTION_SCROLL_FORWARD);
       } else {
         node.setParent(mView, parentId);
       }
@@ -749,31 +797,43 @@ public class SessionAccessibility {
       node.setPackageName(GeckoAppShell.getApplicationContext().getPackageName());
       node.setClassName(getClassName(className));
 
-      if (text != null) {
-        node.setText(text);
+      node.setText(addSpansToText(text, language));
+
+      final List<String> contentDescription = new ArrayList<String>();
+      if (description != null && !description.isEmpty()) {
+        contentDescription.add(description);
       }
 
-      if (description != null) {
-        node.setContentDescription(description);
+      if (containerTitle != null && !containerTitle.isEmpty()) {
+        if (Build.VERSION.SDK_INT >= 34) {
+          node.setContainerTitle(addSpansToText(containerTitle, language));
+        } else {
+          // As a stopgap for older android versions, append container title to content description.
+          contentDescription.add(description);
+        }
       }
+
+      node.setContentDescription(addSpansToText(String.join(" ", contentDescription), language));
+
+      // Set live region
+      node.setLiveRegion(liveRegion);
 
       // Add actions
-      node.addAction(AccessibilityNodeInfo.ACTION_NEXT_HTML_ELEMENT);
-      node.addAction(AccessibilityNodeInfo.ACTION_PREVIOUS_HTML_ELEMENT);
-      node.addAction(AccessibilityNodeInfo.ACTION_PREVIOUS_AT_MOVEMENT_GRANULARITY);
-      node.addAction(AccessibilityNodeInfo.ACTION_NEXT_AT_MOVEMENT_GRANULARITY);
+      node.addAction(AccessibilityAction.ACTION_NEXT_HTML_ELEMENT);
+      node.addAction(AccessibilityAction.ACTION_PREVIOUS_HTML_ELEMENT);
+      node.addAction(AccessibilityAction.ACTION_PREVIOUS_AT_MOVEMENT_GRANULARITY);
+      node.addAction(AccessibilityAction.ACTION_NEXT_AT_MOVEMENT_GRANULARITY);
       node.setMovementGranularities(
           AccessibilityNodeInfo.MOVEMENT_GRANULARITY_CHARACTER
               | AccessibilityNodeInfo.MOVEMENT_GRANULARITY_WORD
               | AccessibilityNodeInfo.MOVEMENT_GRANULARITY_LINE
               | AccessibilityNodeInfo.MOVEMENT_GRANULARITY_PARAGRAPH);
       if ((flags & FLAG_CLICKABLE) != 0) {
-        node.addAction(AccessibilityNodeInfo.ACTION_CLICK);
+        node.addAction(AccessibilityAction.ACTION_CLICK);
       }
 
       // Set boolean properties
       node.setCheckable((flags & FLAG_CHECKABLE) != 0);
-      node.setChecked((flags & FLAG_CHECKED) != 0);
       node.setClickable((flags & FLAG_CLICKABLE) != 0);
       node.setEnabled((flags & FLAG_ENABLED) != 0);
       node.setFocusable((flags & FLAG_FOCUSABLE) != 0);
@@ -786,16 +846,33 @@ public class SessionAccessibility {
       // setHeading, setImportantForAccessibility, setScreenReaderFocusable, setShowingHintText,
       // setDismissable
 
+      if (Build.VERSION.SDK_INT >= 36) {
+        node.setFieldRequired((flags & FLAG_REQUIRED) != 0);
+      }
+
+      // Use proper setChecked for API version.
+      if (Build.VERSION.SDK_INT >= 36) {
+        if ((flags & FLAG_CHECKED) != 0) {
+          node.setChecked(AccessibilityNodeInfo.CHECKED_STATE_TRUE);
+        } else if ((flags & FLAG_MIXED) != 0) {
+          node.setChecked(AccessibilityNodeInfo.CHECKED_STATE_PARTIAL);
+        }
+      } else {
+        setCheckedLegacy(node, (flags & FLAG_CHECKED) != 0);
+      }
+
       if (mAccessibilityFocusedNode == id) {
-        node.addAction(AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS);
+        node.addAction(AccessibilityAction.ACTION_CLEAR_ACCESSIBILITY_FOCUS);
         node.setAccessibilityFocused(true);
       } else {
-        node.addAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS);
+        node.addAction(AccessibilityAction.ACTION_ACCESSIBILITY_FOCUS);
       }
       node.setFocused(mFocusedNode == id);
 
-      final Rect parentBounds = new Rect(bounds[0], bounds[1], bounds[2], bounds[3]);
-      node.setBoundsInParent(parentBounds);
+      final Rect clientBounds = new Rect(bounds[0], bounds[1], bounds[2], bounds[3]);
+      setBoundsInParent(node, clientBounds);
+      // Client bounds for now; getNodeFromGecko converts them to screen bounds on the UI thread.
+      node.setBoundsInScreen(clientBounds);
 
       for (final int childId : children) {
         node.addChild(mView, childId);
@@ -804,24 +881,22 @@ public class SessionAccessibility {
       node.setViewIdResourceName(viewIdResourceName);
 
       if ((flags & FLAG_EDITABLE) != 0) {
-        node.addAction(AccessibilityNodeInfo.ACTION_SET_SELECTION);
-        node.addAction(AccessibilityNodeInfo.ACTION_CUT);
-        node.addAction(AccessibilityNodeInfo.ACTION_COPY);
-        node.addAction(AccessibilityNodeInfo.ACTION_PASTE);
+        node.addAction(AccessibilityAction.ACTION_SET_SELECTION);
+        node.addAction(AccessibilityAction.ACTION_CUT);
+        node.addAction(AccessibilityAction.ACTION_COPY);
+        node.addAction(AccessibilityAction.ACTION_PASTE);
         node.setEditable(true);
       }
 
       node.setMultiLine((flags & FLAG_MULTI_LINE) != 0);
       node.setContentInvalid((flags & FLAG_CONTENT_INVALID) != 0);
 
-      // Set bundle keys like role and hint
-      final Bundle bundle = node.getExtras();
       if (hint != null) {
-        bundle.putCharSequence("AccessibilityNodeInfo.hint", hint);
-        if (Build.VERSION.SDK_INT >= 26) {
-          node.setHintText(hint);
-        }
+        node.setHintText(addSpansToText(hint, language));
       }
+
+      // Set bundle keys like role description
+      final Bundle bundle = node.getExtras();
       if (geckoRole != null) {
         bundle.putCharSequence("AccessibilityNodeInfo.geckoRole", geckoRole);
       }
@@ -841,18 +916,25 @@ public class SessionAccessibility {
 
       if ((flags & FLAG_EXPANDABLE) != 0) {
         if ((flags & FLAG_EXPANDED) != 0) {
-          node.removeAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_EXPAND);
-          node.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_COLLAPSE);
+          node.removeAction(AccessibilityAction.ACTION_EXPAND);
+          node.addAction(AccessibilityAction.ACTION_COLLAPSE);
         } else {
-          node.removeAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_COLLAPSE);
-          node.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_EXPAND);
+          node.removeAction(AccessibilityAction.ACTION_COLLAPSE);
+          node.addAction(AccessibilityAction.ACTION_EXPAND);
         }
       }
 
-      // SDK 23 and above
-      if (Build.VERSION.SDK_INT >= 23) {
-        node.setContextClickable((flags & FLAG_CONTEXT_CLICKABLE) != 0);
-      }
+      node.setContextClickable((flags & FLAG_CONTEXT_CLICKABLE) != 0);
+    }
+
+    @SuppressWarnings("deprecation")
+    private void setCheckedLegacy(final AccessibilityNodeInfo node, final boolean checked) {
+      node.setChecked(checked);
+    }
+
+    @SuppressWarnings("deprecation")
+    private void setBoundsInParent(final AccessibilityNodeInfo node, final Rect bounds) {
+      node.setBoundsInParent(bounds);
     }
 
     @WrapForJNI
@@ -862,6 +944,7 @@ public class SessionAccessibility {
         final int rowSpan,
         final int columnIndex,
         final int columnSpan) {
+      @SuppressWarnings("deprecation")
       final CollectionItemInfo collectionItemInfo =
           CollectionItemInfo.obtain(rowIndex, rowSpan, columnIndex, columnSpan, false);
       node.setCollectionItemInfo(collectionItemInfo);
@@ -874,6 +957,7 @@ public class SessionAccessibility {
         final int columnCount,
         final int selectionMode,
         final boolean isHierarchical) {
+      @SuppressWarnings("deprecation")
       final CollectionInfo collectionInfo =
           CollectionInfo.obtain(rowCount, columnCount, isHierarchical, selectionMode);
       node.setCollectionInfo(collectionInfo);
@@ -885,9 +969,21 @@ public class SessionAccessibility {
         final int rangeType,
         final float min,
         final float max,
-        final float current) {
+        final float current,
+        final boolean makeSettable) {
+      @SuppressWarnings("deprecation")
       final RangeInfo rangeInfo = RangeInfo.obtain(rangeType, min, max, current);
       node.setRangeInfo(rangeInfo);
+
+      if (makeSettable) {
+        // Give it extra actions for adjusting its value.
+        if (current > min) {
+          node.addAction(AccessibilityAction.ACTION_SCROLL_FORWARD);
+        }
+        if (current < max) {
+          node.addAction(AccessibilityAction.ACTION_SCROLL_BACKWARD);
+        }
+      }
     }
   }
 }

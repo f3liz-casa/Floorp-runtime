@@ -7,11 +7,10 @@ import unittest
 from io import StringIO
 
 import mozfile
-import mozunit
 from mozlog import commandline, formatters, handlers, reader, stdadapter, structuredlog
 
 
-class TestHandler:
+class Handler:
     def __init__(self):
         self.items = []
 
@@ -30,7 +29,7 @@ class TestHandler:
 class BaseStructuredTest(unittest.TestCase):
     def setUp(self):
         self.logger = structuredlog.StructuredLogger("test")
-        self.handler = TestHandler()
+        self.handler = Handler()
         self.logger.add_handler(self.handler)
 
     def pop_last_item(self):
@@ -52,7 +51,7 @@ class BaseStructuredTest(unittest.TestCase):
 
 class TestStatusHandler(BaseStructuredTest):
     def setUp(self):
-        super(TestStatusHandler, self).setUp()
+        super().setUp()
         self.handler = handlers.StatusHandler()
         self.logger.add_handler(self.handler)
 
@@ -106,10 +105,97 @@ class TestStatusHandler(BaseStructuredTest):
         self.assertIn("OK", summary.expected_statuses)
         self.assertEqual(2, summary.expected_statuses["OK"])
 
+    def test_crash_with_expected_crash_status(self):
+        # Test that crashes are accounted for when test ends with expected CRASH status
+        self.logger.suite_start([])
+        self.logger.test_start("test1")
+        self.logger.crash(
+            test="test1",
+            process=1234,
+            signature="test_signature",
+            minidump_path="/path/to/dump",
+        )
+        self.logger.crash(
+            test="test1",
+            process=5678,
+            signature="test_signature2",
+            minidump_path="/path/to/dump2",
+        )
+        self.logger.test_end("test1", "CRASH", expected="CRASH")
+        self.logger.suite_end()
+        summary = self.handler.summarize()
+        # Extra crashes were subtracted, keeping 1 to match the CRASH status
+        self.assertEqual(1, summary.action_counts.get("crash", 0))
+        # Test had expected CRASH status
+        self.assertEqual(1, summary.expected_statuses["CRASH"])
+
+    def test_crash_with_retry_pass(self):
+        # Simulates xpcshell retry: test crashes producing 2 dumps, then passes on retry
+        self.logger.suite_start([])
+        # First run: test crashes
+        self.logger.test_start("test1")
+        self.logger.crash(
+            test="test1",
+            process=1234,
+            signature="test_signature",
+            minidump_path="/path/to/dump",
+        )
+        self.logger.crash(
+            test="test1",
+            process=5678,
+            signature="test_signature2",
+            minidump_path="/path/to/dump2",
+        )
+        self.logger.test_end("test1", "CRASH", expected="CRASH")
+        # Retry: test passes
+        self.logger.test_start("test1")
+        self.logger.test_end("test1", "PASS", expected="PASS")
+        self.logger.suite_end()
+        summary = self.handler.summarize()
+        # Extra crashes were subtracted, keeping 1 to match the CRASH status
+        self.assertEqual(1, summary.action_counts.get("crash", 0))
+        # Both test runs are counted
+        self.assertEqual(1, summary.expected_statuses["CRASH"])
+        self.assertEqual(1, summary.expected_statuses["PASS"])
+
+    def test_crash_without_test_name(self):
+        # Orphaned crash (e.g., shutdown crash) without associated test
+        self.logger.suite_start([])
+        self.logger.test_start("test1")
+        self.logger.test_end("test1", "PASS", expected="PASS")
+        self.logger.crash(
+            process=9999,
+            signature="shutdown_crash",
+            minidump_path="/path/to/dump",
+        )
+        self.logger.suite_end()
+        summary = self.handler.summarize()
+        # Crash without test name remains unaccounted
+        self.assertEqual(1, summary.action_counts["crash"])
+        self.assertEqual(1, summary.expected_statuses["PASS"])
+
+    def test_quiet_crash_not_counted(self):
+        # A harness that asked for the dump itself (e.g. force-killing a test
+        # that timed out) logs the crash quietly; the timeout is the failure.
+        self.logger.suite_start([])
+        self.logger.test_start("test1")
+        self.logger.crash(
+            test="test1",
+            process=1234,
+            signature="test_signature",
+            minidump_path="/path/to/dump",
+            quiet=True,
+        )
+        self.logger.test_end("test1", "TIMEOUT", expected="TIMEOUT")
+        self.logger.suite_end()
+        summary = self.handler.summarize()
+        self.assertEqual(0, summary.action_counts.get("crash", 0))
+        self.assertEqual(1, summary.expected_statuses["TIMEOUT"])
+
 
 class TestSummaryHandler(BaseStructuredTest):
     def setUp(self):
-        super(TestSummaryHandler, self).setUp()
+        super().setUp()
         self.handler = handlers.SummaryHandler()
         self.logger.add_handler(self.handler)
 
@@ -166,9 +252,11 @@ class TestSummaryHandler(BaseStructuredTest):
 class TestStructuredLog(BaseStructuredTest):
     def test_suite_start(self):
         self.logger.suite_start(["test"], "logtest")
-        self.assert_log_equals(
-            {"action": "suite_start", "name": "logtest", "tests": {"default": ["test"]}}
-        )
+        self.assert_log_equals({
+            "action": "suite_start",
+            "name": "logtest",
+            "tests": {"default": ["test"]},
+        })
         self.logger.suite_end()
 
     def test_suite_end(self):
@@ -179,13 +267,11 @@ class TestStructuredLog(BaseStructuredTest):
     def test_add_subsuite(self):
         self.logger.suite_start([])
         self.logger.add_subsuite("other")
-        self.assert_log_equals(
-            {
-                "action": "add_subsuite",
-                "name": "other",
-                "run_info": {"subsuite": "other"},
-            }
-        )
+        self.assert_log_equals({
+            "action": "add_subsuite",
+            "name": "other",
+            "run_info": {"subsuite": "other"},
+        })
         self.logger.suite_end()
 
     def test_add_subsuite_duplicate(self):
@@ -193,13 +279,11 @@ class TestStructuredLog(BaseStructuredTest):
         self.logger.add_subsuite("other")
         # This should be a no-op
         self.logger.add_subsuite("other")
-        self.assert_log_equals(
-            {
-                "action": "add_subsuite",
-                "name": "other",
-                "run_info": {"subsuite": "other"},
-            }
-        )
+        self.assert_log_equals({
+            "action": "add_subsuite",
+            "name": "other",
+            "run_info": {"subsuite": "other"},
+        })
         self.assert_log_equals({"action": "suite_start", "tests": {"default": []}})
 
         self.logger.suite_end()
@@ -210,26 +294,22 @@ class TestStructuredLog(BaseStructuredTest):
         self.assert_log_equals({"action": "test_start", "test": "test1"})
 
         self.logger.test_start(("test1", "==", "test1-ref"), path="path/to/test")
-        self.assert_log_equals(
-            {
-                "action": "test_start",
-                "test": ("test1", "==", "test1-ref"),
-                "path": "path/to/test",
-            }
-        )
+        self.assert_log_equals({
+            "action": "test_start",
+            "test": ("test1", "==", "test1-ref"),
+            "path": "path/to/test",
+        })
         self.logger.suite_end()
 
     def test_start_inprogress(self):
         self.logger.suite_start([])
         self.logger.test_start("test1")
         self.logger.test_start("test1")
-        self.assert_log_equals(
-            {
-                "action": "log",
-                "message": "test_start for test1 logged while in progress.",
-                "level": "ERROR",
-            }
-        )
+        self.assert_log_equals({
+            "action": "log",
+            "message": "test_start for test1 logged while in progress.",
+            "level": "ERROR",
+        })
         self.logger.suite_end()
 
     def test_start_inprogress_subsuite(self):
@@ -237,13 +317,11 @@ class TestStructuredLog(BaseStructuredTest):
         self.logger.add_subsuite("other")
         self.logger.test_start("test1")
         self.logger.test_start("test1", subsuite="other")
-        self.assert_log_equals(
-            {
-                "action": "test_start",
-                "test": "test1",
-                "subsuite": "other",
-            }
-        )
+        self.assert_log_equals({
+            "action": "test_start",
+            "test": "test1",
+            "subsuite": "other",
+        })
         self.logger.suite_end()
 
     def test_status(self):
@@ -252,15 +330,13 @@ class TestStructuredLog(BaseStructuredTest):
         self.logger.test_status(
             "test1", "subtest name", "fail", expected="FAIL", message="Test message"
         )
-        self.assert_log_equals(
-            {
-                "action": "test_status",
-                "subtest": "subtest name",
-                "status": "FAIL",
-                "message": "Test message",
-                "test": "test1",
-            }
-        )
+        self.assert_log_equals({
+            "action": "test_status",
+            "subtest": "subtest name",
+            "status": "FAIL",
+            "message": "Test message",
+            "test": "test1",
+        })
         self.logger.test_end("test1", "OK")
         self.logger.suite_end()
 
@@ -268,15 +344,13 @@ class TestStructuredLog(BaseStructuredTest):
         self.logger.suite_start([])
         self.logger.test_start("test1")
         self.logger.test_status("test1", "subtest name", "fail")
-        self.assert_log_equals(
-            {
-                "action": "test_status",
-                "subtest": "subtest name",
-                "status": "FAIL",
-                "expected": "PASS",
-                "test": "test1",
-            }
-        )
+        self.assert_log_equals({
+            "action": "test_status",
+            "subtest": "subtest name",
+            "status": "FAIL",
+            "expected": "PASS",
+            "test": "test1",
+        })
         self.logger.test_end("test1", "OK")
         self.logger.suite_end()
 
@@ -295,16 +369,14 @@ class TestStructuredLog(BaseStructuredTest):
         self.logger.test_status(
             "test1", "subtest name", "FAIL", expected="PASS", extra={"data": 42}
         )
-        self.assert_log_equals(
-            {
-                "action": "test_status",
-                "subtest": "subtest name",
-                "status": "FAIL",
-                "expected": "PASS",
-                "test": "test1",
-                "extra": {"data": 42},
-            }
-        )
+        self.assert_log_equals({
+            "action": "test_status",
+            "subtest": "subtest name",
+            "status": "FAIL",
+            "expected": "PASS",
+            "test": "test1",
+            "extra": {"data": 42},
+        })
         self.logger.test_end("test1", "OK")
         self.logger.suite_end()
 
@@ -318,16 +390,14 @@ class TestStructuredLog(BaseStructuredTest):
             expected="PASS",
             stack="many\nlines\nof\nstack",
         )
-        self.assert_log_equals(
-            {
-                "action": "test_status",
-                "subtest": "subtest name",
-                "status": "FAIL",
-                "expected": "PASS",
-                "test": "test1",
-                "stack": "many\nlines\nof\nstack",
-            }
-        )
+        self.assert_log_equals({
+            "action": "test_status",
+            "subtest": "subtest name",
+            "status": "FAIL",
+            "expected": "PASS",
+            "test": "test1",
+            "stack": "many\nlines\nof\nstack",
+        })
         self.logger.test_end("test1", "OK")
         self.logger.suite_end()
 
@@ -337,17 +407,51 @@ class TestStructuredLog(BaseStructuredTest):
         self.logger.test_status(
             "test1", "subtest name", "fail", known_intermittent=["FAIL"]
         )
-        self.assert_log_equals(
-            {
-                "action": "test_status",
-                "subtest": "subtest name",
-                "status": "FAIL",
-                "expected": "PASS",
-                "known_intermittent": ["FAIL"],
-                "test": "test1",
-            }
-        )
+        self.assert_log_equals({
+            "action": "test_status",
+            "subtest": "subtest name",
+            "status": "FAIL",
+            "expected": "PASS",
+            "known_intermittent": ["FAIL"],
+            "test": "test1",
+        })
         self.logger.test_end("test1", "OK")
+        self.logger.suite_end()
+
+    def test_status_will_retry(self):
+        self.logger.suite_start([])
+        self.logger.test_start("test1")
+        self.logger.test_status("test1", "subtest name", "fail", will_retry=True)
+        self.assert_log_equals({
+            "action": "test_status",
+            "subtest": "subtest name",
+            "status": "FAIL",
+            "expected": "PASS",
+            "test": "test1",
+            "will_retry": True,
+        })
+        self.logger.test_end("test1", "FAIL", will_retry=True)
+        self.assert_log_equals({
+            "action": "test_end",
+            "status": "FAIL",
+            "expected": "OK",
+            "test": "test1",
+            "will_retry": True,
+        })
+        self.logger.suite_end()
+
+    def test_status_will_retry_false_omitted(self):
+        self.logger.suite_start([])
+        self.logger.test_start("test1")
+        self.logger.test_status("test1", "subtest name", "pass", will_retry=False)
+        self.assert_log_equals({
+            "action": "test_status",
+            "subtest": "subtest name",
+            "status": "PASS",
+            "test": "test1",
+        })
+        self.logger.test_end("test1", "OK", will_retry=False)
+        self.assert_log_equals({"action": "test_end", "status": "OK", "test": "test1"})
         self.logger.suite_end()
 
     def test_status_not_started(self):
@@ -364,15 +468,13 @@ class TestStructuredLog(BaseStructuredTest):
         self.logger.test_status(
             "test1", "subtest name", "fail", message=None, stack=None
         )
-        self.assert_log_equals(
-            {
-                "action": "test_status",
-                "subtest": "subtest name",
-                "status": "FAIL",
-                "expected": "PASS",
-                "test": "test1",
-            }
-        )
+        self.assert_log_equals({
+            "action": "test_status",
+            "subtest": "subtest name",
+            "status": "FAIL",
+            "expected": "PASS",
+            "test": "test1",
+        })
         self.logger.test_end("test1", "OK")
         self.logger.suite_end()
 
@@ -385,29 +487,25 @@ class TestStructuredLog(BaseStructuredTest):
         self.logger.suite_start([])
         self.logger.test_start("test1")
         self.logger.test_end("test1", "fail", message="Test message")
-        self.assert_log_equals(
-            {
-                "action": "test_end",
-                "status": "FAIL",
-                "expected": "OK",
-                "message": "Test message",
-                "test": "test1",
-            }
-        )
+        self.assert_log_equals({
+            "action": "test_end",
+            "status": "FAIL",
+            "expected": "OK",
+            "message": "Test message",
+            "test": "test1",
+        })
         self.logger.suite_end()
 
     def test_end_1(self):
         self.logger.suite_start([])
         self.logger.test_start("test1")
         self.logger.test_end("test1", "PASS", expected="PASS", extra={"data": 123})
-        self.assert_log_equals(
-            {
-                "action": "test_end",
-                "status": "PASS",
-                "extra": {"data": 123},
-                "test": "test1",
-            }
-        )
+        self.assert_log_equals({
+            "action": "test_end",
+            "status": "PASS",
+            "extra": {"data": 123},
+            "test": "test1",
+        })
         self.logger.suite_end()
 
     def test_end_2(self):
@@ -419,14 +517,12 @@ class TestStructuredLog(BaseStructuredTest):
         self.logger.test_end(
             "test1", "PASS", expected="PASS", stack="many\nlines\nof\nstack"
         )
-        self.assert_log_equals(
-            {
-                "action": "test_end",
-                "status": "PASS",
-                "test": "test1",
-                "stack": "many\nlines\nof\nstack",
-            }
-        )
+        self.assert_log_equals({
+            "action": "test_end",
+            "status": "PASS",
+            "test": "test1",
+            "stack": "many\nlines\nof\nstack",
+        })
         self.logger.suite_end()
 
     def test_end_no_start(self):
@@ -449,23 +545,23 @@ class TestStructuredLog(BaseStructuredTest):
             )
         )
         self.logger.test_end("test1", "OK", subsuite="other")
-        self.assert_log_equals(
-            {
-                "action": "test_end",
-                "status": "OK",
-                "test": "test1",
-                "subsuite": "other",
-            }
-        )
+        self.assert_log_equals({
+            "action": "test_end",
+            "status": "OK",
+            "test": "test1",
+            "subsuite": "other",
+        })
         self.logger.suite_end()
 
     def test_end_twice(self):
         self.logger.suite_start([])
         self.logger.test_start("test2")
         self.logger.test_end("test2", "PASS", expected="PASS")
-        self.assert_log_equals(
-            {"action": "test_end", "status": "PASS", "test": "test2"}
-        )
+        self.assert_log_equals({
+            "action": "test_end",
+            "status": "PASS",
+            "test": "test2",
+        })
         self.logger.test_end("test2", "PASS", expected="PASS")
         last_item = self.pop_last_item()
         self.assertEqual(last_item["action"], "log")
@@ -515,9 +611,11 @@ class TestStructuredLog(BaseStructuredTest):
 
     def test_process(self):
         self.logger.process_output(1234, "test output")
-        self.assert_log_equals(
-            {"action": "process_output", "process": "1234", "data": "test output"}
-        )
+        self.assert_log_equals({
+            "action": "process_output",
+            "process": "1234",
+            "data": "test output",
+        })
 
     def test_process_start(self):
         self.logger.process_start(1234)
@@ -525,16 +623,20 @@ class TestStructuredLog(BaseStructuredTest):
 
     def test_process_exit(self):
         self.logger.process_exit(1234, 0)
-        self.assert_log_equals(
-            {"action": "process_exit", "process": "1234", "exitcode": 0}
-        )
+        self.assert_log_equals({
+            "action": "process_exit",
+            "process": "1234",
+            "exitcode": 0,
+        })
 
     def test_log(self):
         for level in ["critical", "error", "warning", "info", "debug"]:
             getattr(self.logger, level)("message")
-            self.assert_log_equals(
-                {"action": "log", "level": level.upper(), "message": "message"}
-            )
+            self.assert_log_equals({
+                "action": "log",
+                "level": level.upper(),
+                "message": "message",
+            })
 
     def test_logging_adapter(self):
         import logging
@@ -551,14 +653,16 @@ class TestStructuredLog(BaseStructuredTest):
         try:
             for level in ["critical", "error", "warning", "info", "debug"]:
                 getattr(logger, level)("message")
-                self.assert_log_equals(
-                    {"action": "log", "level": level.upper(), "message": "message"}
-                )
+                self.assert_log_equals({
+                    "action": "log",
+                    "level": level.upper(),
+                    "message": "message",
+                })
         finally:
             logging.root.setLevel(old_level)
 
     def test_add_remove_handlers(self):
-        handler = TestHandler()
+        handler = Handler()
         self.logger.add_handler(handler)
         self.logger.info("test1")
 
@@ -603,9 +707,12 @@ class TestStructuredLog(BaseStructuredTest):
         log = structuredlog.StructuredLogger("test 1")
         log.add_handler(self.handler)
         log.info("line 1")
-        self.assert_log_equals(
-            {"action": "log", "level": "INFO", "message": "line 1", "source": "test 1"}
-        )
+        self.assert_log_equals({
+            "action": "log",
+            "level": "INFO",
+            "message": "line 1",
+            "source": "test 1",
+        })
         log.shutdown()
         self.assert_log_equals({"action": "shutdown", "source": "test 1"})
         with self.assertRaises(structuredlog.LoggerShutdownError):
@@ -623,14 +730,12 @@ class TestStructuredLog(BaseStructuredTest):
         with structuredlog.StructuredLogger("test 2") as log:
             log.add_handler(self.handler)
             log.info("line 2")
-            self.assert_log_equals(
-                {
-                    "action": "log",
-                    "level": "INFO",
-                    "message": "line 2",
-                    "source": "test 2",
-                }
-            )
+            self.assert_log_equals({
+                "action": "log",
+                "level": "INFO",
+                "message": "line 2",
+                "source": "test 2",
+            })
         self.assert_log_equals({"action": "shutdown", "source": "test 2"})
 
         # shutdown prevents logging across instances
@@ -640,31 +745,137 @@ class TestStructuredLog(BaseStructuredTest):
         with self.assertRaises(structuredlog.LoggerShutdownError):
             log2.info("line 3")
 
+    def test_assertion_failure(self):
+        stack = [{"function": "f", "file": "a.cpp", "line": 1}]
+        self.logger.assertion_failure(
+            "NS_ASSERTION",
+            "boom: 'expr'",
+            file="a.cpp",
+            lineno=1,
+            pid=42,
+            process_type="Parent",
+            thread="Main Thread",
+            stack=stack,
+            test="test1",
+        )
+        self.assert_log_equals({
+            "action": "assertion_failure",
+            "kind": "NS_ASSERTION",
+            "message": "boom: 'expr'",
+            "file": "a.cpp",
+            "lineno": 1,
+            "pid": 42,
+            "process_type": "Parent",
+            "thread": "Main Thread",
+            "stack": stack,
+            "test": "test1",
+        })
+
+    def test_assertion_failure_minimal(self):
+        self.logger.assertion_failure("MOZ_CRASH", "", fatal=True)
+        self.assert_log_equals({
+            "action": "assertion_failure",
+            "kind": "MOZ_CRASH",
+            "message": "",
+            "fatal": True,
+        })
+
+    def test_ubsan_error(self):
+        stack = [{"function": "f", "file": "a.c", "line": 1, "column": 2}]
+        self.logger.ubsan_error(
+            "undefined-behavior",
+            "applying non-zero offset 96 to null pointer",
+            file="a.c",
+            lineno=1,
+            column=2,
+            stack=stack,
+            scope="browser/foo",
+            test="test1",
+        )
+        self.assert_log_equals({
+            "action": "ubsan_error",
+            "kind": "undefined-behavior",
+            "message": "applying non-zero offset 96 to null pointer",
+            "file": "a.c",
+            "lineno": 1,
+            "column": 2,
+            "stack": stack,
+            "scope": "browser/foo",
+            "test": "test1",
+        })
+
+    def test_ubsan_error_minimal(self):
+        self.logger.ubsan_error("undefined-behavior", "division by zero")
+        self.assert_log_equals({
+            "action": "ubsan_error",
+            "kind": "undefined-behavior",
+            "message": "division by zero",
+        })
+
+    def test_asan_error(self):
+        stack = [{"function": "f", "file": "a.cpp", "line": 1, "column": 2}]
+        stacks = [{"label": "freed by thread T0 here", "stack": stack}]
+        self.logger.asan_error(
+            "heap-use-after-free",
+            "heap-use-after-free on address 0x1 at pc 0x2 bp 0x3 sp 0x4",
+            pid=4242,
+            file="a.cpp",
+            lineno=1,
+            column=2,
+            function="f",
+            stack=stack,
+            stacks=stacks,
+            scope="browser/foo",
+            test="test1",
+            quiet=True,
+        )
+        self.assert_log_equals({
+            "action": "asan_error",
+            "kind": "heap-use-after-free",
+            "message": "heap-use-after-free on address 0x1 at pc 0x2 bp 0x3 sp 0x4",
+            "pid": 4242,
+            "file": "a.cpp",
+            "lineno": 1,
+            "column": 2,
+            "function": "f",
+            "stack": stack,
+            "stacks": stacks,
+            "scope": "browser/foo",
+            "test": "test1",
+            "quiet": True,
+        })
+
+    def test_asan_error_minimal(self):
+        self.logger.asan_error("SEGV", "SEGV on unknown address 0x0 (pc 0x1 T0)")
+        self.assert_log_equals({
+            "action": "asan_error",
+            "kind": "SEGV",
+            "message": "SEGV on unknown address 0x0 (pc 0x1 T0)",
+        })
+
 
 class TestTypeConversions(BaseStructuredTest):
     def test_raw(self):
         self.logger.log_raw({"action": "suite_start", "tests": [1], "time": "1234"})
-        self.assert_log_equals(
-            {"action": "suite_start", "tests": {"default": ["1"]}, "time": 1234}
-        )
+        self.assert_log_equals({
+            "action": "suite_start",
+            "tests": {"default": ["1"]},
+            "time": 1234,
+        })
         self.logger.suite_end()
 
     def test_tuple(self):
         self.logger.suite_start([])
-        self.logger.test_start(
-            (
-                b"\xf0\x90\x8d\x84\xf0\x90\x8c\xb4\xf0\x90"
-                b"\x8d\x83\xf0\x90\x8d\x84".decode(),
-                42,
-                "\u16a4",
-            )
-        )
-        self.assert_log_equals(
-            {
-                "action": "test_start",
-                "test": ("\U00010344\U00010334\U00010343\U00010344", "42", "\u16a4"),
-            }
-        )
+        self.logger.test_start((
+            b"\xf0\x90\x8d\x84\xf0\x90\x8c\xb4\xf0\x90"
+            b"\x8d\x83\xf0\x90\x8d\x84".decode(),
+            42,
+            "\u16a4",
+        ))
+        self.assert_log_equals({
+            "action": "test_start",
+            "test": ("\U00010344\U00010334\U00010343\U00010344", "42", "\u16a4"),
+        })
         self.logger.suite_end()
 
     def test_non_string_messages(self):
@@ -672,13 +883,11 @@ class TestTypeConversions(BaseStructuredTest):
         self.logger.info(1)
         self.assert_log_equals({"action": "log", "message": "1", "level": "INFO"})
         self.logger.info([1, (2, "3"), "s", "s" + chr(255)])
-        self.assert_log_equals(
-            {
-                "action": "log",
-                "message": "[1, (2, '3'), 's', 's\xff']",
-                "level": "INFO",
-            }
-        )
+        self.assert_log_equals({
+            "action": "log",
+            "message": "[1, (2, '3'), 's', 's\xff']",
+            "level": "INFO",
+        })
 
         self.logger.suite_end()
 
@@ -700,29 +909,27 @@ class TestTypeConversions(BaseStructuredTest):
         self.assert_log_equals({"action": "log", "message": "test", "level": "INFO"})
 
         self.logger.suite_start([], run_info={})
-        self.assert_log_equals(
-            {"action": "suite_start", "tests": {"default": []}, "run_info": {}}
-        )
+        self.assert_log_equals({
+            "action": "suite_start",
+            "tests": {"default": []},
+            "run_info": {},
+        })
         self.logger.test_start(test="test1")
         self.logger.test_status("subtest1", "FAIL", test="test1", status="PASS")
-        self.assert_log_equals(
-            {
-                "action": "test_status",
-                "test": "test1",
-                "subtest": "subtest1",
-                "status": "PASS",
-                "expected": "FAIL",
-            }
-        )
+        self.assert_log_equals({
+            "action": "test_status",
+            "test": "test1",
+            "subtest": "subtest1",
+            "status": "PASS",
+            "expected": "FAIL",
+        })
         self.logger.process_output(123, "data", "test")
-        self.assert_log_equals(
-            {
-                "action": "process_output",
-                "process": "123",
-                "command": "test",
-                "data": "data",
-            }
-        )
+        self.assert_log_equals({
+            "action": "process_output",
+            "process": "123",
+            "command": "test",
+            "data": "data",
+        })
         self.assertRaises(
             TypeError,
             self.logger.test_status,
@@ -742,6 +949,7 @@ class TestTypeConversions(BaseStructuredTest):
             "stack",
             {},
             [],
+            False,
             None,
             "unexpected",
         )
@@ -763,14 +971,12 @@ class TestComponentFilter(BaseStructuredTest):
 
         component_logger.info("Test 1")
         self.assertFalse(self.handler.empty)
-        self.assert_log_equals(
-            {
-                "action": "log",
-                "level": "INFO",
-                "message": "Test 1",
-                "component": "test_component",
-            }
-        )
+        self.assert_log_equals({
+            "action": "log",
+            "level": "INFO",
+            "message": "Test 1",
+            "component": "test_component",
+        })
 
         component_logger.debug("Test 2")
         self.assertTrue(self.handler.empty)
@@ -779,14 +985,12 @@ class TestComponentFilter(BaseStructuredTest):
 
         component_logger.debug("Test 3")
         self.assertFalse(self.handler.empty)
-        self.assert_log_equals(
-            {
-                "action": "log",
-                "level": "DEBUG",
-                "message": "Test 3",
-                "component": "test_component",
-            }
-        )
+        self.assert_log_equals({
+            "action": "log",
+            "level": "DEBUG",
+            "message": "Test 3",
+            "component": "test_component",
+        })
 
     def test_filter_default_component(self):
         component_logger = structuredlog.StructuredLogger(
@@ -804,14 +1008,12 @@ class TestComponentFilter(BaseStructuredTest):
 
         component_logger.debug("Test 2")
         self.assertFalse(self.handler.empty)
-        self.assert_log_equals(
-            {
-                "action": "log",
-                "level": "DEBUG",
-                "message": "Test 2",
-                "component": "test_component",
-            }
-        )
+        self.assert_log_equals({
+            "action": "log",
+            "level": "DEBUG",
+            "message": "Test 2",
+            "component": "test_component",
+        })
 
         self.logger.component_filter = None
 
@@ -827,20 +1029,18 @@ class TestComponentFilter(BaseStructuredTest):
 
         self.logger.component_filter = filter_mutate
         self.logger.debug("Test")
-        self.assert_log_equals(
-            {"action": "log", "level": "DEBUG", "message": "FILTERED! Test"}
-        )
+        self.assert_log_equals({
+            "action": "log",
+            "level": "DEBUG",
+            "message": "FILTERED! Test",
+        })
         self.logger.component_filter = None
 
 
 class TestCommandline(unittest.TestCase):
-    def setUp(self):
-        self.logfile = mozfile.NamedTemporaryFile()
-
-    @property
-    def loglines(self):
-        self.logfile.seek(0)
-        return [line.rstrip() for line in self.logfile.readlines()]
+    def log_lines(self, log_file):
+        log_file.seek(0)
+        return [line.rstrip() for line in log_file.readlines()]
 
     def test_setup_logging(self):
         parser = argparse.ArgumentParser()
@@ -885,42 +1085,53 @@ class TestCommandline(unittest.TestCase):
         parser = argparse.ArgumentParser()
         commandline.add_logging_group(parser)
 
-        args = parser.parse_args(["--log-tbpl=%s" % self.logfile.name])
-        logger = commandline.setup_logging("test_fmtopts", args, {})
-        logger.info("INFO message")
-        logger.debug("DEBUG message")
-        logger.error("ERROR message")
-        # The debug level is not logged by default.
-        self.assertEqual([b"INFO message", b"ERROR message"], self.loglines)
+        with mozfile.NamedTemporaryFile() as log_file:
+            args = parser.parse_args(["--log-tbpl=%s" % log_file.name])
+            logger = commandline.setup_logging("test_fmtopts", args, {})
+            logger.info("INFO message")
+            logger.debug("DEBUG message")
+            logger.error("ERROR message")
+            # The debug level is not logged by default.
+            self.assertEqual(
+                [b"INFO message", b"ERROR message"], self.log_lines(log_file)
+            )
+            logger.handlers[0].stream.close()
 
     def test_logging_errorlevel(self):
         parser = argparse.ArgumentParser()
         commandline.add_logging_group(parser)
-        args = parser.parse_args(
-            ["--log-tbpl=%s" % self.logfile.name, "--log-tbpl-level=error"]
-        )
-        logger = commandline.setup_logging("test_fmtopts", args, {})
-        logger.info("INFO message")
-        logger.debug("DEBUG message")
-        logger.error("ERROR message")
+        with mozfile.NamedTemporaryFile() as log_file:
+            args = parser.parse_args([
+                "--log-tbpl=%s" % log_file.name,
+                "--log-tbpl-level=error",
+            ])
+            logger = commandline.setup_logging("test_fmtopts", args, {})
+            logger.info("INFO message")
+            logger.debug("DEBUG message")
+            logger.error("ERROR message")
 
-        # Only the error level and above were requested.
-        self.assertEqual([b"ERROR message"], self.loglines)
+            # Only the error level and above were requested.
+            self.assertEqual([b"ERROR message"], self.log_lines(log_file))
+            logger.handlers[0].stream.close()
 
     def test_logging_debuglevel(self):
         parser = argparse.ArgumentParser()
         commandline.add_logging_group(parser)
-        args = parser.parse_args(
-            ["--log-tbpl=%s" % self.logfile.name, "--log-tbpl-level=debug"]
-        )
-        logger = commandline.setup_logging("test_fmtopts", args, {})
-        logger.info("INFO message")
-        logger.debug("DEBUG message")
-        logger.error("ERROR message")
-        # Requesting a lower log level than default works as expected.
-        self.assertEqual(
-            [b"INFO message", b"DEBUG message", b"ERROR message"], self.loglines
-        )
+        with mozfile.NamedTemporaryFile() as log_file:
+            args = parser.parse_args([
+                "--log-tbpl=%s" % log_file.name,
+                "--log-tbpl-level=debug",
+            ])
+            logger = commandline.setup_logging("test_fmtopts", args, {})
+            logger.info("INFO message")
+            logger.debug("DEBUG message")
+            logger.error("ERROR message")
+            # Requesting a lower log level than default works as expected.
+            self.assertEqual(
+                [b"INFO message", b"DEBUG message", b"ERROR message"],
+                self.log_lines(log_file),
+            )
+            logger.handlers[0].stream.close()
 
     def test_unused_options(self):
         parser = argparse.ArgumentParser()
@@ -951,7 +1162,7 @@ class TestBuffer(BaseStructuredTest):
 
     def setUp(self):
         self.logger = structuredlog.StructuredLogger("testBuffer")
-        self.handler = handlers.BufferHandler(TestHandler(), message_limit=4)
+        self.handler = handlers.BufferHandler(Handler(), message_limit=4)
         self.logger.add_handler(self.handler)
 
     def tearDown(self):
@@ -967,14 +1178,12 @@ class TestBuffer(BaseStructuredTest):
         self.logger.test_status("test1", "sub1", status="PASS")
         # Even for buffered actions, the buffer does not interfere if
         # buffering is turned off.
-        self.assert_log_equals(
-            {
-                "action": "test_status",
-                "test": "test1",
-                "status": "PASS",
-                "subtest": "sub1",
-            }
-        )
+        self.assert_log_equals({
+            "action": "test_status",
+            "test": "test1",
+            "status": "PASS",
+            "subtest": "sub1",
+        })
         self.logger.send_message("buffer", "on")
         self.logger.test_status("test1", "sub2", status="PASS")
         self.logger.test_status("test1", "sub3", status="PASS")
@@ -1009,40 +1218,32 @@ class TestBuffer(BaseStructuredTest):
         self.assertEqual([4], self.logger.send_message("buffer", "flush"))
 
         # When the buffer is dumped, the failure is the last thing logged
-        self.assert_log_equals(
-            {
-                "action": "test_status",
-                "test": "test1",
-                "subtest": "sub8",
-                "status": "FAIL",
-                "expected": "PASS",
-            }
-        )
+        self.assert_log_equals({
+            "action": "test_status",
+            "test": "test1",
+            "subtest": "sub8",
+            "status": "FAIL",
+            "expected": "PASS",
+        })
         # Three additional messages should have been retained for context
-        self.assert_log_equals(
-            {
-                "action": "test_status",
-                "test": "test1",
-                "status": "PASS",
-                "subtest": "sub7",
-            }
-        )
-        self.assert_log_equals(
-            {
-                "action": "test_status",
-                "test": "test1",
-                "status": "PASS",
-                "subtest": "sub6",
-            }
-        )
-        self.assert_log_equals(
-            {
-                "action": "test_status",
-                "test": "test1",
-                "status": "PASS",
-                "subtest": "sub5",
-            }
-        )
+        self.assert_log_equals({
+            "action": "test_status",
+            "test": "test1",
+            "status": "PASS",
+            "subtest": "sub7",
+        })
+        self.assert_log_equals({
+            "action": "test_status",
+            "test": "test1",
+            "status": "PASS",
+            "subtest": "sub6",
+        })
+        self.assert_log_equals({
+            "action": "test_status",
+            "test": "test1",
+            "status": "PASS",
+            "subtest": "sub5",
+        })
         self.assert_log_equals({"action": "suite_start", "tests": {"default": []}})
 
 
@@ -1134,4 +1335,6 @@ class TestReader(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    import mozunit
+
     mozunit.main()

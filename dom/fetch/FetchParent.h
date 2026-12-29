@@ -2,8 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#ifndef mozilla_dom_fetchParent_h__
-#define mozilla_dom_fetchParent_h__
+#ifndef mozilla_dom_fetchParent_h_
+#define mozilla_dom_fetchParent_h_
 
 #include "mozilla/Maybe.h"
 #include "mozilla/MozPromise.h"
@@ -11,7 +11,6 @@
 #include "mozilla/RefPtr.h"
 #include "mozilla/dom/PFetchParent.h"
 #include "mozilla/dom/SafeRefPtr.h"
-#include "mozilla/ipc/PBackgroundSharedTypes.h"
 #include "mozilla/net/NeckoChannelParams.h"
 #include "nsCOMPtr.h"
 #include "nsIContentSecurityPolicy.h"
@@ -68,7 +67,8 @@ class FetchParent final : public PFetchParent {
 
   nsICSPEventListener* GetCSPEventListener();
 
-  void OnCSPViolationEvent(const nsAString& aJSON);
+  void OnCSPViolationEvent(const nsAString& aJSON,
+                           const nsAString& aReportGroupName);
 
   void OnReportPerformanceTiming(const ResponseTiming&& aTiming);
 
@@ -87,7 +87,7 @@ class FetchParent final : public PFetchParent {
   SafeRefPtr<InternalRequest> mRequest;
   RefPtr<FetchServicePromises> mResponsePromises;
   RefPtr<GenericPromise::Private> mPromise;
-  PrincipalInfo mPrincipalInfo;
+  nsCOMPtr<nsIPrincipal> mPrincipal;
   nsCString mWorkerScript;
   Maybe<ClientInfo> mClientInfo;
   Maybe<ServiceWorkerDescriptor> mController;
@@ -103,6 +103,7 @@ class FetchParent final : public PFetchParent {
 
   Atomic<bool> mIsDone{false};
   Atomic<bool> mActorDestroyed{false};
+  Atomic<bool> mReceivedFetchOp{false};
 
   nsCOMPtr<nsISerialEventTarget> mBackgroundEventTarget;
 };

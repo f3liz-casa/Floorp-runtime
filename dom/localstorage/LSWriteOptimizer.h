@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -8,7 +6,6 @@
 #define mozilla_dom_localstorage_LSWriteOptimizer_h
 
 #include <cstdint>
-#include <utility>
 
 #include "mozilla/Assertions.h"
 #include "mozilla/CheckedInt.h"
@@ -40,17 +37,9 @@ class LSWriteOptimizerBase {
   NS_DECL_OWNINGTHREAD
 
  public:
-  LSWriteOptimizerBase() : mLastSerialNumber(0), mTotalDelta(0) {}
+  LSWriteOptimizerBase();
 
-  LSWriteOptimizerBase(LSWriteOptimizerBase&& aWriteOptimizer)
-      : mTruncateInfo(std::move(aWriteOptimizer.mTruncateInfo)) {
-    AssertIsOnOwningThread();
-    MOZ_ASSERT(&aWriteOptimizer != this);
-
-    mWriteInfos.SwapElements(aWriteOptimizer.mWriteInfos);
-    mTotalDelta = aWriteOptimizer.mTotalDelta;
-    aWriteOptimizer.mTotalDelta = 0;
-  }
+  LSWriteOptimizerBase(LSWriteOptimizerBase&& aWriteOptimizer);
 
   void AssertIsOnOwningThread() const {
     NS_ASSERT_OWNINGTHREAD(LSWriteOptimizerBase);
@@ -66,12 +55,7 @@ class LSWriteOptimizerBase {
     return mTruncateInfo || !mWriteInfos.IsEmpty();
   }
 
-  void Reset() {
-    AssertIsOnOwningThread();
-
-    mTruncateInfo = nullptr;
-    mWriteInfos.Clear();
-  }
+  void Reset();
 
  protected:
   uint64_t NextSerialNumber() {
@@ -149,6 +133,15 @@ class LSWriteOptimizer : public LSWriteOptimizerBase {
   void InsertItem(const nsAString& aKey, const T& aValue, int64_t aDelta = 0);
 
   void UpdateItem(const nsAString& aKey, const T& aValue, int64_t aDelta = 0);
+
+  // Merges aOlder's writes into this instance, treating aOlder as
+  // chronologically earlier. If this instance already has its own truncate,
+  // aOlder is superseded entirely and dropped. Otherwise, aOlder's truncate
+  // (if any) is adopted, and its per-key writes are taken only for keys this
+  // instance doesn't already have a newer write for. A newer insert of a key
+  // deleted by aOlder becomes an update, since the key still exists in the
+  // database.
+  void MergeFrom(LSWriteOptimizer&& aOlder);
 };
 
 /**

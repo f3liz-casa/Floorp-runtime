@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -8,10 +6,12 @@
 #define XPCOM_THREADS_ABSTRACTTHREAD_H_
 
 #include "mozilla/AlreadyAddRefed.h"
+#include "mozilla/DefineEnum.h"
+#include "mozilla/RefPtr.h"
 #include "mozilla/ThreadLocal.h"
-#include "nscore.h"
 #include "nsISerialEventTarget.h"
 #include "nsISupports.h"
+#include "nscore.h"
 
 class nsIEventTarget;
 class nsIRunnable;
@@ -20,6 +20,31 @@ class nsIThread;
 namespace mozilla {
 
 class TaskDispatcher;
+class XPCOMThreadWrapper;
+
+MOZ_DEFINE_ENUM_CLASS_WITH_BASE_AND_TOSTRING(
+    TailDispatchPolicy, uint8_t,
+    (
+        // Don't use tail dispatch - all dispatches go straight to the
+        // destination event target. This is the default.
+        NoTailDispatch,
+        // Use tail dispatch with consistent ordering between dispatched tasks.
+        // If you're looking for tail dispatch, this is almost certainly what
+        // you want.
+        // As an example, dispatching to target A, then B, then A will result in
+        // group runnables dispatching to A, then B, then A.
+        // This policy is used when both source and destination targets use it.
+        ConsistentOrdering,
+        // Use tail dispatch with a guarantee that all runnables dispatched to a
+        // single target in a single task will run atomically on the target.
+        // As an example, dispatching to target A, then B, then A will result in
+        // group runnables dispatching to A, then B. The order could be inverted
+        // if something had dispatched to B at an earlier point without the tail
+        // dispatcher firing in between. There are NO guarantees on ordering
+        // between targets A and B. This policy is used when both source and
+        // destination targets support tail dispatch, and *either* of them use
+        // this policy.
+        TargetAtomicity));
 
 /*
  * We often want to run tasks on a target that guarantees that events will never
@@ -30,6 +55,7 @@ class TaskDispatcher;
  * the structures we might use here and provides a consistent interface.
  *
  * At present, the supported AbstractThread implementations are TaskQueue,
+ * MediaTrackGraph for running tasks on an audio thread,
  * AbstractThread::MainThread() and XPCOMThreadWrapper which can wrap any
  * nsThread.
  *
@@ -48,8 +74,8 @@ class AbstractThread : public nsISerialEventTarget {
   // if the caller is not running in an AbstractThread.
   static AbstractThread* GetCurrent() { return sCurrentThreadTLS.get(); }
 
-  AbstractThread(bool aSupportsTailDispatch)
-      : mSupportsTailDispatch(aSupportsTailDispatch) {}
+  AbstractThread(TailDispatchPolicy aTailDispatchPolicy)
+      : mTailDispatcherPolicy(aTailDispatchPolicy) {}
 
   // We don't use NS_DECL_NSIEVENTTARGET so that we can remove the default
   // |flags| parameter from Dispatch. Otherwise, a single-argument Dispatch call
@@ -58,8 +84,9 @@ class AbstractThread : public nsISerialEventTarget {
   NS_IMETHOD_(bool) IsOnCurrentThreadInfallible(void) override;
   NS_IMETHOD IsOnCurrentThread(bool* _retval) override;
   NS_IMETHOD Dispatch(already_AddRefed<nsIRunnable> event,
-                      uint32_t flags) override;
-  NS_IMETHOD DispatchFromScript(nsIRunnable* event, uint32_t flags) override;
+                      DispatchFlags flags) override;
+  NS_IMETHOD DispatchFromScript(nsIRunnable* event,
+                                DispatchFlags flags) override;
   NS_IMETHOD DelayedDispatch(already_AddRefed<nsIRunnable> event,
                              uint32_t delay) override;
 
@@ -91,7 +118,14 @@ class AbstractThread : public nsISerialEventTarget {
   bool HasTailTasksFor(AbstractThread* aThread);
 
   // Returns true if this supports the tail dispatcher.
-  bool SupportsTailDispatch() const { return mSupportsTailDispatch; }
+  bool SupportsTailDispatch() const {
+    return mTailDispatcherPolicy != TailDispatchPolicy::NoTailDispatch;
+  }
+
+  // Returns the policy for tail-dispatch of this AbstractThread.
+  TailDispatchPolicy TailDispatcherPolicy() const {
+    return mTailDispatcherPolicy;
+  }
 
   // Returns true if this thread requires all dispatches originating from
   // aThread go through the tail dispatcher.
@@ -119,9 +153,43 @@ class AbstractThread : public nsISerialEventTarget {
   virtual ~AbstractThread() = default;
   static MOZ_THREAD_LOCAL(AbstractThread*) sCurrentThreadTLS;
 
-  // True if we want to require that every task dispatched from tasks running in
-  // this queue go through our queue's tail dispatcher.
-  const bool mSupportsTailDispatch;
+  // Defines if we want tasks dispatched from tasks running in this
+  // AbstractThread to go through our tail dispatcher, and if so, how they
+  // should be grouped together for different event targets.
+  const TailDispatchPolicy mTailDispatcherPolicy;
+};
+
+/**
+ * Makes the current XPCOM thread an AbstractThread for the lifetime of this
+ * object. AbstractThread::GetCurrent() returns the same instance as get() while
+ * this is alive. Only one instance may exist per thread at a time.
+ *
+ * With a tail dispatch policy, tasks running on the XPCOM thread may use the
+ * tail dispatcher whether or not they were dispatched through the wrapper.
+ *
+ * Shutdown tasks registered with the wrapper are registered with the XPCOM
+ * thread directly, as they are with GetCurrentSerialEventTarget() from any task
+ * running on the XPCOM thread. They run when the XPCOM thread shuts down, which
+ * can be after this has gone away.
+ *
+ * On destruction the wrapper is unregistered from the XPCOM thread. The wrapper
+ * may outlive this through other references, but from then on it is not the
+ * current AbstractThread anywhere and dispatching to it fails.
+ */
+class AutoXPCOMThreadWrapper final {
+ public:
+  explicit AutoXPCOMThreadWrapper(TailDispatchPolicy aTailDispatchPolicy);
+  ~AutoXPCOMThreadWrapper();
+
+  AutoXPCOMThreadWrapper(const AutoXPCOMThreadWrapper&) = delete;
+  AutoXPCOMThreadWrapper(AutoXPCOMThreadWrapper&&) = delete;
+  AutoXPCOMThreadWrapper& operator=(const AutoXPCOMThreadWrapper&) = delete;
+  AutoXPCOMThreadWrapper& operator=(AutoXPCOMThreadWrapper&&) = delete;
+
+  AbstractThread* get() const;
+
+ private:
+  const RefPtr<XPCOMThreadWrapper> mWrapper;
 };
 
 }  // namespace mozilla

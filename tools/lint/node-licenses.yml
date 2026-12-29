@@ -6,6 +6,9 @@ node-licenses:
         # list for node-licenses in taskcluster/kinds/source-test/mozlint.yml
         - package.json
         - tools/lint/eslint/eslint-plugin-mozilla/package.json
+        - tools/lint/stylelint/stylelint-plugin-mozilla/package.json
+        - tools/terser/package.json
+        - third_party/node/package.json
     exclude: []
     extensions:
         - json
@@ -29,12 +32,14 @@ node-licenses:
         - (MIT OR CC0-1.0)
         - CC-BY-3.0
         - (MIT AND CC-BY-3.0)
+        - CC-BY-4.0
         - 0BSD
         - Zlib
         - Public Domain
     known-packages:
         # Acceptable exceptions on a per-package basis.
         argparse: Python-2.0  # bug 1777245
+        webidl2: W3C  # bug 1980964
     support-files:
         - 'tools/lint/node-licenses/**'
     type: external

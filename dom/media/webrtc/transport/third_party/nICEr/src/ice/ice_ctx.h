@@ -34,17 +34,12 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #ifndef _ice_ctx_h
 #define _ice_ctx_h
-#ifdef __cplusplus
-using namespace std;
-extern "C" {
-#endif /* __cplusplus */
 
 /* Not good practice but making includes simpler */
 #include "transport_addr.h"
 #include "nr_socket.h"
 #include "nr_resolver.h"
 #include "nr_interface_prioritizer.h"
-#include "nr_socket_wrapper.h"
 #include "stun_client_ctx.h"
 #include "stun_server_ctx.h"
 #include "turn_client_ctx.h"
@@ -103,6 +98,10 @@ typedef struct nr_ice_gather_handler_vtbl_ {
 
   /* This media stream has finished gathering */
   int (*stream_gathered)(void* obj, nr_ice_media_stream* stream);
+
+  /* A candidate failed to gather (e.g. STUN/TURN error) */
+  int (*candidate_error)(void* obj, nr_ice_media_stream* stream,
+                         nr_ice_candidate* candidate);
 } nr_ice_gather_handler_vtbl;
 
 typedef struct nr_ice_gather_handler_ {
@@ -132,8 +131,19 @@ struct nr_ice_ctx_ {
 
   nr_ice_media_stream_head streams;           /* Media streams */
   int stream_ct;
+  // The candidate pool: components that have gathered ahead of the streams
+  // that will use them, held in a stream of their own so that gathering has
+  // the stream context it expects. It is deliberately not in ->streams; it is
+  // not an ICE stream in its own right and takes no part in ICE processing.
+  nr_ice_media_stream *pool_stream;
   nr_ice_socket_head sockets;                 /* The sockets we're using */
+  // Candidates of the streams, still being initialized. Answers "is this ICE
+  // agent still gathering for the streams it has", so the pool is counted
+  // separately: an entry nothing has taken yet is not something anyone is
+  // waiting for. A candidate that moves out of the pool while it is still
+  // initializing moves between the two.
   int uninitialized_candidates;
+  int uninitialized_pool_candidates;
 
   UINT4 gather_rto;
   UINT4 stun_delay;
@@ -174,32 +184,37 @@ void nr_ice_ctx_destroy(nr_ice_ctx** ctxp);
 int nr_ice_set_local_addresses(nr_ice_ctx *ctx, nr_local_addr* stun_addrs, int stun_addr_ct);
 int nr_ice_set_target_for_default_local_address_lookup(nr_ice_ctx *ctx, const char *target_ip, UINT2 target_port);
 int nr_ice_gather(nr_ice_ctx* ctx, NR_async_cb gather_done_cb, void* cb_arg);
+// Change the pool to hold |size| candidate sets, keeping what it already
+// gathered: only the sets added by a growth gather, and only the sets beyond
+// |size| are released by a shrink. |size| is capped at
+// NR_ICE_MAX_CANDIDATE_POOL_SIZE.
+#define NR_ICE_MAX_CANDIDATE_POOL_SIZE 10
+int nr_ice_ctx_resize_candidate_pool(nr_ice_ctx *ctx, uint8_t size,
+                                     const char *ufrag, const char *pwd);
+// Release whatever is left in the pool, closing its sockets.
+void nr_ice_ctx_empty_candidate_pool(nr_ice_ctx *ctx);
+// How many pre-gathered candidate sets are still available.
+uint8_t nr_ice_ctx_candidate_pool_size(nr_ice_ctx *ctx);
+struct nr_ice_component_ *nr_ice_ctx_take_pool_component(nr_ice_ctx *ctx);
 int nr_ice_add_candidate(nr_ice_ctx *ctx, nr_ice_candidate *cand);
 void nr_ice_gather_finished_cb(NR_SOCKET s, int h, void *cb_arg);
 int nr_ice_add_media_stream(nr_ice_ctx *ctx,const char *label,const char *ufrag,const char *pwd,int components, nr_ice_media_stream **streamp);
-int nr_ice_remove_media_stream(nr_ice_ctx *ctx,nr_ice_media_stream **streamp);
+void nr_ice_remove_media_stream(nr_ice_ctx *ctx,nr_ice_media_stream **streamp);
 int nr_ice_get_global_attributes(nr_ice_ctx *ctx,char ***attrsp, int *attrctp);
 int nr_ice_ctx_deliver_packet(nr_ice_ctx *ctx, nr_ice_component *comp, nr_transport_addr *source_addr, UCHAR *data, int len);
 int nr_ice_ctx_is_known_id(nr_ice_ctx *ctx, UCHAR id[12]);
 int nr_ice_ctx_remember_id(nr_ice_ctx *ctx, nr_stun_message *msg);
-int nr_ice_ctx_finalize(nr_ice_ctx *ctx, nr_ice_peer_ctx *pctx);
 int nr_ice_ctx_set_stun_servers(nr_ice_ctx *ctx,nr_ice_stun_server *servers, int ct);
 int nr_ice_ctx_set_turn_servers(nr_ice_ctx *ctx,nr_ice_turn_server *servers, int ct);
-int nr_ice_ctx_copy_turn_servers(nr_ice_ctx *ctx, nr_ice_turn_server *servers, int ct);
 int nr_ice_ctx_set_resolver(nr_ice_ctx *ctx, nr_resolver *resolver);
 int nr_ice_ctx_set_interface_prioritizer(nr_ice_ctx *ctx, nr_interface_prioritizer *prioritizer);
 void nr_ice_ctx_set_socket_factory(nr_ice_ctx *ctx, nr_socket_factory *factory);
 int nr_ice_ctx_set_trickle_cb(nr_ice_ctx *ctx, nr_ice_trickle_candidate_cb cb, void *cb_arg);
 int nr_ice_ctx_hide_candidate(nr_ice_ctx *ctx, nr_ice_candidate *cand);
-int nr_ice_get_new_ice_ufrag(char** ufrag);
-int nr_ice_get_new_ice_pwd(char** pwd);
 
 #define NR_ICE_MAX_ATTRIBUTE_SIZE 256
 
 extern int LOG_ICE;
 
-#ifdef __cplusplus
-}
-#endif /* __cplusplus */
 #endif
 

@@ -22,7 +22,7 @@ def build_dict(config, env=os.environ):
     missing = [r for r in required if r not in substs]
     if missing:
         raise Exception(
-            "Missing required environment variables: %s" % ", ".join(missing)
+            "Missing required environment variables: {}".format(", ".join(missing))
         )
 
     d = {}
@@ -72,7 +72,6 @@ def build_dict(config, env=os.environ):
     d["mingw"] = substs.get("CC_TYPE") == "clang" and d["os"] == "win"
     d["debug"] = substs.get("MOZ_DEBUG") == "1"
     d["nightly_build"] = substs.get("NIGHTLY_BUILD") == "1"
-    d["early_beta_or_earlier"] = substs.get("EARLY_BETA_OR_EARLIER") == "1"
     d["release_or_beta"] = substs.get("RELEASE_OR_BETA") == "1"
     d["devedition"] = substs.get("MOZ_DEV_EDITION") == "1"
     d["pgo"] = substs.get("MOZ_PGO") == "1"
@@ -95,12 +94,9 @@ def build_dict(config, env=os.environ):
     d["artifact"] = substs.get("MOZ_ARTIFACT_BUILDS") == "1"
     d["ccov"] = substs.get("MOZ_CODE_COVERAGE") == "1"
     d["cc_type"] = substs.get("CC_TYPE")
-    d["isolated_process"] = (
-        substs.get("MOZ_ANDROID_CONTENT_SERVICE_ISOLATED_PROCESS") == "1"
-    )
     d["automation"] = substs.get("MOZ_AUTOMATION") == "1"
-    d["gecko_profiler"] = bool(substs.get("MOZ_GECKO_PROFILER"))
     d["dbus_enabled"] = bool(substs.get("MOZ_ENABLE_DBUS"))
+    d["enterprise"] = substs.get("MOZ_ENTERPRISE") == "1"
 
     d["opt"] = not d["debug"] and not d["asan"] and not d["tsan"] and not d["ccov"]
 
@@ -120,8 +116,6 @@ def build_dict(config, env=os.environ):
             return p
 
         if d["buildapp"] == "mobile/android":
-            if d["processor"] == "x86":
-                return "android-x86"
             if d["processor"] == "x86_64":
                 return "android-x86_64"
             if d["processor"] == "aarch64":

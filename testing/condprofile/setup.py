@@ -12,7 +12,7 @@ entry_points = """
 
 setup(
     name="conditioned-profile",
-    version="0.2",
+    version="0.3",
     packages=find_packages(),
     description="Firefox Heavy Profile creator",
     include_package_data=True,
@@ -28,5 +28,6 @@ setup(
     ],
     zip_safe=False,
     install_requires=[],  # use requirements files
+    python_requires=">=3.10",
     entry_points=entry_points,
 )

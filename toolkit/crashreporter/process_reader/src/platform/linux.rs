@@ -4,9 +4,11 @@
 
 use std::{
     cmp::min,
-    fs::File,
-    io::{BufRead, BufReader, Error},
+    ffi::CString,
+    fs,
+    io::Error,
     mem::{size_of, MaybeUninit},
+    os::fd::{IntoRawFd, OwnedFd},
     ptr::null_mut,
     slice,
 };
@@ -26,9 +28,16 @@ use goblin::elf::note::Note;
 use scroll::ctx::TryFromCtx;
 
 use libc::{
-    c_int, c_long, c_void, pid_t, ptrace, waitpid, EINTR, PTRACE_ATTACH, PTRACE_DETACH,
-    PTRACE_PEEKDATA, __WALL,
+    c_int, c_long, c_void, pid_t, ptrace, waitpid, __WALL, EINTR, PTRACE_ATTACH, PTRACE_DETACH,
+    PTRACE_PEEKDATA,
 };
+
+use process_backend::{
+    remote::{backend::Backend, io::UnixStream, transport::postcard},
+    Backend as _, FileReader as _, ProcessReader as _,
+};
+
+pub type RemoteBackend = Backend<postcard::Backend<UnixStream, Vec<u8>>>;
 
 impl ProcessReader {
     pub fn new(process: ProcessHandle) -> Result<ProcessReader, ProcessReaderError> {
@@ -53,25 +62,163 @@ impl ProcessReader {
             }
         }
 
-        Ok(ProcessReader { process: pid })
+        Ok(Self::Local(pid))
+    }
+
+    /// Read a process through a remote executor reachable via `socket`.
+    /// `buffer_len` should match the size of the executor's output buffer for optimal performance
+    pub fn new_remote(socket: OwnedFd, buffer_len: usize) -> Self {
+        // SAFETY: by construction, `socket` is a valid file descriptor.
+        let io = unsafe { UnixStream::from_raw_fd(socket.into_raw_fd()) };
+        let transport = postcard::Backend::new(io, vec![0u8; buffer_len]);
+
+        Self::Remote {
+            backend: Backend::new(transport),
+            buffer_len,
+        }
+    }
+
+    fn read_maps(&self) -> Result<String, ProcessReaderError> {
+        let (remote, buffer_len) = match self {
+            Self::Local(pid) => return Ok(fs::read_to_string(format!("/proc/{pid}/maps"))?),
+            Self::Remote {
+                backend,
+                buffer_len,
+            } => (backend, *buffer_len),
+        };
+
+        let pid = remote.pid().map_err(ReadError::from)?;
+        let path = CString::new(format!("/proc/{pid}/maps")).unwrap();
+        let mut reader = remote.read_file(&path).map_err(ReadError::from)?;
+        let mut contents = Vec::new();
+        let mut buffer = vec![0u8; buffer_len];
+        loop {
+            match reader.read(&mut buffer).map_err(ReadError::from)? {
+                0 => break,
+                len => contents.extend_from_slice(&buffer[..len]),
+            }
+        }
+
+        Ok(String::from_utf8_lossy(&contents).into_owned())
+    }
+
+    fn remote_read(remote: &RemoteBackend, src: usize, dst: &mut [u8]) -> Result<(), ReadError> {
+        let reader = remote.process_reader();
+        let mut offset = 0;
+        while offset < dst.len() {
+            let len = reader.read_at(src + offset, &mut dst[offset..])?;
+            if len == 0 {
+                return Err(ReadError::RemoteShortRead);
+            }
+            offset += len;
+        }
+
+        Ok(())
     }
 
     pub fn find_module(&self, module_name: &str) -> Result<usize, ProcessReaderError> {
-        let maps_file = File::open(format!("/proc/{}/maps", self.process))?;
-
-        BufReader::new(maps_file)
+        self.read_maps()?
             .lines()
-            .map_while(Result::ok)
-            .map(|line| parse_proc_maps_line(&line))
+            .map(parse_proc_maps_line)
             .filter_map(Result::ok)
             .find_map(|(name, address)| {
-                if name.is_some_and(|name| name.eq(module_name)) {
-                    Some(address)
-                } else {
-                    None
+                let name = name?;
+                if name == module_name {
+                    return Some(address);
                 }
+                // Check whether the SO_NAME matches the module name.
+                //
+                // For now, only check the SO_NAME of Android APKS, because libraries may be mapped
+                // directly from within an APK. See bug 1982902.
+                (cfg!(target_os = "android")
+                    && name.ends_with(".apk")
+                    && self.so_name_eq(address, module_name))
+                .then_some(address)
             })
             .ok_or(ProcessReaderError::ModuleNotFound)
+    }
+
+    fn read_elf_program_headers(
+        &self,
+        module_address: usize,
+    ) -> Result<(goblin::container::Ctx, Vec<ProgramHeader>), ProcessReaderError> {
+        let header_bytes = self.copy_array(module_address, size_of::<elf::Header>())?;
+        let elf_header = Elf::parse_header(&header_bytes)?;
+        let elf = Elf::lazy_parse(elf_header)?;
+
+        let program_header_bytes = self.copy_array(
+            module_address + (elf_header.e_phoff as usize),
+            (elf_header.e_phnum as usize) * (elf_header.e_phentsize as usize),
+        )?;
+
+        let context = goblin::container::Ctx {
+            container: elf.header.container()?,
+            le: elf.header.endianness()?,
+        };
+
+        let headers = ProgramHeader::parse(
+            &program_header_bytes,
+            0,
+            elf_header.e_phnum as usize,
+            context,
+        )?;
+        Ok((context, headers))
+    }
+
+    fn so_name_eq(&self, module_address: usize, target_module_name: &str) -> bool {
+        let name = match self.read_so_name(module_address) {
+            Ok(n) => n,
+            Err(e) => {
+                log::debug!("error reading SO_NAME: {e}");
+                return false;
+            }
+        };
+        if name
+            .to_str()
+            .map(|s| s == target_module_name)
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        false
+    }
+
+    fn read_so_name(&self, module_address: usize) -> Result<std::ffi::CString, ProcessReaderError> {
+        let (context, program_headers) = self.read_elf_program_headers(module_address)?;
+
+        for program_header in program_headers {
+            if program_header.p_type == elf::program_header::PT_DYNAMIC {
+                // The dynamic segment contains SONAME information
+                let dyn_address = module_address + program_header.p_vaddr as usize;
+                let dyn_size = program_header.p_memsz as usize;
+                let dyn_segment = self.copy_array(dyn_address, dyn_size)?;
+
+                let mut soname_strtab_offset = None;
+                let mut strtab_addr = None;
+                let mut strtab_size = None;
+                for dyn_ in dyn_iter::DynIter::new(&dyn_segment, context) {
+                    let dyn_ = dyn_?;
+                    match dyn_.d_tag {
+                        elf::dynamic::DT_SONAME => soname_strtab_offset = Some(dyn_.d_val),
+                        elf::dynamic::DT_STRTAB => strtab_addr = Some(dyn_.d_val),
+                        elf::dynamic::DT_STRSZ => strtab_size = Some(dyn_.d_val),
+                        _ => (),
+                    }
+                }
+
+                if let (Some(offset), Some(addr), Some(size)) =
+                    (soname_strtab_offset, strtab_addr, strtab_size)
+                {
+                    if offset < size {
+                        return self
+                            .copy_null_terminated_string(module_address + (addr + offset) as usize)
+                            .map_err(|e| e.into());
+                    }
+                }
+            }
+        }
+
+        Err(ProcessReaderError::SoNameNotFound)
     }
 
     pub fn find_program_note(
@@ -81,47 +228,9 @@ impl ProcessReader {
         note_size: usize,
         note_name: &str,
     ) -> Result<usize, ProcessReaderError> {
-        let header_bytes = self.copy_array(module_address, size_of::<elf::Header>())?;
-        let elf_header = Elf::parse_header(&header_bytes)?;
+        let (context, program_headers) = self.read_elf_program_headers(module_address)?;
 
-        let program_header_bytes = self.copy_array(
-            module_address + (elf_header.e_phoff as usize),
-            (elf_header.e_phnum as usize) * (elf_header.e_phentsize as usize),
-        )?;
-
-        let mut elf = Elf::lazy_parse(elf_header)?;
-        let context = goblin::container::Ctx {
-            container: elf.header.container()?,
-            le: elf.header.endianness()?,
-        };
-
-        elf.program_headers = ProgramHeader::parse(
-            &program_header_bytes,
-            0,
-            elf_header.e_phnum as usize,
-            context,
-        )?;
-
-        self.find_note_in_headers(
-            &elf,
-            module_address,
-            note_type,
-            note_size,
-            note_name,
-            context,
-        )
-    }
-
-    fn find_note_in_headers(
-        &self,
-        elf: &Elf,
-        address: usize,
-        note_type: u32,
-        note_size: usize,
-        note_name: &str,
-        context: goblin::container::Ctx,
-    ) -> Result<usize, ProcessReaderError> {
-        for program_header in elf.program_headers.iter() {
+        for program_header in program_headers {
             // We're looking for a note in the program headers, it needs to be
             // readable and it needs to be at least as large as the
             // requested size.
@@ -130,7 +239,7 @@ impl ProcessReader {
                     && (program_header.p_memsz as usize >= note_size))
             {
                 // Iterate over the notes
-                let notes_address = address + program_header.p_offset as usize;
+                let notes_address = module_address + program_header.p_offset as usize;
                 let mut notes_offset = 0;
                 let notes_size = program_header.p_memsz as usize;
                 let notes_bytes = self.copy_array(notes_address, notes_size)?;
@@ -171,23 +280,38 @@ impl ProcessReader {
     }
 
     pub fn copy_array<T>(&self, src: usize, num: usize) -> Result<Vec<T>, ReadError> {
-        let mut array = Vec::<MaybeUninit<T>>::with_capacity(num);
+        let mut array = Vec::<MaybeUninit<T>>::new();
+        array
+            .try_reserve_exact(num)
+            .map_err(|_| ReadError::TooLarge)?;
         let num_bytes = num * size_of::<T>();
         let mut array_buffer = array.as_mut_ptr() as *mut u8;
-        let mut index = 0;
 
-        while index < num_bytes {
-            let word = ptrace_read(self.process, src + index)?;
-            let len = min(size_of::<c_long>(), num_bytes - index);
-            let word_as_bytes = word.to_ne_bytes();
-            for &byte in word_as_bytes.iter().take(len) {
-                unsafe {
-                    array_buffer.write(byte);
-                    array_buffer = array_buffer.add(1);
+        match self {
+            Self::Local(pid) => {
+                let mut index = 0;
+                while index < num_bytes {
+                    let word = ptrace_read(*pid, src + index)?;
+                    let len = min(size_of::<c_long>(), num_bytes - index);
+                    let word_as_bytes = word.to_ne_bytes();
+                    for &byte in word_as_bytes.iter().take(len) {
+                        unsafe {
+                            array_buffer.write(byte);
+                            array_buffer = array_buffer.add(1);
+                        }
+                    }
+
+                    index += size_of::<c_long>();
                 }
             }
-
-            index += size_of::<c_long>();
+            Self::Remote { backend, .. } => {
+                // SAFETY: We reserved `num_bytes` bytes, which we zero before use.
+                let bytes = unsafe {
+                    array_buffer.write_bytes(0, num_bytes);
+                    slice::from_raw_parts_mut(array_buffer, num_bytes)
+                };
+                Self::remote_read(backend, src, bytes)?;
+            }
         }
 
         unsafe {
@@ -202,7 +326,48 @@ impl ProcessReader {
 
 impl Drop for ProcessReader {
     fn drop(&mut self) {
-        let _ignored = ptrace_detach(self.process);
+        if let Self::Local(pid) = *self {
+            let _ignored = ptrace_detach(pid);
+        }
+    }
+}
+
+mod dyn_iter {
+    use goblin::container::Ctx;
+    use goblin::elf::dynamic::{Dyn, DT_NULL};
+    use goblin::error::Error;
+    use scroll::Pread;
+
+    pub struct DynIter<'a> {
+        data: &'a [u8],
+        offset: usize,
+        ctx: Ctx,
+    }
+
+    impl<'a> DynIter<'a> {
+        pub fn new(data: &'a [u8], ctx: Ctx) -> Self {
+            DynIter {
+                data,
+                offset: 0,
+                ctx,
+            }
+        }
+    }
+
+    impl Iterator for DynIter<'_> {
+        type Item = Result<Dyn, Error>;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            let dyn_: Dyn = match self.data.gread_with(&mut self.offset, self.ctx) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            if dyn_.d_tag == DT_NULL {
+                None
+            } else {
+                Some(Ok(dyn_))
+            }
+        }
     }
 }
 

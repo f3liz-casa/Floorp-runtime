@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -79,7 +77,7 @@ const int32_t kHackyDowngradeSchemaVersion = 25;
 const int32_t kHackyPaddingSizePresentVersion = 27;
 //
 // Update this whenever the DB schema is changed.
-const int32_t kLatestSchemaVersion = 29;
+const int32_t kLatestSchemaVersion = 33;
 // ---------
 // The following constants define the SQL schema.  These are defined in the
 // same order the SQL should be executed in CreateOrMigrateSchema().  They are
@@ -148,7 +146,9 @@ const char kTableEntries[] =
     "request_url_fragment TEXT NOT NULL, "
     "response_padding_size INTEGER NULL, "
     "request_body_disk_size INTEGER NULL, "
-    "response_body_disk_size INTEGER NULL "
+    "response_body_disk_size INTEGER NULL, "
+    "response_credentials INTEGER NOT NULL, "
+    "pending_deletion INTEGER NOT NULL DEFAULT 0 "
     // New columns must be added at the end of table to migrate and
     // validate properly.
     ")";
@@ -165,6 +165,11 @@ const char kIndexEntriesRequest[] =
     "ON entries (cache_id, request_url_no_query_hash, "
     "request_url_query_hash)";
 
+// Index to support the queries on entries pending deletion.
+const char kIndexEntriesPendingDeletion[] =
+    "CREATE INDEX entries_pending_deletion_index "
+    "ON entries (pending_deletion) WHERE pending_deletion = 1";
+
 const char kTableRequestHeaders[] =
     "CREATE TABLE request_headers ("
     "name TEXT NOT NULL, "
@@ -179,11 +184,10 @@ const char kTableResponseHeaders[] =
     "entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE"
     ")";
 
-// We need an index on response_headers, but not on request_headers,
-// because we quickly need to determine if a VARY header is present.
-const char kIndexResponseHeadersName[] =
-    "CREATE INDEX response_headers_name_index "
-    "ON response_headers (name)";
+// Index for fast lookup of headers by entry_id, particularly for vary checks
+const char kIndexResponseHeadersEntryId[] =
+    "CREATE INDEX response_headers_entry_id_index "
+    "ON response_headers (entry_id, name)";
 
 const char kTableResponseUrlList[] =
     "CREATE TABLE response_url_list ("
@@ -393,7 +397,10 @@ static_assert(
         nsIContentPolicy::TYPE_INTERNAL_EXTERNAL_RESOURCE == 61 &&
         nsIContentPolicy::TYPE_JSON == 62 &&
         nsIContentPolicy::TYPE_INTERNAL_JSON_PRELOAD == 63 &&
-        nsIContentPolicy::TYPE_END == 64,
+        nsIContentPolicy::TYPE_INTERNAL_IMAGE_NOTIFICATION == 64 &&
+        nsIContentPolicy::TYPE_TEXT == 65 &&
+        nsIContentPolicy::TYPE_INTERNAL_TEXT_PRELOAD == 66 &&
+        nsIContentPolicy::TYPE_INTERNAL_SPECULATION_RULES == 67,
     "nsContentPolicyType values are as expected");
 
 namespace {
@@ -428,6 +435,9 @@ DeleteEntries(mozIStorageConnection& aConn,
 static Result<std::tuple<nsTArray<nsID>, AutoTArray<IdCount, 16>, int64_t>,
               nsresult>
 DeleteAllCacheEntries(mozIStorageConnection& aConn, CacheId& aCacheId);
+
+static nsresult DeleteOrphanedEntriesWithoutBodies(
+    mozIStorageConnection& aConn);
 
 static Result<int32_t, nsresult> InsertSecurityInfo(
     mozIStorageConnection& aConn, nsICryptoHash& aCrypto,
@@ -538,12 +548,14 @@ nsresult CreateOrMigrateSchema(nsIFile& aDBDir, mozIStorageConnection& aConn) {
         MOZ_TO_RESULT(aConn.ExecuteSimpleSQL(nsLiteralCString(kTableEntries))));
     QM_TRY(MOZ_TO_RESULT(
         aConn.ExecuteSimpleSQL(nsLiteralCString(kIndexEntriesRequest))));
+    QM_TRY(MOZ_TO_RESULT(aConn.ExecuteSimpleSQL(
+        nsLiteralCString(kIndexEntriesPendingDeletion))));
     QM_TRY(MOZ_TO_RESULT(
         aConn.ExecuteSimpleSQL(nsLiteralCString(kTableRequestHeaders))));
     QM_TRY(MOZ_TO_RESULT(
         aConn.ExecuteSimpleSQL(nsLiteralCString(kTableResponseHeaders))));
-    QM_TRY(MOZ_TO_RESULT(
-        aConn.ExecuteSimpleSQL(nsLiteralCString(kIndexResponseHeadersName))));
+    QM_TRY(MOZ_TO_RESULT(aConn.ExecuteSimpleSQL(
+        nsLiteralCString(kIndexResponseHeadersEntryId))));
     QM_TRY(MOZ_TO_RESULT(
         aConn.ExecuteSimpleSQL(nsLiteralCString(kTableResponseUrlList))));
     QM_TRY(
@@ -665,11 +677,17 @@ Result<DeletionInfo, nsresult> DeleteCacheId(mozIStorageConnection& aConn,
 
   QM_TRY(MOZ_TO_RESULT(DeleteSecurityInfoList(aConn, deletedSecurityIdList)));
 
-  // Delete the remainder of the cache using cascade semantics.
+  // Delete the remainder of the cache using cascade semantics, unless entries
+  // pending deletion still reference it. In that case the row outlives the
+  // deletion until the next context open, where DeleteEmptyOrphanedCaches()
+  // removes it: at runtime, the row cannot be told apart from an empty
+  // orphaned cache that content still references.
   QM_TRY_INSPECT(const auto& state,
                  MOZ_TO_RESULT_INVOKE_MEMBER_TYPED(
                      nsCOMPtr<mozIStorageStatement>, aConn, CreateStatement,
-                     "DELETE FROM caches WHERE id=:id;"_ns));
+                     "DELETE FROM caches WHERE id=:id "
+                     "AND NOT EXISTS (SELECT 1 FROM entries "
+                     "WHERE cache_id=:id);"_ns));
 
   QM_TRY(MOZ_TO_RESULT(state->BindInt64ByName("id"_ns, aCacheId)));
 
@@ -691,6 +709,132 @@ Result<AutoTArray<CacheId, 8>, nsresult> FindOrphanedCacheIds(
           *state, [](auto& stmt) {
             QM_TRY_RETURN(MOZ_TO_RESULT_INVOKE_MEMBER(stmt, GetInt64, 0));
           })));
+}
+
+nsresult DeleteEmptyOrphanedCaches(mozIStorageConnection& aConn) {
+  MOZ_ASSERT(!NS_IsMainThread());
+
+  QM_TRY(MOZ_TO_RESULT(aConn.ExecuteSimpleSQL(
+      "DELETE FROM caches WHERE id NOT IN (SELECT cache_id FROM storage) "
+      "AND NOT EXISTS (SELECT 1 FROM entries WHERE cache_id=caches.id);"_ns)));
+
+  return NS_OK;
+}
+
+nsresult DeleteAllOrphanedEntries(mozIStorageConnection& aConn) {
+  MOZ_ASSERT(!NS_IsMainThread());
+
+  // entries_delete_trigger subtracts the body disk sizes from usage_info, and
+  // dependent records are removed via ON DELETE CASCADE.
+  QM_TRY(MOZ_TO_RESULT(aConn.ExecuteSimpleSQL(
+      "DELETE FROM entries WHERE pending_deletion=1;"_ns)));
+
+  return NS_OK;
+}
+
+Result<OrphanedBodies, nsresult> FindOrphanedBodies(
+    mozIStorageConnection& aConn) {
+  MOZ_ASSERT(!NS_IsMainThread());
+
+  QM_TRY_INSPECT(const auto& state,
+                 MOZ_TO_RESULT_INVOKE_MEMBER_TYPED(
+                     nsCOMPtr<mozIStorageStatement>, aConn, CreateStatement,
+                     "SELECT request_body_id, response_body_id, "
+                     "ifnull(request_body_disk_size, 0) + "
+                     "ifnull(response_body_disk_size, 0) "
+                     "FROM entries WHERE pending_deletion=1;"_ns));
+
+  OrphanedBodies orphanedBodies;
+  QM_TRY(quota::CollectWhileHasResult(
+      *state, [&orphanedBodies](auto& stmt) -> Result<Ok, nsresult> {
+        // extract up to 2 nsID structs per row
+        for (uint32_t i = 0; i < 2; ++i) {
+          QM_TRY_INSPECT(const bool& isNull,
+                         MOZ_TO_RESULT_INVOKE_MEMBER(stmt, GetIsNull, i));
+          if (!isNull) {
+            QM_TRY_INSPECT(const auto& id, ExtractId(stmt, i));
+            orphanedBodies.mBodyIdList.AppendElement(id);
+          }
+        }
+
+        QM_TRY_INSPECT(const int64_t& diskSize,
+                       MOZ_TO_RESULT_INVOKE_MEMBER(stmt, GetInt64, 2));
+        MOZ_ASSERT(diskSize >= 0);
+        orphanedBodies.mDiskSize += diskSize;
+
+        return Ok{};
+      }));
+
+  return orphanedBodies;
+}
+
+namespace {
+// Helper function for the SQL update for deleting orphan bodies.
+// Used by DeleteOrphanedBodyIds. Returns the disk size the database recorded
+// for the detached bodies.
+Result<int64_t, nsresult> DeleteOrphanedBodyIdsDb(
+    mozIStorageConnection& aConn, const nsLiteralCString& aBodyType,
+    const nsTArray<nsCString>& aBodyIds) {
+  MOZ_ASSERT(!NS_IsMainThread());
+  MOZ_ASSERT(aBodyType == "request_body" || aBodyType == "response_body");
+
+  const nsCString whereClause = "WHERE pending_deletion=1 AND "_ns + aBodyType +
+                                "_id IN carray(:ids);"_ns;
+
+  // Sum what entries_update_trigger will subtract from usage_info below.
+  QM_TRY_INSPECT(
+      const auto& sumState,
+      MOZ_TO_RESULT_INVOKE_MEMBER_TYPED(
+          nsCOMPtr<mozIStorageStatement>, aConn, CreateStatement,
+          "SELECT ifnull(SUM("_ns + aBodyType + "_disk_size), 0) "_ns +
+              "FROM entries "_ns + whereClause));
+  QM_TRY(MOZ_TO_RESULT(
+      sumState->BindArrayOfUTF8StringsByName("ids"_ns, aBodyIds)));
+  QM_TRY_INSPECT(const DebugOnly<bool> hasResult,
+                 MOZ_TO_RESULT_INVOKE_MEMBER(sumState, ExecuteStep));
+  MOZ_ASSERT(hasResult);
+  QM_TRY_INSPECT(const int64_t& diskSize,
+                 MOZ_TO_RESULT_INVOKE_MEMBER(*sumState, GetInt64, 0));
+  MOZ_ASSERT(diskSize >= 0);
+
+  // Detaching a body from its entry makes entries_update_trigger subtract its
+  // disk size from usage_info.
+  QM_TRY_INSPECT(const auto& state,
+                 MOZ_TO_RESULT_INVOKE_MEMBER_TYPED(
+                     nsCOMPtr<mozIStorageStatement>, aConn, CreateStatement,
+                     "UPDATE entries SET "_ns + aBodyType + "_id=NULL, "_ns +
+                         aBodyType + "_disk_size=0 "_ns + whereClause));
+  QM_TRY(
+      MOZ_TO_RESULT(state->BindArrayOfUTF8StringsByName("ids"_ns, aBodyIds)));
+  QM_TRY(MOZ_TO_RESULT(state->Execute()));
+
+  return diskSize;
+}
+}  // namespace
+
+Result<int64_t, nsresult> DeleteOrphanedBodyIds(
+    mozIStorageConnection& aConn, const nsTArray<nsID>& aBodyIdList) {
+  MOZ_ASSERT(!NS_IsMainThread());
+
+  int64_t diskSize = 0;
+
+  if (!aBodyIdList.IsEmpty()) {
+    nsTArray<nsCString> bodyIds(aBodyIdList.Length());
+    for (const nsID& bodyId : aBodyIdList) {
+      bodyIds.AppendElement(bodyId.ToString().get());
+    }
+
+    QM_TRY_INSPECT(const int64_t& requestDiskSize,
+                   DeleteOrphanedBodyIdsDb(aConn, "request_body"_ns, bodyIds));
+    QM_TRY_INSPECT(const int64_t& responseDiskSize,
+                   DeleteOrphanedBodyIdsDb(aConn, "response_body"_ns, bodyIds));
+
+    diskSize = requestDiskSize + responseDiskSize;
+  }
+
+  QM_TRY(MOZ_TO_RESULT(DeleteOrphanedEntriesWithoutBodies(aConn)));
+
+  return diskSize;
 }
 
 Result<int64_t, nsresult> FindOverallPaddingSize(mozIStorageConnection& aConn) {
@@ -1035,11 +1179,11 @@ Result<EntryIds, nsresult> QueryAll(mozIStorageConnection& aConn,
                                     CacheId aCacheId) {
   MOZ_ASSERT(!NS_IsMainThread());
 
-  QM_TRY_INSPECT(
-      const auto& state,
-      MOZ_TO_RESULT_INVOKE_MEMBER_TYPED(
-          nsCOMPtr<mozIStorageStatement>, aConn, CreateStatement,
-          "SELECT id FROM entries WHERE cache_id=:cache_id ORDER BY id;"_ns));
+  QM_TRY_INSPECT(const auto& state,
+                 MOZ_TO_RESULT_INVOKE_MEMBER_TYPED(
+                     nsCOMPtr<mozIStorageStatement>, aConn, CreateStatement,
+                     "SELECT id FROM entries WHERE cache_id=:cache_id "
+                     "AND pending_deletion=0 ORDER BY id;"_ns));
 
   QM_TRY(MOZ_TO_RESULT(state->BindInt64ByName("cache_id"_ns, aCacheId)));
 
@@ -1062,26 +1206,27 @@ Result<EntryIds, nsresult> QueryCache(mozIStorageConnection& aConn,
     return Result<EntryIds, nsresult>{std::in_place};
   }
 
+  // We use truncated SHA-1 hashes (64 bits) in the WHERE clause for O(log n)
+  // index lookup performance. The full URL strings are retrieved in the SELECT
+  // and verified post-query to handle the extremely rare case of hash
+  // collisions. This approach avoids O(n) string comparisons in the SQL query
+  // while maintaining correctness.
+  //
+  // We use a simplified query that avoids the expensive LEFT JOIN, GROUP BY,
+  // and COUNT() operations. The vary count check is done separately only when
+  // needed, avoiding ~300μs overhead per query.
   nsAutoCString query(
-      "SELECT id, COUNT(response_headers.name) AS vary_count, response_type "
+      "SELECT id, response_type, request_url_no_query, request_url_query "
       "FROM entries "
-      "LEFT OUTER JOIN response_headers ON "
-      "entries.id=response_headers.entry_id "
-      "AND response_headers.name='vary' COLLATE NOCASE "
       "WHERE entries.cache_id=:cache_id "
+      "AND entries.pending_deletion=0 "
       "AND entries.request_url_no_query_hash=:url_no_query_hash ");
 
   if (!aParams.ignoreSearch()) {
     query.AppendLiteral("AND entries.request_url_query_hash=:url_query_hash ");
   }
 
-  query.AppendLiteral("AND entries.request_url_no_query=:url_no_query ");
-
-  if (!aParams.ignoreSearch()) {
-    query.AppendLiteral("AND entries.request_url_query=:url_query ");
-  }
-
-  query.AppendLiteral("GROUP BY entries.id ORDER BY entries.id;");
+  query.AppendLiteral("ORDER BY entries.id;");
 
   QM_TRY_INSPECT(const auto& state, MOZ_TO_RESULT_INVOKE_MEMBER_TYPED(
                                         nsCOMPtr<mozIStorageStatement>, aConn,
@@ -1108,14 +1253,6 @@ Result<EntryIds, nsresult> QueryCache(mozIStorageConnection& aConn,
         state->BindUTF8StringAsBlobByName("url_query_hash"_ns, urlQueryHash)));
   }
 
-  QM_TRY(MOZ_TO_RESULT(state->BindUTF8StringByName(
-      "url_no_query"_ns, aRequest.urlWithoutQuery())));
-
-  if (!aParams.ignoreSearch()) {
-    QM_TRY(MOZ_TO_RESULT(
-        state->BindUTF8StringByName("url_query"_ns, aRequest.urlQuery())));
-  }
-
   EntryIds entryIdList;
 
   QM_TRY(CollectWhile(
@@ -1130,17 +1267,35 @@ Result<EntryIds, nsresult> QueryCache(mozIStorageConnection& aConn,
         QM_TRY_INSPECT(const EntryId& entryId,
                        MOZ_TO_RESULT_INVOKE_MEMBER(state, GetInt32, 0));
 
-        QM_TRY_INSPECT(const int32_t& varyCount,
+        QM_TRY_INSPECT(const int32_t& responseType,
                        MOZ_TO_RESULT_INVOKE_MEMBER(state, GetInt32, 1));
 
-        QM_TRY_INSPECT(const int32_t& responseType,
-                       MOZ_TO_RESULT_INVOKE_MEMBER(state, GetInt32, 2));
+        QM_TRY_INSPECT(const auto& cachedUrlNoQuery,
+                       MOZ_TO_RESULT_INVOKE_MEMBER_TYPED(nsAutoCString, state,
+                                                         GetUTF8String, 2));
+
+        QM_TRY_INSPECT(const auto& cachedUrlQuery,
+                       MOZ_TO_RESULT_INVOKE_MEMBER_TYPED(nsAutoCString, state,
+                                                         GetUTF8String, 3));
+
+        // Verify URLs match to handle potential hash collisions. We use
+        // truncated SHA-1 (64 bits) for indexing performance, but verify the
+        // full URL post-query to ensure correctness. Hash collisions are
+        // extremely rare (~1 in 92 million for 20k entries) but possible.
+        if (!aRequest.urlWithoutQuery().Equals(cachedUrlNoQuery)) {
+          return Ok{};
+        }
+
+        if (!aParams.ignoreSearch() &&
+            !aRequest.urlQuery().Equals(cachedUrlQuery)) {
+          return Ok{};
+        }
 
         auto ignoreVary =
             aParams.ignoreVary() ||
             responseType == static_cast<int>(ResponseType::Opaque);
 
-        if (!ignoreVary && varyCount > 0) {
+        if (!ignoreVary) {
           QM_TRY_INSPECT(const bool& matchedByVary,
                          MatchByVaryHeader(aConn, aRequest, entryId));
           if (!matchedByVary) {
@@ -1182,8 +1337,10 @@ Result<bool, nsresult> MatchByVaryHeader(mozIStorageConnection& aConn,
                 })));
       }()));
 
-  // Should not have called this function if this was not the case
-  MOZ_DIAGNOSTIC_ASSERT(!varyValues.IsEmpty());
+  // If there are no vary headers, the request matches
+  if (varyValues.IsEmpty()) {
+    return true;
+  }
 
   QM_TRY_INSPECT(const auto& state,
                  MOZ_TO_RESULT_INVOKE_MEMBER_TYPED(
@@ -1348,9 +1505,15 @@ static nsresult SelectAndDeleteEntriesInternal(
 
   aDeletedPaddingSizeOut += overallPaddingSize;
 
-  // Dependent records removed via ON DELETE CASCADE
+  // The entries are only marked as pending deletion, since content may still
+  // be reading their body files. They are deleted by DeleteOrphanedBodyIds()
+  // once the files are, and dependent records are removed via ON DELETE
+  // CASCADE at that point.
 
-  query = "DELETE FROM entries WHERE id IN ("_ns;
+  query =
+      "UPDATE entries SET pending_deletion=1, "
+      "response_security_info_id=NULL, response_padding_size=0 "
+      "WHERE id IN ("_ns;
   AppendListParamsToQuery(query, aEntryIdList.Length());
   query.AppendLiteral(")");
 
@@ -1388,15 +1551,17 @@ static nsresult DeleteEntriesInternal(
     // so split up larger operations.
     auto currLen = std::min(kMaxEntriesPerStatement, remaining);
 
-    SelectAndDeleteEntriesInternal(
+    QM_TRY(MOZ_TO_RESULT(SelectAndDeleteEntriesInternal(
         aConn, Span<const EntryId>(aEntryIdList.Elements() + currPos, currLen),
         aDeletedBodyIdListOut, aDeletedSecurityIdListOut,
-        aDeletedPaddingSizeOut);
+        aDeletedPaddingSizeOut)));
 
     remaining -= currLen;
     currPos += currLen;
 
   } while (remaining > 0);
+
+  QM_TRY(MOZ_TO_RESULT(DeleteOrphanedEntriesWithoutBodies(aConn)));
 
   return NS_OK;
 }
@@ -1444,7 +1609,8 @@ DeleteAllCacheEntries(mozIStorageConnection& aConn, CacheId& aCacheId) {
       "response_body_id, "
       "response_security_info_id, "
       "response_padding_size "
-      "FROM entries WHERE cache_id=:cache_id ORDER BY id;"_ns);
+      "FROM entries WHERE cache_id=:cache_id AND pending_deletion=0 "
+      "ORDER BY id;"_ns);
 
   QM_TRY_INSPECT(const auto& state, MOZ_TO_RESULT_INVOKE_MEMBER_TYPED(
                                         nsCOMPtr<mozIStorageStatement>, aConn,
@@ -1516,9 +1682,13 @@ DeleteAllCacheEntries(mozIStorageConnection& aConn, CacheId& aCacheId) {
         return Ok{};
       }));
 
-  // Dependent records removed via ON DELETE CASCADE
-
-  query = "DELETE FROM entries WHERE cache_id=:cache_id"_ns;
+  // Mark the entries as pending deletion. Do not delete them yet, since content
+  // may still be reading their body files.
+  // See SelectAndDeleteEntriesInternal() for details.
+  query =
+      "UPDATE entries SET pending_deletion=1, "
+      "response_security_info_id=NULL, response_padding_size=0 "
+      "WHERE cache_id=:cache_id AND pending_deletion=0;"_ns;
 
   {
     QM_TRY_INSPECT(const auto& state, MOZ_TO_RESULT_INVOKE_MEMBER_TYPED(
@@ -1529,7 +1699,20 @@ DeleteAllCacheEntries(mozIStorageConnection& aConn, CacheId& aCacheId) {
     QM_TRY(MOZ_TO_RESULT(state->Execute()));
   }
 
+  QM_TRY(MOZ_TO_RESULT(DeleteOrphanedEntriesWithoutBodies(aConn)));
+
   return result;
+}
+
+nsresult DeleteOrphanedEntriesWithoutBodies(mozIStorageConnection& aConn) {
+  MOZ_ASSERT(!NS_IsMainThread());
+
+  // Dependent records removed via ON DELETE CASCADE
+  QM_TRY(MOZ_TO_RESULT(aConn.ExecuteSimpleSQL(
+      "DELETE FROM entries WHERE pending_deletion=1 "
+      "AND request_body_id IS NULL AND response_body_id IS NULL;"_ns)));
+
+  return NS_OK;
 }
 
 Result<int32_t, nsresult> InsertSecurityInfo(
@@ -1726,6 +1909,7 @@ nsresult InsertEntry(mozIStorageConnection& aConn, CacheId aCacheId,
                        "response_security_info_id, "
                        "response_principal_info, "
                        "response_padding_size, "
+                       "response_credentials, "
                        "cache_id "
                        ") VALUES ("
                        ":request_method, "
@@ -1754,6 +1938,7 @@ nsresult InsertEntry(mozIStorageConnection& aConn, CacheId aCacheId,
                        ":response_security_info_id, "
                        ":response_principal_info, "
                        ":response_padding_size, "
+                       ":response_credentials, "
                        ":cache_id "
                        ");"_ns));
 
@@ -1876,6 +2061,10 @@ nsresult InsertEntry(mozIStorageConnection& aConn, CacheId aCacheId,
                                                   aResponse.paddingSize())));
     }
 
+    QM_TRY(MOZ_TO_RESULT(
+        state->BindInt32ByName("response_credentials"_ns,
+                               static_cast<int32_t>(aResponse.credentials()))));
+
     QM_TRY(MOZ_TO_RESULT(state->BindInt64ByName("cache_id"_ns, aCacheId)));
 
     QM_TRY(MOZ_TO_RESULT(state->Execute()));
@@ -1943,7 +2132,8 @@ nsresult InsertEntry(mozIStorageConnection& aConn, CacheId aCacheId,
                        ") VALUES (:url, :entry_id)"_ns));
 
     for (const auto& responseUrl : aResponse.urlList()) {
-      QM_TRY(MOZ_TO_RESULT(state->BindUTF8StringByName("url"_ns, responseUrl)));
+      QM_TRY(MOZ_TO_RESULT(state->BindUTF8StringByName(
+          "url"_ns, responseUrl->GetSpecOrDefault())));
       QM_TRY(MOZ_TO_RESULT(state->BindInt32ByName("entry_id"_ns, entryId)));
       QM_TRY(MOZ_TO_RESULT(state->Execute()));
     }
@@ -1987,7 +2177,7 @@ Result<SavedResponse, nsresult> ReadResponse(mozIStorageConnection& aConn,
           "entries.response_principal_info, "
           "entries.response_padding_size, "
           "security_info.data, "
-          "entries.request_credentials "
+          "entries.response_credentials "
           "FROM entries "
           "LEFT OUTER JOIN security_info "
           "ON entries.response_security_info_id=security_info.id "
@@ -2131,22 +2321,34 @@ Result<SavedResponse, nsresult> ReadResponse(mozIStorageConnection& aConn,
   }
 
   {
+    // NOTE: We explicitly filter out empty URLs from the response_url_list
+    // table here. While recent versions should never add these to the table,
+    // the migration to version 21 is a bit naive, and would directly copy
+    // response_url into the table, even if it was "". We want to treat this
+    // case as an empty response_url_list.
     QM_TRY_INSPECT(const auto& state,
                    MOZ_TO_RESULT_INVOKE_MEMBER_TYPED(
                        nsCOMPtr<mozIStorageStatement>, aConn, CreateStatement,
                        "SELECT "
                        "url "
                        "FROM response_url_list "
-                       "WHERE entry_id=:entry_id;"_ns));
+                       "WHERE entry_id=:entry_id AND length(url) > 0;"_ns));
 
     QM_TRY(MOZ_TO_RESULT(state->BindInt32ByName("entry_id"_ns, aEntryId)));
 
-    QM_TRY_UNWRAP(savedResponse.mValue.urlList(),
-                  quota::CollectElementsWhileHasResult(
-                      *state, [](auto& stmt) -> Result<nsCString, nsresult> {
-                        QM_TRY_RETURN(MOZ_TO_RESULT_INVOKE_MEMBER_TYPED(
-                            nsCString, stmt, GetUTF8String, 0));
-                      }));
+    QM_TRY_UNWRAP(
+        savedResponse.mValue.urlList(),
+        quota::CollectElementsWhileHasResult(
+            *state,
+            [](auto& stmt) -> Result<NotNull<RefPtr<nsIURI>>, nsresult> {
+              QM_TRY_INSPECT(const auto& spec,
+                             MOZ_TO_RESULT_INVOKE_MEMBER_TYPED(
+                                 nsCString, stmt, GetUTF8String, 0));
+
+              RefPtr<nsIURI> url;
+              QM_TRY(MOZ_TO_RESULT(NS_NewURI(getter_AddRefs(url), spec)));
+              return WrapNotNull(url);
+            }));
   }
 
   return savedResponse;
@@ -2262,6 +2464,7 @@ Result<SavedRequest, nsresult> ReadRequest(mozIStorageConnection& aConn,
 void AppendListParamsToQuery(nsACString& aQuery, size_t aLen) {
   MOZ_ASSERT(!NS_IsMainThread());
 
+  aQuery.SetCapacity(aQuery.Length() + (aLen - 1) * 2 + 2);
   aQuery.AppendLiteral("?");
   for (size_t i = 1; i < aLen; ++i) {
     aQuery.AppendLiteral(",?");
@@ -2302,7 +2505,7 @@ Result<nsID, nsresult> ExtractId(mozIStorageStatement& aState, uint32_t aPos) {
                                                    GetUTF8String, aPos));
 
   nsID id;
-  QM_TRY(OkIf(id.Parse(idString.get())), Err(NS_ERROR_UNEXPECTED));
+  QM_TRY(OkIf(id.Parse(idString)), Err(NS_ERROR_UNEXPECTED));
 
   return id;
 }
@@ -2452,7 +2655,9 @@ struct Expect {
 nsresult Validate(mozIStorageConnection& aConn) {
   QM_TRY_INSPECT(const int32_t& schemaVersion,
                  GetEffectiveSchemaVersion(aConn));
-  QM_TRY(OkIf(schemaVersion == kLatestSchemaVersion), NS_ERROR_FAILURE);
+  QM_TRY(OkIf(schemaVersion == kLatestSchemaVersion),
+         schemaVersion > kLatestSchemaVersion ? NS_ERROR_DOM_NOT_SUPPORTED_ERR
+                                              : NS_ERROR_FILE_CORRUPTED);
 
 #ifdef DEBUG
   // This is the schema we expect the database at the latest version to
@@ -2464,9 +2669,12 @@ nsresult Validate(mozIStorageConnection& aConn) {
       Expect("security_info_hash_index", "index", kIndexSecurityInfoHash),
       Expect("entries", "table", kTableEntries),
       Expect("entries_request_match_index", "index", kIndexEntriesRequest),
+      Expect("entries_pending_deletion_index", "index",
+             kIndexEntriesPendingDeletion),
       Expect("request_headers", "table", kTableRequestHeaders),
       Expect("response_headers", "table", kTableResponseHeaders),
-      Expect("response_headers_name_index", "index", kIndexResponseHeadersName),
+      Expect("response_headers_entry_id_index", "index",
+             kIndexResponseHeadersEntryId),
       Expect("response_url_list", "table", kTableResponseUrlList),
       Expect("storage", "table", kTableStorage),
       Expect("sqlite_autoindex_storage_1", "index"),  // auto-gen by sqlite
@@ -2573,6 +2781,14 @@ nsresult MigrateFrom27To28(nsIFile& aDBDir, mozIStorageConnection& aConn,
                            bool& aRewriteSchema);
 nsresult MigrateFrom28To29(nsIFile& aDBDir, mozIStorageConnection& aConn,
                            bool& aRewriteSchema);
+nsresult MigrateFrom29To30(nsIFile& aDBDir, mozIStorageConnection& aConn,
+                           bool& aRewriteSchema);
+nsresult MigrateFrom30To31(nsIFile& aDBDir, mozIStorageConnection& aConn,
+                           bool& aRewriteSchema);
+nsresult MigrateFrom31To32(nsIFile& aDBDir, mozIStorageConnection& aConn,
+                           bool& aRewriteSchema);
+nsresult MigrateFrom32To33(nsIFile& aDBDir, mozIStorageConnection& aConn,
+                           bool& aRewriteSchema);
 // Configure migration functions to run for the given starting version.
 constexpr Migration sMigrationList[] = {
     Migration{15, MigrateFrom15To16}, Migration{16, MigrateFrom16To17},
@@ -2582,7 +2798,23 @@ constexpr Migration sMigrationList[] = {
     Migration{23, MigrateFrom23To24}, Migration{24, MigrateFrom24To25},
     Migration{25, MigrateFrom25To26}, Migration{26, MigrateFrom26To27},
     Migration{27, MigrateFrom27To28}, Migration{28, MigrateFrom28To29},
-};
+    Migration{29, MigrateFrom29To30}, Migration{30, MigrateFrom30To31},
+    Migration{31, MigrateFrom31To32}, Migration{32, MigrateFrom32To33}};
+
+constexpr bool IsMigrationListValid() {
+  int32_t expected = kFirstShippedSchemaVersion;
+  for (const auto& migration : sMigrationList) {
+    if (migration.mFromVersion != expected || !migration.mFunc) {
+      return false;
+    }
+    ++expected;
+  }
+  return expected == kLatestSchemaVersion;
+}
+
+static_assert(IsMigrationListValid(),
+              "sMigrationList must be contiguous, ordered, and go from "
+              "kFirstShippedSchemaVersion to kLatestSchemaVersion");
 
 nsresult RewriteEntriesSchema(mozIStorageConnection& aConn) {
   QM_TRY(
@@ -2638,7 +2870,7 @@ nsresult Migrate(nsIFile& aDBDir, mozIStorageConnection& aConn) {
 
   // Don't release assert this since people do sometimes share profiles
   // across schema versions.  Our check in Validate() will catch it.
-  MOZ_ASSERT(currentVersion == kLatestSchemaVersion);
+  MOZ_ASSERT(currentVersion >= kLatestSchemaVersion);
 
   nsresult rv = NS_OK;
   if (rewriteSchema) {
@@ -3141,7 +3373,7 @@ class BodyDiskSizeGetterFunction final : public mozIStorageFunction {
                                                      GetUTF8String, 0));
 
     nsID id{};
-    QM_TRY(OkIf(id.Parse(idString.get())), Err(NS_ERROR_UNEXPECTED));
+    QM_TRY(OkIf(id.Parse(idString)), Err(NS_ERROR_UNEXPECTED));
 
     QM_TRY_INSPECT(
         const auto& fileSize,
@@ -3222,6 +3454,70 @@ nsresult MigrateFrom28To29(nsIFile& aDBDir, mozIStorageConnection& aConn,
       aConn.ExecuteSimpleSQL(nsLiteralCString(kTriggerEntriesDelete))));
 
   QM_TRY(MOZ_TO_RESULT(aConn.SetSchemaVersion(29)));
+
+  aRewriteSchema = true;
+
+  return NS_OK;
+}
+
+nsresult MigrateFrom29To30(nsIFile& aDBDir, mozIStorageConnection& aConn,
+                           bool& aRewriteSchema) {
+  MOZ_ASSERT(!NS_IsMainThread());
+
+  // Add an index on response_headers(entry_id, name) to dramatically speed up
+  // vary header lookups during cache matching operations.
+  QM_TRY(MOZ_TO_RESULT(
+      aConn.ExecuteSimpleSQL(nsLiteralCString(kIndexResponseHeadersEntryId))));
+
+  QM_TRY(MOZ_TO_RESULT(aConn.SetSchemaVersion(30)));
+
+  return NS_OK;
+}
+
+nsresult MigrateFrom30To31(nsIFile& aDBDir, mozIStorageConnection& aConn,
+                           bool& aRewriteSchema) {
+  MOZ_ASSERT(!NS_IsMainThread());
+
+  // Existing response objects would be getting credential type set to 2,
+  // which means that these response objects can no longer be loaded by
+  // credentialless cross-origin embedders which is fine; a network fetch
+  // would need to be performed for such objects.
+  QM_TRY(MOZ_TO_RESULT(aConn.ExecuteSimpleSQL(
+      "ALTER TABLE entries "
+      "ADD COLUMN response_credentials INTEGER NOT NULL DEFAULT 2;"_ns)));
+
+  QM_TRY(MOZ_TO_RESULT(aConn.SetSchemaVersion(31)));
+
+  aRewriteSchema = true;
+
+  return NS_OK;
+}
+
+nsresult MigrateFrom31To32(nsIFile& aDBDir, mozIStorageConnection& aConn,
+                           bool& aRewriteSchema) {
+  MOZ_ASSERT(!NS_IsMainThread());
+
+  // Remove the unused response_headers_name_index
+  QM_TRY(MOZ_TO_RESULT(
+      aConn.ExecuteSimpleSQL("DROP INDEX response_headers_name_index "_ns)));
+
+  QM_TRY(MOZ_TO_RESULT(aConn.SetSchemaVersion(32)));
+
+  return NS_OK;
+}
+
+nsresult MigrateFrom32To33(nsIFile& aDBDir, mozIStorageConnection& aConn,
+                           bool& aRewriteSchema) {
+  MOZ_ASSERT(!NS_IsMainThread());
+
+  QM_TRY(MOZ_TO_RESULT(aConn.ExecuteSimpleSQL(
+      "ALTER TABLE entries "
+      "ADD COLUMN pending_deletion INTEGER NOT NULL DEFAULT 0;"_ns)));
+
+  QM_TRY(MOZ_TO_RESULT(
+      aConn.ExecuteSimpleSQL(nsLiteralCString(kIndexEntriesPendingDeletion))));
+
+  QM_TRY(MOZ_TO_RESULT(aConn.SetSchemaVersion(33)));
 
   aRewriteSchema = true;
 

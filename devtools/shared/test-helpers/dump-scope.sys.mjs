@@ -4,12 +4,13 @@
 
 /* eslint-disable no-console */
 
-import { addDebuggerToGlobal } from "resource://gre/modules/jsdebugger.sys.mjs";
+import { addDebuggerToGlobal } from "moz-src:///devtools/platform/jsdebugger.sys.mjs";
 
 // Exclude frames from the test harness.
 const hiddenSourceURLs = [
   "chrome://mochikit/content/browser-test.js",
   "chrome://mochikit/content/tests/SimpleTest/SimpleTest.js",
+  "chrome://remote/content/marionette/",
 ];
 
 const TYPED_ARRAY_CLASSES = [
@@ -226,7 +227,7 @@ function serializeFrame(frame) {
   const frameLocation = `${frameScriptUrl} @ ${lineNumber}:${columnNumber}`;
   dump(`[dump-scope] Serializing variables for frame: ${frameLocation}\n`);
 
-  if (hiddenSourceURLs.includes(frameScriptUrl)) {
+  if (hiddenSourceURLs.some(url => frameScriptUrl?.startsWith(url))) {
     return null;
   }
 
@@ -268,12 +269,12 @@ function serializeFrame(frame) {
 
 /**
  * @typedef JSONFrame
- * @property {String} frame
+ * @property {string} frame
  *     The frame location represented as a string built from the original script
  *     url, the line number and the column number
  * @property {JSONFrameDetails} details
  *     Same information as in frame, but as an object.
- * @property {Object} scope
+ * @property {object} scope
  */
 
 /**

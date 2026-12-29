@@ -1,6 +1,4 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*-
- * vim: set ts=8 sts=2 et sw=2 tw=80:
- * This Source Code Form is subject to the terms of the Mozilla Public
+/* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
@@ -22,16 +20,17 @@ namespace js {
 // certain kinds of proxies.
 class TaggedProto {
  public:
+  static constexpr uintptr_t LazyProtoBits = 0x1;
   static JSObject* const LazyProto;
 
   TaggedProto() : proto(nullptr) {}
   TaggedProto(const TaggedProto& other) = default;
   explicit TaggedProto(JSObject* proto) : proto(proto) {}
 
-  bool isDynamic() const { return proto == LazyProto; }
+  bool isDynamic() const { return uintptr_t(proto) == LazyProtoBits; }
   bool isObject() const {
     /* Skip nullptr and LazyProto. */
-    return uintptr_t(proto) > uintptr_t(TaggedProto::LazyProto);
+    return uintptr_t(proto) > LazyProtoBits;
   }
   JSObject* toObject() const {
     MOZ_ASSERT(isObject());
@@ -43,12 +42,15 @@ class TaggedProto {
   }
   JSObject* raw() const { return proto; }
 
-  bool operator==(const TaggedProto& other) const {
-    return proto == other.proto;
+  // Relaxed atomic load and store operations on a TaggedProto.
+  TaggedProto atomicGet() const {
+    return TaggedProto(__atomic_load_n(&proto, __ATOMIC_RELAXED));
   }
-  bool operator!=(const TaggedProto& other) const {
-    return proto != other.proto;
+  void atomicSet(const TaggedProto& other) {
+    __atomic_store_n(&proto, other.proto, __ATOMIC_RELAXED);
   }
+
+  bool operator==(const TaggedProto& other) const = default;
 
   HashNumber hashCode() const;
 
@@ -117,6 +119,16 @@ struct InternalBarrierMethods<TaggedProto> {
     AssertTaggedProtoIsNotGray(proto);
   }
 #endif
+};
+
+template <>
+struct AtomicMethods<TaggedProto> {
+  static TaggedProto atomicGet(TaggedProto const* vp) {
+    return vp->atomicGet();
+  }
+  static void atomicSet(TaggedProto* vp, const TaggedProto& v) {
+    vp->atomicSet(v);
+  }
 };
 
 template <class Wrapper>

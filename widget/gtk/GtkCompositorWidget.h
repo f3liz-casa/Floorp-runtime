@@ -1,4 +1,3 @@
-/* -*- Mode: C++; tab-width: 2; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -7,11 +6,13 @@
 #define widget_gtk_GtkCompositorWidget_h
 
 #include "GLDefs.h"
-#include "mozilla/DataMutex.h"
-#include "mozilla/widget/CompositorWidget.h"
-#include "WindowSurfaceProvider.h"
-#include "mozilla/UniquePtr.h"
 #include "WaylandSurfaceLock.h"
+#include "WindowSurfaceProvider.h"
+#include "mozilla/DataMutex.h"
+#include "mozilla/UniquePtr.h"
+#include "mozilla/ipc/Endpoint.h"
+#include "mozilla/layers/NativeLayerRemoteChild.h"
+#include "mozilla/widget/CompositorWidget.h"
 
 class nsIWidget;
 class nsWindow;
@@ -26,13 +27,9 @@ namespace widget {
 
 class PlatformCompositorWidgetDelegate : public CompositorWidgetDelegate {
  public:
-  virtual void NotifyClientSizeChanged(
-      const LayoutDeviceIntSize& aClientSize) = 0;
   virtual void NotifyFullscreenChanged(bool aIsFullscreen) = 0;
-  virtual GtkCompositorWidget* AsGtkCompositorWidget() { return nullptr; };
 
   virtual void CleanupResources() = 0;
-  virtual void SetRenderingSurface(const uintptr_t aXWindow) = 0;
 
   // CompositorWidgetDelegate Overrides
 
@@ -43,8 +40,7 @@ class PlatformCompositorWidgetDelegate : public CompositorWidgetDelegate {
 
 class GtkCompositorWidgetInitData;
 
-class GtkCompositorWidget : public CompositorWidget,
-                            public PlatformCompositorWidgetDelegate {
+class GtkCompositorWidget : public CompositorWidget {
  public:
   GtkCompositorWidget(const GtkCompositorWidgetInitData& aInitData,
                       const layers::CompositorOptions& aOptions,
@@ -66,7 +62,6 @@ class GtkCompositorWidget : public CompositorWidget,
 
   nsIWidget* RealWidget() override;
   GtkCompositorWidget* AsGTK() override { return this; }
-  CompositorWidgetDelegate* AsDelegate() override { return this; }
 
   EGLNativeWindowType GetEGLNativeWindow();
 
@@ -74,28 +69,21 @@ class GtkCompositorWidget : public CompositorWidget,
 
   // Suspend rendering of this remote widget and clear all resources.
   // Can be used when underlying window is hidden/unmapped.
-  void CleanupResources() override;
+  void CleanupResources();
 
-  // Resume rendering with to given aXWindow (X11) or nsWindow (Wayland).
-  void SetRenderingSurface(const uintptr_t aXWindow) override;
-
-  // If we fail to set window size (due to different screen scale or so)
-  // we can't paint the frame by compositor.
-  bool SetEGLNativeWindowSize(const LayoutDeviceIntSize& aEGLWindowSize);
+  // Set EGLWindow size to avoid rendering artifacts
+  void SetEGLNativeWindowSize(const LayoutDeviceIntSize& aEGLWindowSize);
 
 #if defined(MOZ_X11)
   Window XWindow() const { return mProvider.GetXWindow(); }
 #endif
 #if defined(MOZ_WAYLAND)
-  RefPtr<mozilla::layers::NativeLayerRoot> GetNativeLayerRoot() override;
+  void Init(CompositorWidgetInitData&& aInitData);
+  mozilla::layers::NativeLayerRoot* GetNativeLayerRoot() override;
 #endif
 
-  // PlatformCompositorWidgetDelegate Overrides
-
-  void NotifyClientSizeChanged(const LayoutDeviceIntSize& aClientSize) override;
-  void NotifyFullscreenChanged(bool aIsFullscreen) override;
-
-  GtkCompositorWidget* AsGtkCompositorWidget() override { return this; }
+  void NotifyClientSizeChanged(const LayoutDeviceIntSize& aClientSize);
+  void NotifyFullscreenChanged(bool aIsFullscreen);
 
   UniquePtr<WaylandSurfaceLock> LockSurface();
 
@@ -114,6 +102,10 @@ class GtkCompositorWidget : public CompositorWidget,
   RefPtr<nsWindow> mWidget;
 
  private:
+#ifdef MOZ_WAYLAND
+  void CreateNativeLayerRoot();
+#endif
+
   // This field is written to on the main thread and read from on the compositor
   // or renderer thread. During window resizing, this is subject to a (largely
   // benign) read/write race, see bug 1665726. The DataMutex doesn't prevent the
@@ -122,11 +114,15 @@ class GtkCompositorWidget : public CompositorWidget,
   // of the two.
   DataMutex<LayoutDeviceIntSize> mClientSize;
 
+  ipc::Endpoint<mozilla::layers::PNativeLayerRemoteChild> mChildEndpoint;
+
   // Holds rendering resources
   WindowSurfaceProvider mProvider;
 
 #ifdef MOZ_WAYLAND
-  RefPtr<mozilla::layers::NativeLayerRootWayland> mNativeLayerRoot;
+  // A NativeLayerRootWayland in the parent process, or a
+  // NativeLayerRootRemoteWaylandChild in the GPU process.
+  RefPtr<mozilla::layers::NativeLayerRoot> mNativeLayerRoot;
 #endif
 };
 

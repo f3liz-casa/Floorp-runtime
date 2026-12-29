@@ -1,4 +1,3 @@
-/* -*- Mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -6,12 +5,13 @@
 #ifndef mozilla_net_CookieNotification_h
 #define mozilla_net_CookieNotification_h
 
-#include "nsIArray.h"
-#include "nsICookieNotification.h"
-#include "nsICookie.h"
+#include "mozilla/Maybe.h"
 #include "nsCOMPtr.h"
-#include "nsTArray.h"
+#include "nsIArray.h"
+#include "nsICookie.h"
+#include "nsICookieNotification.h"
 #include "nsString.h"
+#include "nsTArray.h"
 
 namespace mozilla::net {
 
@@ -26,17 +26,14 @@ class CookieNotification final : public nsICookieNotification {
                               bool aIsThirdParty = false,
                               nsIArray* aBatchDeletedCookies = nullptr,
                               uint64_t aBrowsingContextId = 0,
-                              const nsID* aOperationID = nullptr)
+                              const Maybe<nsID>& aOperationID = Nothing())
       : mAction(aAction),
         mCookie(aCookie),
         mBaseDomain(aBaseDomain),
         mIsThirdParty(aIsThirdParty),
         mBatchDeletedCookies(aBatchDeletedCookies),
-        mBrowsingContextId(aBrowsingContextId) {
-    if (aOperationID) {
-      mOperationID = aOperationID->Clone();
-    }
-  };
+        mBrowsingContextId(aBrowsingContextId),
+        mOperationID(aOperationID) {}
 
  private:
   nsICookieNotification::Action mAction;
@@ -45,13 +42,9 @@ class CookieNotification final : public nsICookieNotification {
   bool mIsThirdParty;
   nsCOMPtr<nsIArray> mBatchDeletedCookies;
   uint64_t mBrowsingContextId = 0;
-  nsID* mOperationID = nullptr;
+  Maybe<nsID> mOperationID;
 
-  ~CookieNotification() {
-    if (mOperationID) {
-      free(mOperationID);
-    }
-  }
+  ~CookieNotification() = default;
 };
 
 }  // namespace mozilla::net

@@ -1,6 +1,4 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*-
- * vim: set ts=8 sts=2 et sw=2 tw=80:
- * This Source Code Form is subject to the terms of the Mozilla Public
+/* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
@@ -14,7 +12,7 @@
 
 #include "jstypes.h"
 
-#include "gc/Barrier.h"          // HeapPtr{JitCode,Object}
+#include "gc/Barrier.h"          // GCPtr{JitCode,Object}
 #include "jit/IonTypes.h"        // IonCompilationId
 #include "jit/JitCode.h"         // JitCode
 #include "jit/JitOptions.h"      // JitOptions
@@ -52,7 +50,9 @@ class IonIC;
 // Note: These are arranged in order of descending alignment requirements to
 // avoid the need for padding. The `runtimeData` uses uint64_t alignement due to
 // its use of mozilla::AlignedStorage2.
-class alignas(8) IonScript final : public TrailingArray<IonScript> {
+class MOZ_EMPTY_BASES alignas(8) IonScript final
+    : public TrailingArray<IonScript>,
+      public gc::Buffer {
  private:
   // Offset (in bytes) from `this` to the start of each trailing array. Each
   // array ends where following one begins. There is no implicit padding (except
@@ -70,7 +70,7 @@ class alignas(8) IonScript final : public TrailingArray<IonScript> {
   Offset allocBytes_ = 0;
 
   // Code pointer containing the actual method.
-  HeapPtr<JitCode*> method_ = nullptr;
+  GCPtr<JitCode*> method_{nullptr};
 
   // Entrypoint for OSR, or nullptr.
   jsbytecode* osrPc_ = nullptr;
@@ -137,6 +137,10 @@ class alignas(8) IonScript final : public TrailingArray<IonScript> {
   mozilla::HashNumber icHash_ = 0;
 #endif
 
+  // Lock used to synchronise IonIC stub chain mutation on the main thread with
+  // a concurrent marking thread tracing the ICs.
+  gc::MarkingLock markingLock_;
+
   // End of fields.
 
  private:
@@ -161,12 +165,12 @@ class alignas(8) IonScript final : public TrailingArray<IonScript> {
   //
   // Table of constants referenced in snapshots. (JS::Value alignment)
   //
-  HeapPtr<Value>* constants() {
-    return offsetToPointer<HeapPtr<Value>>(constantTableOffset());
+  GCPtr<Value>* constants() {
+    return offsetToPointer<GCPtr<Value>>(constantTableOffset());
   }
   size_t numConstants() const {
-    return numElements<HeapPtr<Value>>(constantTableOffset(),
-                                       runtimeDataOffset());
+    return numElements<GCPtr<Value>>(constantTableOffset(),
+                                     runtimeDataOffset());
   }
 
   //
@@ -183,12 +187,12 @@ class alignas(8) IonScript final : public TrailingArray<IonScript> {
   // List of (originally) nursery-allocated objects referenced from JIT code.
   // (JSObject* alignment)
   //
-  HeapPtr<JSObject*>* nurseryObjects() {
-    return offsetToPointer<HeapPtr<JSObject*>>(nurseryObjectsOffset());
+  GCPtr<JSObject*>* nurseryObjects() {
+    return offsetToPointer<GCPtr<JSObject*>>(nurseryObjectsOffset());
   }
   size_t numNurseryObjects() const {
-    return numElements<HeapPtr<JSObject*>>(nurseryObjectsOffset(),
-                                           osiIndexOffset());
+    return numElements<GCPtr<JSObject*>>(nurseryObjectsOffset(),
+                                         osiIndexOffset());
   }
   void* addressOfNurseryObject(uint32_t index) {
     MOZ_ASSERT(index < numNurseryObjects());
@@ -262,11 +266,10 @@ class alignas(8) IonScript final : public TrailingArray<IonScript> {
     return numElements<uint8_t>(recoversOffset(), endOffset());
   }
 
- private:
+ public:
   IonScript(IonCompilationId compilationId, uint32_t localSlotsSize,
             uint32_t argumentSlotsSize, uint32_t frameSize);
 
- public:
   static IonScript* New(JSContext* cx, IonCompilationId compilationId,
                         uint32_t localSlotsSize, uint32_t argumentSlotsSize,
                         uint32_t frameSize, size_t snapshotsListSize,
@@ -276,7 +279,7 @@ class alignas(8) IonScript final : public TrailingArray<IonScript> {
                         size_t icEntries, size_t runtimeSize,
                         size_t safepointsSize);
 
-  static void Destroy(JS::GCContext* gcx, IonScript* script);
+  static void Destroy(JS::Zone* zone, IonScript* script);
 
   void trace(JSTracer* trc);
   void traceWeak(JSTracer* trc);
@@ -361,11 +364,9 @@ class alignas(8) IonScript final : public TrailingArray<IonScript> {
   bool purgedICScripts() const { return purgedICScripts_; }
   void notePurgedICScripts() { purgedICScripts_ = true; }
 
-  size_t sizeOfIncludingThis(mozilla::MallocSizeOf mallocSizeOf) const {
-    return mallocSizeOf(this);
-  }
-  HeapPtr<Value>& getConstant(size_t index) {
-    MOZ_ASSERT(index < numConstants());
+  void addSizeOfIncludingThis(JS::Zone* zone, size_t* data) const;
+  GCPtr<Value>& getConstant(size_t index) {
+    MOZ_RELEASE_ASSERT(index < numConstants());
     return constants()[index];
   }
   uint32_t localSlotsSize() const { return localSlotsSize_; }
@@ -373,7 +374,7 @@ class alignas(8) IonScript final : public TrailingArray<IonScript> {
   uint32_t frameSize() const { return frameSize_; }
   const SafepointIndex* getSafepointIndex(uint32_t disp) const;
   const SafepointIndex* getSafepointIndex(uint8_t* retAddr) const {
-    MOZ_ASSERT(containsCodeAddress(retAddr));
+    MOZ_RELEASE_ASSERT(containsCodeAddress(retAddr));
     return getSafepointIndex(retAddr - method()->raw());
   }
   const OsiIndex* getOsiIndex(uint32_t disp) const;
@@ -398,6 +399,8 @@ class alignas(8) IonScript final : public TrailingArray<IonScript> {
   void copyICEntries(const uint32_t* icEntries);
   void copySafepoints(const SafepointWriter* writer);
 
+  gc::MarkingLock& markingLock() { return markingLock_; }
+
   bool invalidated() const { return invalidationCount_ != 0; }
 
   // Invalidate the current compilation.
@@ -406,11 +409,11 @@ class alignas(8) IonScript final : public TrailingArray<IonScript> {
 
   size_t invalidationCount() const { return invalidationCount_; }
   void incrementInvalidationCount() { invalidationCount_++; }
-  void decrementInvalidationCount(JS::GCContext* gcx) {
-    MOZ_ASSERT(invalidationCount_);
+  void decrementInvalidationCount() {
+    MOZ_RELEASE_ASSERT(invalidationCount_);
     invalidationCount_--;
     if (!invalidationCount_) {
-      Destroy(gcx, this);
+      Destroy(method()->zone(), this);
     }
   }
   IonCompilationId compilationId() const { return compilationId_; }
@@ -574,7 +577,7 @@ struct IonScriptCounts {
   size_t sizeOfOneIncludingThis(mozilla::MallocSizeOf mallocSizeOf) const {
     size_t size = mallocSizeOf(this) + mallocSizeOf(blocks_);
     for (size_t i = 0; i < numBlocks_; i++) {
-      blocks_[i].sizeOfExcludingThis(mallocSizeOf);
+      size += blocks_[i].sizeOfExcludingThis(mallocSizeOf);
     }
     return size;
   }
@@ -582,18 +585,5 @@ struct IonScriptCounts {
 
 }  // namespace jit
 }  // namespace js
-
-namespace JS {
-
-template <>
-struct DeletePolicy<js::jit::IonScript> {
-  explicit DeletePolicy(JSRuntime* rt) : rt_(rt) {}
-  void operator()(const js::jit::IonScript* script);
-
- private:
-  JSRuntime* rt_;
-};
-
-}  // namespace JS
 
 #endif /* jit_IonScript_h */

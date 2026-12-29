@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -12,33 +10,35 @@
 #include "BufferReader.h"
 #include "ByteStream.h"
 #include "MP4Interval.h"
+#include "MPEGAudioByteStream.h"
 #include "MediaData.h"
 #include "MoofParser.h"
 #include "SampleIterator.h"
 #include "SourceBufferResource.h"
 #include "WebMBufferedParser.h"
-#include "mozilla/EndianUtils.h"
+#include "mozilla/Casting.h"
 #include "mozilla/ErrorResult.h"
 #include "mozilla/IntegerPrintfMacros.h"
 #include "mozilla/Logging.h"
 #include "mozilla/Maybe.h"
+#include "mozilla/Result.h"
 #include "mozilla/Try.h"
 #include "nsMimeTypes.h"
 
 extern mozilla::LogModule* GetMediaSourceSamplesLog();
 
-#define MSE_DEBUG(arg, ...)                                            \
-  DDMOZ_LOG(GetMediaSourceSamplesLog(), mozilla::LogLevel::Debug,      \
-            "(%s)::%s: " arg, mType.OriginalString().Data(), __func__, \
-            ##__VA_ARGS__)
-#define MSE_DEBUGV(arg, ...)                                           \
-  DDMOZ_LOG(GetMediaSourceSamplesLog(), mozilla::LogLevel::Verbose,    \
-            "(%s)::%s: " arg, mType.OriginalString().Data(), __func__, \
-            ##__VA_ARGS__)
-#define MSE_DEBUGVEX(_this, arg, ...)                                        \
-  DDMOZ_LOGEX(_this, GetMediaSourceSamplesLog(), mozilla::LogLevel::Verbose, \
-              "(%s)::%s: " arg, mType.OriginalString().Data(), __func__,     \
-              ##__VA_ARGS__)
+#define MSE_DEBUG(arg, ...)                                               \
+  DDMOZ_LOG_FMT(GetMediaSourceSamplesLog(), mozilla::LogLevel::Debug,     \
+                "({})::{}: " arg, mType.OriginalString().get(), __func__, \
+                ##__VA_ARGS__)
+#define MSE_DEBUGV(arg, ...)                                              \
+  DDMOZ_LOG_FMT(GetMediaSourceSamplesLog(), mozilla::LogLevel::Verbose,   \
+                "({})::{}: " arg, mType.OriginalString().get(), __func__, \
+                ##__VA_ARGS__)
+#define MSE_DEBUGVEX(_this, arg, ...)                           \
+  DDMOZ_LOGEX_FMT(_this, GetMediaSourceSamplesLog(),            \
+                  mozilla::LogLevel::Verbose, "({})::{}: " arg, \
+                  mType.OriginalString().get(), __func__, ##__VA_ARGS__)
 
 namespace mozilla {
 
@@ -49,7 +49,7 @@ ContainerParser::~ContainerParser() = default;
 
 MediaResult ContainerParser::IsInitSegmentPresent(const MediaSpan& aData) {
   MSE_DEBUG(
-      "aLength=%zu [%x%x%x%x]", aData.Length(),
+      "aLength={} [{:x}{:x}{:x}{:x}]", aData.Length(),
       aData.Length() > 0 ? aData[0] : 0, aData.Length() > 1 ? aData[1] : 0,
       aData.Length() > 2 ? aData[2] : 0, aData.Length() > 3 ? aData[3] : 0);
   return NS_ERROR_NOT_AVAILABLE;
@@ -57,7 +57,7 @@ MediaResult ContainerParser::IsInitSegmentPresent(const MediaSpan& aData) {
 
 MediaResult ContainerParser::IsMediaSegmentPresent(const MediaSpan& aData) {
   MSE_DEBUG(
-      "aLength=%zu [%x%x%x%x]", aData.Length(),
+      "aLength={} [{:x}{:x}{:x}{:x}]", aData.Length(),
       aData.Length() > 0 ? aData[0] : 0, aData.Length() > 1 ? aData[1] : 0,
       aData.Length() > 2 ? aData[2] : 0, aData.Length() > 3 ? aData[3] : 0);
   return NS_ERROR_NOT_AVAILABLE;
@@ -189,7 +189,8 @@ class WebMContainerParser
     if (initSegment || !HasCompleteInitData()) {
       if (mParser.mInitEndOffset > 0) {
         MOZ_DIAGNOSTIC_ASSERT(mInitData && mResource &&
-                              mParser.mInitEndOffset <= mResource->GetLength());
+                              mParser.mInitEndOffset <=
+                                  mResource->GetCachedDataEnd(0));
         if (!mInitData->SetLength(mParser.mInitEndOffset, fallible)) {
           // Super unlikely OOM
           return NS_ERROR_OUT_OF_MEMORY;
@@ -198,7 +199,7 @@ class WebMContainerParser
             MediaByteRange(0, mParser.mInitEndOffset) + mGlobalOffset;
         char* buffer = reinterpret_cast<char*>(mInitData->Elements());
         mResource->ReadFromCache(buffer, 0, mParser.mInitEndOffset);
-        MSE_DEBUG("Stashed init of %" PRId64 " bytes.", mParser.mInitEndOffset);
+        MSE_DEBUG("Stashed init of {} bytes.", mParser.mInitEndOffset);
         mResource = nullptr;
       } else {
         MSE_DEBUG("Incomplete init found.");
@@ -224,7 +225,7 @@ class WebMContainerParser
 
     int32_t completeIdx = endIdx;
     while (completeIdx >= 0 && mOffset < mapping[completeIdx].mEndOffset) {
-      MSE_DEBUG("block is incomplete, missing: %" PRId64,
+      MSE_DEBUG("block is incomplete, missing: {}",
                 mapping[completeIdx].mEndOffset - mOffset);
       completeIdx -= 1;
     }
@@ -288,8 +289,7 @@ class WebMContainerParser
     aEnd = media::TimeUnit::FromNanoseconds(
         AssertedCast<int64_t>(mapping[completeIdx].mTimecode + frameDuration));
 
-    MSE_DEBUG("[%" PRId64 ", %" PRId64 "] [fso=%" PRId64 ", leo=%" PRId64
-              ", l=%zu processedIdx=%u fs=%" PRId64 "]",
+    MSE_DEBUG("[{}, {}] [fso={}, leo={}, l={} processedIdx={} fs={}]",
               aStart.ToMicroseconds(), aEnd.ToMicroseconds(),
               mapping[0].mSyncOffset, mapping[completeIdx].mEndOffset,
               mapping.Length(), completeIdx, mCompleteMediaSegmentRange.mEnd);
@@ -315,10 +315,10 @@ class MP4Stream : public ByteStream, public DecoderDoctorLifeLogger<MP4Stream> {
  public:
   explicit MP4Stream(SourceBufferResource* aResource);
   virtual ~MP4Stream();
-  bool ReadAt(int64_t aOffset, void* aBuffer, size_t aCount,
-              size_t* aBytesRead) override;
-  bool CachedReadAt(int64_t aOffset, void* aBuffer, size_t aCount,
-                    size_t* aBytesRead) override;
+  nsresult ReadAt(int64_t aOffset, void* aBuffer, size_t aCount,
+                  size_t* aBytesRead) override;
+  nsresult CachedReadAt(int64_t aOffset, void* aBuffer, size_t aCount,
+                        size_t* aBytesRead) override;
   bool Length(int64_t* aSize) override;
   const uint8_t* GetContiguousAccess(int64_t aOffset, size_t aSize) override;
 
@@ -334,21 +334,21 @@ MP4Stream::MP4Stream(SourceBufferResource* aResource) : mResource(aResource) {
 
 MP4Stream::~MP4Stream() { MOZ_COUNT_DTOR(MP4Stream); }
 
-bool MP4Stream::ReadAt(int64_t aOffset, void* aBuffer, size_t aCount,
-                       size_t* aBytesRead) {
+nsresult MP4Stream::ReadAt(int64_t aOffset, void* aBuffer, size_t aCount,
+                           size_t* aBytesRead) {
   return CachedReadAt(aOffset, aBuffer, aCount, aBytesRead);
 }
 
-bool MP4Stream::CachedReadAt(int64_t aOffset, void* aBuffer, size_t aCount,
-                             size_t* aBytesRead) {
+nsresult MP4Stream::CachedReadAt(int64_t aOffset, void* aBuffer, size_t aCount,
+                                 size_t* aBytesRead) {
   nsresult rv = mResource->ReadFromCache(reinterpret_cast<char*>(aBuffer),
                                          aOffset, aCount);
   if (NS_FAILED(rv)) {
     *aBytesRead = 0;
-    return false;
+    return rv;
   }
   *aBytesRead = aCount;
-  return true;
+  return rv;
 }
 
 const uint8_t* MP4Stream::GetContiguousAccess(int64_t aOffset, size_t aSize) {
@@ -411,7 +411,7 @@ class MP4ContainerParser : public ContainerParser,
 
     Result<Ok, nsresult> Init(const MP4ContainerParser& aParser,
                               const MediaSpan& aData, StopAt aStop) {
-      const MediaContainerType mType(
+      const MediaContainerType& mType(
           aParser.ContainerType());  // for logging macro.
       BufferReader reader(aData);
       AtomType initAtom("moov");
@@ -430,24 +430,23 @@ class MP4ContainerParser : public ContainerParser,
       };
 
       while (reader.Remaining() >= 8) {
-        uint32_t tmp;
-        MOZ_TRY_VAR(tmp, reader.ReadU32());
-        uint64_t size = tmp;
+        uint64_t size = MOZ_TRY(reader.ReadU32());
         const uint8_t* typec = reader.Peek(4);
-        MOZ_TRY_VAR(tmp, reader.ReadU32());
-        AtomType type(tmp);
+        AtomType type(MOZ_TRY(reader.ReadU32()));
         // We've seen fourcc not being ASCII in the wild. In this rare case,
         // print hex values instead of the ascii representation.
         if (isprint(typec[0]) && isprint(typec[1]) && isprint(typec[2]) &&
             isprint(typec[3])) {
-          MSE_DEBUGVEX(&aParser, "Checking atom:'%c%c%c%c' @ %u", typec[0],
-                       typec[1], typec[2], typec[3],
-                       (uint32_t)reader.Offset() - 8);
+          MSE_DEBUGVEX(&aParser, "Checking atom:'{}{}{}{}' @ {}",
+                       static_cast<char>(typec[0]), static_cast<char>(typec[1]),
+                       static_cast<char>(typec[2]), static_cast<char>(typec[3]),
+                       static_cast<uint32_t>(reader.Offset()) - 8);
         } else {
-          MSE_DEBUGVEX(&aParser,
-                       "Checking atom (not ASCII):'0x%02x%02x%02x%02x' @ %u",
-                       typec[0], typec[1], typec[2], typec[3],
-                       (uint32_t)reader.Offset() - 8);
+          MSE_DEBUGVEX(
+              &aParser,
+              "Checking atom (not ASCII):'0x{:02x}{:02x}{:02x}{:02x}' @ {}",
+              typec[0], typec[1], typec[2], typec[3],
+              static_cast<uint32_t>(reader.Offset()) - 8);
         }
         if (std::find(std::begin(validBoxes), std::end(validBoxes), type) ==
             std::end(validBoxes)) {
@@ -470,7 +469,7 @@ class MP4ContainerParser : public ContainerParser,
         }
         if (size == 1) {
           // 64 bits size.
-          MOZ_TRY_VAR(size, reader.ReadU64());
+          size = MOZ_TRY(reader.ReadU64());
         } else if (size == 0) {
           // Atom extends to the end of the buffer, it can't have what we're
           // looking for.
@@ -516,7 +515,7 @@ class MP4ContainerParser : public ContainerParser,
     Maybe<size_t> mMediaOffset;
     Maybe<size_t> mDataOffset;
     bool mValid;
-    char mLastInvalidBox[5];
+    char mLastInvalidBox[5]{};
   };
 
  public:
@@ -532,7 +531,8 @@ class MP4ContainerParser : public ContainerParser,
       // consumers of ParseStartAndEndTimestamps to add their timestamp offset
       // manually. This allows the ContainerParser to be shared across different
       // timestampOffsets.
-      mParser = MakeUnique<MoofParser>(mStream, AsVariant(ParseAllTracks{}),
+      mParser =
+          std::make_unique<MoofParser>(mStream, AsVariant(ParseAllTracks{}),
                                        /* aIsAudio = */ false);
       DDLINKCHILD("parser", mParser.get());
       mInitData = new MediaByteBuffer();
@@ -550,8 +550,8 @@ class MP4ContainerParser : public ContainerParser,
 
     mResource->AppendData(aData);
     MediaByteRangeSet byteRanges;
-    byteRanges +=
-        MediaByteRange(int64_t(mParser->mOffset), mResource->GetLength());
+    byteRanges += MediaByteRange(int64_t(mParser->mOffset),
+                                 mResource->GetCachedDataEnd(mParser->mOffset));
     mParser->RebuildFragmentedIndex(byteRanges);
 
     if (initSegment || !HasCompleteInitData()) {
@@ -564,7 +564,7 @@ class MP4ContainerParser : public ContainerParser,
         }
         char* buffer = reinterpret_cast<char*>(mInitData->Elements());
         mResource->ReadFromCache(buffer, range.mStart, range.Length());
-        MSE_DEBUG("Stashed init of %" PRIu64 " bytes.", range.Length());
+        MSE_DEBUG("Stashed init of {} bytes.", range.Length());
       } else {
         MSE_DEBUG("Incomplete init found.");
       }
@@ -589,8 +589,7 @@ class MP4ContainerParser : public ContainerParser,
     }
     aStart = compositionRange.start;
     aEnd = compositionRange.end;
-    MSE_DEBUG("[%" PRId64 ", %" PRId64 "]", aStart.ToMicroseconds(),
-              aEnd.ToMicroseconds());
+    MSE_DEBUG("[{}, {}]", aStart.ToMicroseconds(), aEnd.ToMicroseconds());
     return NS_OK;
   }
 
@@ -668,8 +667,9 @@ class ADTSContainerParser
       return NS_ERROR_NOT_AVAILABLE;
     }
 
-    MSE_DEBUGV("%llu byte frame %d aac frames%s",
-               (unsigned long long)header.frame_length, (int)header.aac_frames,
+    MSE_DEBUGV("{} byte frame {} aac frames{}",
+               static_cast<unsigned long long>(header.frame_length),
+               static_cast<int>(header.aac_frames),
                header.have_crc ? " crc" : "");
 
     return NS_OK;
@@ -718,10 +718,10 @@ class ADTSContainerParser
     // Check that we have enough data for the frame body.
     if (aData.Length() < header.frame_length) {
       MSE_DEBUGV(
-          "Not enough data for %llu byte frame"
-          " in %llu byte buffer.",
-          (unsigned long long)header.frame_length,
-          (unsigned long long)(aData.Length()));
+          "Not enough data for {} byte frame"
+          " in {} byte buffer.",
+          static_cast<unsigned long long>(header.frame_length),
+          static_cast<unsigned long long>(aData.Length()));
       return NS_ERROR_NOT_AVAILABLE;
     }
     mCompleteMediaSegmentRange =
@@ -731,8 +731,7 @@ class ADTSContainerParser
     // media segment.
     mCompleteMediaHeaderRange = mCompleteMediaSegmentRange;
 
-    MSE_DEBUG("[%" PRId64 ", %" PRId64 "]", aStart.ToMicroseconds(),
-              aEnd.ToMicroseconds());
+    MSE_DEBUG("[{}, {}]", aStart.ToMicroseconds(), aEnd.ToMicroseconds());
     // We don't update timestamps, regardless.
     return NS_ERROR_NOT_AVAILABLE;
   }
@@ -742,23 +741,285 @@ class ADTSContainerParser
   int64_t GetRoundingError() override { return 0; }
 };
 
+DDLoggedTypeDeclNameAndBase(MPEGAudioContainerParser, ContainerParser);
+
+// https://w3c.github.io/mse-byte-stream-format-mpeg-audio/
+class MPEGAudioContainerParser
+    : public ContainerParser,
+      public DecoderDoctorLifeLogger<MPEGAudioContainerParser> {
+ public:
+  explicit MPEGAudioContainerParser(const MediaContainerType& aType)
+      : ContainerParser(aType) {}
+
+  // Every MPEG audio frame header is an initialization segment, and the coded
+  // audio that follows it is a media segment. The header alone is enough to
+  // report the initialization segment, as the byte stream format says.
+  // Chromium waits for the whole frame.
+  bool HasImplicitInitSegment() const override { return true; }
+
+  // Metadata frames are ignored. Garbage violates the byte stream format, but
+  // is ignored too rather than failing the append, as in Chromium. Media
+  // segments only hold MPEG audio frames.
+  size_t SkipIgnorableBytesAtStart(const MediaSpan& aData) override {
+    const Span<const uint8_t> data = AsSpan(aData);
+    size_t ignored = 0;
+    while (ignored < data.Length()) {
+      if (mSkip) {
+        const size_t skipped = static_cast<size_t>(
+            std::min<uint64_t>(mSkip, data.Length() - ignored));
+        ignored += skipped;
+        mSkip -= skipped;
+        continue;
+      }
+      const mpeg_audio::Unit unit = mpeg_audio::ParseUnit(
+          data.From(ignored), mResyncing, /* aHeaderOnly = */ true);
+      switch (unit.mType) {
+        case mpeg_audio::Unit::Type::Metadata:
+          mSkip = unit.mLength;
+          mResyncing = false;
+          break;
+        case mpeg_audio::Unit::Type::Garbage:
+          MSE_DEBUG("ignoring {} bytes of garbage", unit.mLength);
+          MOZ_ASSERT(unit.mLength <= data.Length() - ignored);
+          ignored += unit.mLength;
+          mResyncing = true;
+          break;
+        case mpeg_audio::Unit::Type::Frame:
+        case mpeg_audio::Unit::Type::InfoFrame:
+          // Once confirmed, a frame header that followed garbage starts a
+          // segment like any other.
+          mResyncing = false;
+          return ignored;
+        case mpeg_audio::Unit::Type::NeedMoreData:
+        case mpeg_audio::Unit::Type::Error:
+          return ignored;
+      }
+    }
+    return ignored;
+  }
+
+  MediaResult IsInitSegmentPresent(const MediaSpan& aData) override {
+    ContainerParser::IsInitSegmentPresent(aData);
+    mpeg_audio::FrameInfo frame;
+    MediaResult rv = ParseFrameHeaderAtStart(AsSpan(aData), frame);
+    if (NS_FAILED(rv)) {
+      return rv;
+    }
+    // A header that keeps the current configuration would only add the same
+    // track description again, so only report one that changes it. This
+    // avoids recreating the demuxer for each frame.
+    if (mConfig && mConfig->HasSameConfig(frame)) {
+      return NS_ERROR_NOT_AVAILABLE;
+    }
+    return NS_OK;
+  }
+
+  MediaResult IsMediaSegmentPresent(const MediaSpan& aData) override {
+    ContainerParser::IsMediaSegmentPresent(aData);
+    if (!mConfig) {
+      return NS_ERROR_NOT_AVAILABLE;
+    }
+    mpeg_audio::FrameInfo frame;
+    MediaResult rv = ParseFrameHeaderAtStart(AsSpan(aData), frame);
+    if (NS_FAILED(rv)) {
+      return rv;
+    }
+    if (!mConfig->HasSameConfig(frame)) {
+      return NS_ERROR_NOT_AVAILABLE;
+    }
+    // The media segment is the coded audio of the frame, so it only starts
+    // once data follows the header. Chromium starts it with the header,
+    // except for the first one.
+    return aData.Length() > mpeg_audio::kFrameHeaderSize
+               ? NS_OK
+               : NS_ERROR_NOT_AVAILABLE;
+  }
+
+  // Timestamps are generated, so this never returns any. It parses the frame
+  // header at the start of aData when there is no current configuration, and
+  // otherwise sets MediaSegmentRange() to end after the last complete frame,
+  // or before a unit that isn't a frame with the current configuration.
+  MediaResult ParseStartAndEndTimestamps(const MediaSpan& aData,
+                                         media::TimeUnit& aStart,
+                                         media::TimeUnit& aEnd) override {
+    const uint64_t dataOffset = mParsed;
+    mParsed += aData.Length();
+    if (mSegmentEnded) {
+      return NS_ERROR_NOT_AVAILABLE;
+    }
+
+    Span<const uint8_t> buffer = AsSpan(aData);
+    uint64_t bufferOffset = dataOffset;
+    if (!mPending.IsEmpty()) {
+      bufferOffset = dataOffset - mPending.Length();
+      if (!mPending.AppendElements(aData.Elements(), aData.Length(),
+                                   fallible)) {
+        return NS_ERROR_OUT_OF_MEMORY;
+      }
+      buffer = Span<const uint8_t>(mPending);
+    }
+
+    Result<size_t, MediaResult> consumed =
+        mConfig ? ParseMediaFrames(buffer, bufferOffset)
+                : ParseInitSegment(buffer, bufferOffset);
+    if (consumed.isErr()) {
+      return consumed.unwrapErr();
+    }
+
+    // Keep the bytes of an incomplete frame until more data arrives.
+    const size_t remaining = buffer.Length() - consumed.inspect();
+    if (mSegmentEnded || !remaining) {
+      mPending.Clear();
+    } else if (buffer.Elements() == mPending.Elements()) {
+      mPending.RemoveElementsAt(0, consumed.inspect());
+    } else if (!mPending.AppendElements(buffer.Elements() + consumed.inspect(),
+                                        remaining, fallible)) {
+      return NS_ERROR_OUT_OF_MEMORY;
+    }
+
+    if (mSegmentEnd > mSegmentStart) {
+      mCompleteMediaSegmentRange =
+          MediaByteRange(AssertedCast<int64_t>(mSegmentStart),
+                         AssertedCast<int64_t>(mSegmentEnd));
+      mCompleteMediaHeaderRange = mCompleteMediaSegmentRange;
+    }
+    MSE_DEBUGV("media segment [{}, {}) pending={}", mSegmentStart, mSegmentEnd,
+               mPending.Length());
+    return NS_ERROR_NOT_AVAILABLE;
+  }
+
+  int64_t GetRoundingError() override { return 0; }
+
+ private:
+  static Span<const uint8_t> AsSpan(const MediaSpan& aData) {
+    return Span(aData.Elements(), aData.Length());
+  }
+
+  static MediaResult InvalidData() {
+    return MediaResult(NS_ERROR_FAILURE, "Invalid MPEG audio byte stream");
+  }
+
+  // Parses the frame header at the start of aData, as
+  // SkipIgnorableBytesAtStart() removes any bytes before it.
+  MediaResult ParseFrameHeaderAtStart(Span<const uint8_t> aData,
+                                      mpeg_audio::FrameInfo& aFrame) const {
+    const mpeg_audio::Unit unit =
+        mpeg_audio::ParseUnit(aData, mResyncing, /* aHeaderOnly = */ true);
+    switch (unit.mType) {
+      case mpeg_audio::Unit::Type::NeedMoreData:
+        return NS_ERROR_NOT_AVAILABLE;
+      case mpeg_audio::Unit::Type::Error:
+        return InvalidData();
+      case mpeg_audio::Unit::Type::Frame:
+      case mpeg_audio::Unit::Type::InfoFrame:
+        aFrame = unit.mFrame;
+        return NS_OK;
+      case mpeg_audio::Unit::Type::Metadata:
+      case mpeg_audio::Unit::Type::Garbage:
+        break;
+    }
+    MOZ_ASSERT_UNREACHABLE("Bytes to ignore must be removed first");
+    return NS_ERROR_NOT_AVAILABLE;
+  }
+
+  // Returns the number of bytes consumed. The parser is recreated once the
+  // initialization segment has been handled, so all of aData is consumed once
+  // the frame header is found.
+  Result<size_t, MediaResult> ParseInitSegment(Span<const uint8_t> aData,
+                                               uint64_t aDataOffset) {
+    mpeg_audio::FrameInfo frame;
+    MediaResult rv = ParseFrameHeaderAtStart(aData, frame);
+    if (rv == NS_ERROR_NOT_AVAILABLE) {
+      return 0;
+    }
+    if (NS_FAILED(rv)) {
+      return Err(rv);
+    }
+    mConfig = Some(frame);
+    mInitData = new MediaByteBuffer();
+    mInitData->AppendElements(aData.Elements(), mpeg_audio::kFrameHeaderSize);
+    mHasInitData = true;
+    mSegmentStart = mSegmentEnd = aDataOffset + aData.Length();
+    MSE_DEBUG("init segment at {}: layer={} rate={} channels={}", aDataOffset,
+              frame.mLayer, frame.mSampleRate, frame.mChannels);
+    return aData.Length();
+  }
+
+  Result<size_t, MediaResult> ParseMediaFrames(Span<const uint8_t> aData,
+                                               uint64_t aDataOffset) {
+    size_t consumed = 0;
+    while (consumed < aData.Length()) {
+      const mpeg_audio::Unit unit = mpeg_audio::ParseUnit(
+          aData.From(consumed), /* aConfirmSync = */ false);
+      switch (unit.mType) {
+        case mpeg_audio::Unit::Type::NeedMoreData:
+          return consumed;
+        case mpeg_audio::Unit::Type::Error:
+          return Err(InvalidData());
+        case mpeg_audio::Unit::Type::Metadata:
+        case mpeg_audio::Unit::Type::Garbage:
+          // These bytes are removed while waiting for the next segment.
+          EndSegment();
+          return consumed;
+        case mpeg_audio::Unit::Type::Frame:
+        case mpeg_audio::Unit::Type::InfoFrame:
+          if (!mConfig->HasSameConfig(unit.mFrame)) {
+            // This frame header is a new initialization segment.
+            EndSegment();
+            return consumed;
+          }
+          MOZ_ASSERT(unit.mLength <= aData.Length() - consumed);
+          consumed += unit.mLength;
+          mSegmentEnd = aDataOffset + consumed;
+          break;
+      }
+    }
+    return consumed;
+  }
+
+  void EndSegment() {
+    // IsMediaSegmentPresent() only starts a media segment at a frame.
+    MOZ_ASSERT(mSegmentEnd > mSegmentStart);
+    mSegmentEnded = true;
+  }
+
+  // The configuration of the current initialization segment.
+  Maybe<mpeg_audio::FrameInfo> mConfig;
+  // Total bytes passed to ParseStartAndEndTimestamps.
+  uint64_t mParsed = 0;
+  // The incomplete frame that ends the data parsed so far.
+  nsTArray<uint8_t> mPending;
+  // Bytes left to ignore in a metadata frame.
+  uint64_t mSkip = 0;
+  // Whether the next frame header must be confirmed by those that follow it,
+  // after garbage.
+  bool mResyncing = false;
+  uint64_t mSegmentStart = 0;
+  uint64_t mSegmentEnd = 0;
+  // Whether the media segment ended before a unit that it can't hold.
+  bool mSegmentEnded = false;
+};
+
 /*static*/
 UniquePtr<ContainerParser> ContainerParser::CreateForMIMEType(
     const MediaContainerType& aType) {
   if (aType.Type() == MEDIAMIMETYPE(VIDEO_WEBM) ||
       aType.Type() == MEDIAMIMETYPE(AUDIO_WEBM)) {
-    return MakeUnique<WebMContainerParser>(aType);
+    return std::make_unique<WebMContainerParser>(aType);
   }
 
   if (aType.Type() == MEDIAMIMETYPE(VIDEO_MP4) ||
       aType.Type() == MEDIAMIMETYPE(AUDIO_MP4)) {
-    return MakeUnique<MP4ContainerParser>(aType);
+    return std::make_unique<MP4ContainerParser>(aType);
   }
   if (aType.Type() == MEDIAMIMETYPE("audio/aac")) {
-    return MakeUnique<ADTSContainerParser>(aType);
+    return std::make_unique<ADTSContainerParser>(aType);
+  }
+  if (aType.Type() == MEDIAMIMETYPE(AUDIO_MP3)) {
+    return std::make_unique<MPEGAudioContainerParser>(aType);
   }
 
-  return MakeUnique<ContainerParser>(aType);
+  return std::make_unique<ContainerParser>(aType);
 }
 
 #undef MSE_DEBUG

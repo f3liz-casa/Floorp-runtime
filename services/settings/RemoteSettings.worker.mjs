@@ -18,16 +18,14 @@ import { jsesc } from "resource://gre/modules/third_party/jsesc/jsesc.mjs";
 const IDB_RECORDS_STORE = "records";
 const IDB_TIMESTAMPS_STORE = "timestamps";
 
-let gShutdown = false;
-
 const Agent = {
   /**
    * Return the canonical JSON serialization of the specified records.
    * It has to match what is done on the server (See Kinto/kinto-signer).
    *
-   * @param {Array<Object>} records
-   * @param {String} timestamp
-   * @returns {String}
+   * @param {Array<object>} records
+   * @param {string} timestamp
+   * @returns {string}
    */
   async canonicalStringify(records, timestamp) {
     // Sort list by record id.
@@ -42,7 +40,7 @@ const Agent = {
     for (let i = 0; i < allRecords.length /* no increment! */; ) {
       const rec = allRecords[i];
       const next = allRecords[i + 1];
-      if ((next && rec.id == next.id) || rec.deleted) {
+      if ((next && rec.id === next.id) || rec.deleted) {
         allRecords.splice(i, 1); // remove local record
       } else {
         i++;
@@ -59,8 +57,9 @@ const Agent = {
    * If present, import the JSON file into the Remote Settings IndexedDB
    * for the specified bucket and collection.
    * (eg. blocklists/certificates, main/onboarding)
-   * @param {String} bucket
-   * @param {String} collection
+   *
+   * @param {string} bucket
+   * @param {string} collection
    * @returns {int} Number of records loaded from dump or -1 if no dump found.
    */
   async importJSONDump(bucket, collection) {
@@ -72,18 +71,16 @@ const Agent = {
       // Return -1 if file is missing.
       return -1;
     }
-    if (gShutdown) {
-      throw new Error("Can't import when we've started shutting down.");
-    }
     await importDumpIDB(bucket, collection, records, timestamp);
     return records.length;
   },
 
   /**
    * Check that the specified file matches the expected size and SHA-256 hash.
-   * @param {String} fileUrl file URL to read from
-   * @param {Number} size expected file size
-   * @param {String} size expected file SHA-256 as hex string
+   *
+   * @param {string} fileUrl file URL to read from
+   * @param {number} size expected file size
+   * @param {string} size expected file SHA-256 as hex string
    * @returns {boolean}
    */
   async checkFileHash(fileUrl, size, hash) {
@@ -96,21 +93,6 @@ const Agent = {
     }
     const buffer = await resp.arrayBuffer();
     return SharedUtils.checkContentHash(buffer, size, hash);
-  },
-
-  async prepareShutdown() {
-    gShutdown = true;
-    // Ensure we can iterate and abort (which may delete items) by cloning
-    // the list.
-    let transactions = Array.from(gPendingTransactions);
-    for (let transaction of transactions) {
-      try {
-        transaction.abort();
-      } catch (ex) {
-        // We can hit this case if the transaction has finished but
-        // we haven't heard about it yet.
-      }
-    }
   },
 
   _test_only_import(bucket, collection, records, timestamp) {
@@ -135,17 +117,15 @@ self.onmessage = event => {
     });
 };
 
-let gPendingTransactions = new Set();
-
 /**
  * Import the records into the Remote Settings Chrome IndexedDB.
  *
  * Note: This duplicates some logics from `kinto-offline-client.sys.mjs`.
  *
- * @param {String} bucket
- * @param {String} collection
- * @param {Array<Object>} records
- * @param {Number} timestamp
+ * @param {string} bucket
+ * @param {string} collection
+ * @param {Array<object>} records
+ * @param {number} timestamp
  */
 async function importDumpIDB(bucket, collection, records, timestamp) {
   // Open the DB. It will exist since if we are running this, it means
@@ -154,10 +134,6 @@ async function importDumpIDB(bucket, collection, records, timestamp) {
 
   // try...finally to ensure we always close the db.
   try {
-    if (gShutdown) {
-      throw new Error("Can't import when we've started shutting down.");
-    }
-
     // Each entry of the dump will be stored in the records store.
     // They are indexed by `_cid`.
     const cid = bucket + "/" + collection;
@@ -166,7 +142,7 @@ async function importDumpIDB(bucket, collection, records, timestamp) {
       item._cid = cid;
     });
     // Store the collection timestamp.
-    let { transaction, promise } = IDBHelpers.executeIDB(
+    const { promise } = IDBHelpers.executeIDB(
       db,
       [IDB_RECORDS_STORE, IDB_TIMESTAMPS_STORE],
       "readwrite",
@@ -186,8 +162,6 @@ async function importDumpIDB(bucket, collection, records, timestamp) {
         );
       }
     );
-    gPendingTransactions.add(transaction);
-    promise = promise.finally(() => gPendingTransactions.delete(transaction));
     await promise;
   } finally {
     // Close now that we're done.

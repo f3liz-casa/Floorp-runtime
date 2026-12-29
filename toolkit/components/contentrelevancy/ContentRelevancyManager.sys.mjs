@@ -8,7 +8,7 @@ const lazy = {};
 
 ChromeUtils.defineESModuleGetters(lazy, {
   getFrecentRecentCombinedUrls:
-    "resource://gre/modules/contentrelevancy/private/InputUtils.sys.mjs",
+    "moz-src:///toolkit/components/contentrelevancy/private/InputUtils.sys.mjs",
   AsyncShutdown: "resource://gre/modules/AsyncShutdown.sys.mjs",
   NimbusFeatures: "resource://nimbus/ExperimentAPI.sys.mjs",
   Interest:
@@ -27,7 +27,7 @@ XPCOMUtils.defineLazyServiceGetter(
   lazy,
   "timerManager",
   "@mozilla.org/updates/timer-manager;1",
-  "nsIUpdateTimerManager"
+  Ci.nsIUpdateTimerManager
 );
 
 // Constants used by `nsIUpdateTimerManager` for a cross-session timer.
@@ -58,7 +58,7 @@ const NIMBUS_VARIABLE_INGEST_ENABLED = "ingestEnabled";
 function setupLogging() {
   ChromeUtils.defineLazyGetter(lazy, "log", () => {
     return console.createInstance({
-      prefix: "ContentRelevancyManager",
+      logModule: "ContentRelevancyManager",
       maxLogLevel: Services.prefs.getBoolPref(PREF_LOG_ENABLED, false)
         ? "Debug"
         : "Error",
@@ -106,12 +106,20 @@ class RelevancyManager {
     lazy.NimbusFeatures.contentRelevancy.onUpdate(this._nimbusUpdateCallback);
     this.#initialized = true;
 
-    // Interrupt sooner prior to the `profile-before-change` phase to allow
-    // all the in-progress IOs to exit.
-    lazy.AsyncShutdown.profileChangeTeardown.addBlocker(
-      "ContentRelevancyManager: Interrupt IO operations on relevancy store",
-      () => this.uninit()
-    );
+    if (lazy.AsyncShutdown.profileChangeTeardown.isClosed) {
+      // Corner case, where we're already in the shutdown phase while being constructed.  In this
+      // case, uninitialize immediately to deregister callback handlers
+      // (https://bugzilla.mozilla.org/show_bug.cgi?id=1990569#c11)
+      this.uninit();
+    } else {
+      // If we're not in the above corner case, then register a shutdown blocker to uninitialize.
+      // Interrupt sooner prior to the `profile-before-change` phase to allow
+      // all the in-progress IOs to exit.
+      lazy.AsyncShutdown.profileChangeTeardown.addBlocker(
+        "ContentRelevancyManager: Interrupt IO operations on relevancy store",
+        () => this.uninit()
+      );
+    }
   }
 
   uninit() {
@@ -554,7 +562,7 @@ export var ContentRelevancyManager = new RelevancyManager();
  *  - Enable the `toolkit.contentRelevancy.log` pref
  *  - Enable the `devtools.chrome.enabled` pref if it wasn't already
  *  - Open the browser console and enter:
- *    `ChromeUtils.importESModule("resource://gre/modules/ContentRelevancyManager.sys.mjs").classifyOnce()`
+ *    `ChromeUtils.importESModule("moz-src:///toolkit/components/contentrelevancy/ContentRelevancyManager.sys.mjs").classifyOnce()`
  */
 export function classifyOnce() {
   ContentRelevancyManager._test_doClassification();

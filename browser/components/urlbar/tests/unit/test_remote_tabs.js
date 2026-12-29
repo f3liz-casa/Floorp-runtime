@@ -1,10 +1,10 @@
-/* -*- indent-tabs-mode: nil; js-indent-level: 2 -*-
- * vim:set ts=2 sw=2 sts=2 et:
- */
 "use strict";
 
 const { Weave } = ChromeUtils.importESModule(
   "resource://services-sync/main.sys.mjs"
+);
+const { WeaveService } = ChromeUtils.importESModule(
+  "moz-src:///services/sync/Weave.sys.mjs"
 );
 
 // A mock "Tabs" engine which autocomplete will use instead of the real
@@ -15,6 +15,7 @@ function MockTabsEngine() {
 
 MockTabsEngine.prototype = {
   name: "tabs",
+  enabled: true,
 
   startTracking() {},
   getAllClients() {
@@ -52,11 +53,8 @@ add_setup(async function () {
   // Tell Sync about the mocks.
   Weave.Service.engineManager.register(MockTabsEngine);
 
-  // Tell the Sync XPCOM service it is initialized.
-  let weaveXPCService = Cc["@mozilla.org/weave/service;1"].getService(
-    Ci.nsISupports
-  ).wrappedJSObject;
-  weaveXPCService.ready = true;
+  // Tell the Sync service it is initialized.
+  WeaveService.ready = true;
 
   registerCleanupFunction(async () => {
     Services.prefs.clearUserPref("services.sync.username");
@@ -131,7 +129,7 @@ add_task(async function test_maximal() {
         uri: "http://example.com/",
         device: "My Phone",
         title: "An Example",
-        iconUri: "cached-favicon:http://favicon/",
+        iconUri: "page-icon:http://example.com/",
       }),
     ],
   });
@@ -231,6 +229,60 @@ add_task(async function test_matches_title() {
         title: "An Example",
       }),
     ],
+  });
+});
+
+add_task(async function test_matches_each_token() {
+  configureEngine([
+    {
+      id: "mobile",
+      tabs: [
+        {
+          urlHistory: ["https://xkcd.com/3166/"],
+          title: "xkcd: Big and little spoons",
+        },
+      ],
+    },
+  ]);
+
+  async function checkQuery(query, shouldMatch, properties = {}) {
+    info(`Searching for "${query}"`);
+    let context = createContext(query, {
+      isPrivate: false,
+      providers: ["UrlbarProviderRemoteTabs"],
+      ...properties,
+    });
+    await check_results({
+      context,
+      matches: shouldMatch
+        ? [
+            makeRemoteTabResult(context, {
+              uri: "https://xkcd.com/3166/",
+              device: "My Phone",
+              title: "xkcd: Big and little spoons",
+            }),
+          ]
+        : [],
+    });
+  }
+
+  let { OPENPAGE } = UrlbarShared.RESTRICT_TOKENS;
+  for (let query of [
+    "big spoon",
+    "little big",
+    "xkcd spoons",
+    "3166 big",
+    "XKCD BIG",
+    `${OPENPAGE} big spoon`,
+    `big spoon ${OPENPAGE}`,
+  ]) {
+    await checkQuery(query, true);
+  }
+  await checkQuery("big forks", false);
+
+  await checkQuery("big spoon", true, {
+    searchMode: { source: UrlbarShared.RESULT_SOURCE.TABS },
+    sources: [UrlbarShared.RESULT_SOURCE.TABS],
   });
 });
 
@@ -580,7 +632,7 @@ add_task(async function test_restrictionCharacter() {
   await addOpenPages(uri, 1);
 
   // We expect the open tab to flex to the bottom.
-  let query = UrlbarTokenizer.RESTRICT.OPENPAGE;
+  let query = UrlbarShared.RESTRICT_TOKENS.OPENPAGE;
   let context = createContext(query, { isPrivate: false });
   await check_results({
     context,
@@ -646,7 +698,7 @@ add_task(async function test_duplicate_remote_tabs() {
   ]);
 
   // We expect the duplicate tabs to be deduped.
-  let query = UrlbarTokenizer.RESTRICT.OPENPAGE;
+  let query = UrlbarShared.RESTRICT_TOKENS.OPENPAGE;
   let context = createContext(query, { isPrivate: false });
   await check_results({
     context,

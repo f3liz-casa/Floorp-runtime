@@ -14,7 +14,7 @@
      *
      * @param insertElementFn Called with the "notification-stack" element as an
      *        argument when the first notification has to be displayed.
-     * @param {Number} securityDelayMS - Delay in milliseconds until buttons are enabled to
+     * @param {number} securityDelayMS - Delay in milliseconds until buttons are enabled to
      * protect against click- and tapjacking.
      */
     constructor(insertElementFn, securityDelayMS = 0) {
@@ -111,12 +111,14 @@
      *          "l10n-id"
      *            Localization id for the <button>, to be used instead of
      *            specifying a separate label and access key.
+     *          "l10n-args"
+     *            Optional localization arguments for "l10n-id".
      *          callback:
      *            When the button is used, this is called with the arguments:
      *             1. The <notification-message> element.
      *             2. This button object definition.
-     *             3. The <button> element.
-     *             4. The "command" event.
+     *             3. The <moz-button> element.
+     *             4. The "click" event.
      *            If the callback returns false, the notification is closed.
      *          link:
      *             A url to open when the button is clicked. The button is
@@ -132,15 +134,12 @@
      *            button is pressed. If not specified, then 'action' is used for
      *            a press on any button. Specify this only if you want to distinguish
      *            which button has been pressed in telemetry data.
-     *          is:
-     *            Defines a Custom Element name to use as the "is" value on
-     *            button creation.
      *        }
      *    aDisableClickJackingDelay
      *        Optional boolean arg to disable clickjacking protections. By
      *        default the security delay is enabled.
      *
-     * @returns {Promise<Object>} The <notification-message> element that is shown.
+     * @returns {Promise<object>} The <notification-message> element that is shown.
      */
     async appendNotification(
       aType,
@@ -273,6 +272,12 @@
       // Ensure the DOM has been created for the Lit-based notification-message
       // element so that we add the .animated class + it animates as expected.
       await newitem.updateComplete;
+
+      if (aNotification.label?.["l10n-id"] && newitem.shadowRoot) {
+        await document.l10n.translateFragment(newitem.shadowRoot);
+        newitem.setAlertRole();
+      }
+
       this._showNotification(newitem, true);
 
       // Fire event for accessibility APIs
@@ -505,6 +510,7 @@
           if (
             e.type === "click" &&
             (e.target.localName === "button" ||
+              e.target.localName === "moz-button" ||
               e.target.classList.contains("text-link") ||
               e.target.classList.contains("notification-link"))
           ) {
@@ -516,7 +522,14 @@
           }
         }
 
-        if (e.type == "click" && e.target.localName != "label") {
+        if (
+          e.type == "click" &&
+          !["label", "moz-button"].includes(e.target.localName)
+        ) {
+          return;
+        }
+
+        if (e.type == "command" && e.target.localName == "moz-button") {
           return;
         }
 
@@ -559,8 +572,8 @@
           this.messageL10nArgs = value["l10n-args"];
         } else {
           this.message = value;
+          this.setAlertRole();
         }
-        this.setAlertRole();
       }
 
       setButtons(buttons) {
@@ -583,23 +596,24 @@
             buttonElem.setAttribute("href", link);
             buttonElem.classList.add("notification-link", "text-link");
           } else {
-            buttonElem = document.createXULElement(
-              "button",
-              button.is ? { is: button.is } : {}
+            buttonElem = document.createElementNS(
+              "http://www.w3.org/1999/xhtml",
+              "moz-button"
             );
-            buttonElem.classList.add(
-              "notification-button",
-              "small-button",
-              "footer-button"
-            );
+            buttonElem.classList.add("notification-button");
+            buttonElem.size = "small";
 
             if (button.primary) {
-              buttonElem.classList.add("primary");
+              buttonElem.type = "primary";
             }
           }
 
           if (localeId) {
-            document.l10n.setAttributes(buttonElem, localeId);
+            document.l10n.setAttributes(
+              buttonElem,
+              localeId,
+              button["l10n-args"]
+            );
           } else {
             buttonElem.setAttribute(link ? "value" : "label", button.label);
             if (typeof button.accessKey == "string") {
@@ -632,7 +646,7 @@
        * restarts on window focus or if the user attempts to click during the
        * disabled period.
        *
-       * @param {Number} securityDelayMS - ClickJacking delay to apply
+       * @param {number} securityDelayMS - ClickJacking delay to apply
        * (milliseconds).
        */
       _initClickJackingProtection(securityDelayMS) {

@@ -1,5 +1,3 @@
-# -*- Mode: python; indent-tabs-mode: nil; tab-width: 40 -*-
-# vim: set filetype=python:
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
@@ -10,6 +8,7 @@ with Files("**"):
 XPIDL_SOURCES += [
     "nsIBounceTrackingMapEntry.idl",
     "nsIBounceTrackingProtection.idl",
+    "nsIBounceTrackingRecord.idl",
     "nsIBTPRemoteExceptionList.idl",
 ]
 
@@ -20,7 +19,7 @@ XPCOM_MANIFESTS += [
     "components.conf",
 ]
 
-EXTRA_JS_MODULES += [
+MOZ_SRC_FILES += [
     "BTPRemoteExceptionList.sys.mjs",
 ]
 
@@ -30,11 +29,11 @@ EXPORTS.mozilla += [
     "BounceTrackingProtection.h",
     "BounceTrackingProtectionStorage.h",
     "BounceTrackingRecord.h",
+    "BounceTrackingSite.h",
     "BounceTrackingState.h",
     "BounceTrackingStateGlobal.h",
-    "BounceTrackingStorageObserver.h",
     "ClearDataCallback.h",
-    "PromiseNativeWrapper.h",
+    "ProfileAfterChangeGate.h",
 ]
 
 UNIFIED_SOURCES += [
@@ -43,11 +42,11 @@ UNIFIED_SOURCES += [
     "BounceTrackingProtection.cpp",
     "BounceTrackingProtectionStorage.cpp",
     "BounceTrackingRecord.cpp",
+    "BounceTrackingSite.cpp",
     "BounceTrackingState.cpp",
     "BounceTrackingStateGlobal.cpp",
-    "BounceTrackingStorageObserver.cpp",
     "ClearDataCallback.cpp",
-    "PromiseNativeWrapper.cpp",
+    "ProfileAfterChangeGate.cpp",
 ]
 
 include("/ipc/chromium/chromium-config.mozbuild")
@@ -65,3 +64,5 @@ BROWSER_CHROME_MANIFESTS += [
 XPCSHELL_TESTS_MANIFESTS += ["test/xpcshell/xpcshell.toml"]
 
 MARIONETTE_MANIFESTS += ["test/marionette/manifest.toml"]
+
+TEST_DIRS += ["test/gtest"]

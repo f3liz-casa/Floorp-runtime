@@ -1,10 +1,9 @@
-/* -*- Mode: C++; tab-width: 2; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 /*
- * Retrieves and displays icons in native menu items on Mac OS X.
+ * Retrieves and displays icons in native menu items on macOS.
  */
 
 #ifndef nsMenuItemIconX_h_
@@ -12,8 +11,8 @@
 
 #import <Cocoa/Cocoa.h>
 
-#include "mozilla/widget/IconLoader.h"
 #include "mozilla/WeakPtr.h"
+#include "mozilla/widget/IconLoader.h"
 
 class nsIconLoaderService;
 class nsIURI;
@@ -43,7 +42,11 @@ class nsMenuItemIconX final : public mozilla::widget::IconLoader::Listener {
   // GetIconImage() will return nil. If it does have an icon, GetIconImage()
   // will return a transparent placeholder icon during the load and the actual
   // icon when the load is completed.
+  // While macOS opens menus without showing them, the load is deferred instead
+  // and HasDeferredLoad() returns true until SetupIcon is called again.
   void SetupIcon(nsIContent* aContent);
+
+  bool HasDeferredLoad() const { return mHasDeferredLoad; }
 
   // Implements this method for mozilla::widget::IconLoader::Listener.
   // Called once the icon load is complete.
@@ -62,6 +65,7 @@ class nsMenuItemIconX final : public mozilla::widget::IconLoader::Listener {
   mozilla::WeakPtr<nsPresContext> mPresContext;
   NSImage* mIconImage = nil;  // [strong]
   RefPtr<mozilla::widget::IconLoader> mIconLoader;
+  bool mHasDeferredLoad = false;
 };
 
 #endif  // nsMenuItemIconX_h_

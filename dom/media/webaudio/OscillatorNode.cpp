@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 2; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim:set ts=2 sw=2 sts=2 et cindent: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -389,7 +387,10 @@ OscillatorNode::OscillatorNode(AudioContext* aContext)
     : AudioScheduledSourceNode(aContext, 2, ChannelCountMode::Max,
                                ChannelInterpretation::Speakers),
       mType(OscillatorType::Sine),
-      mStartCalled(false) {
+      mStartCalled(false),
+      mWatchManager(this, AbstractThread::MainThread()),
+      mTrackEnded(AbstractThread::MainThread(), false,
+                  "OscillatorNode::mTrackEnded") {
   mFrequency = CreateAudioParam(
       OscillatorNodeEngine::FREQUENCY, u"frequency"_ns, 440.0f,
       -(aContext->SampleRate() / 2), aContext->SampleRate() / 2);
@@ -400,7 +401,8 @@ OscillatorNode::OscillatorNode(AudioContext* aContext)
                                   AudioNodeTrack::NEED_MAIN_THREAD_ENDED,
                                   aContext->Graph());
   engine->SetSourceTrack(mTrack);
-  mTrack->AddMainThreadListener(this);
+  mTrackEnded.Connect(&mTrack->CanonicalEnded());
+  mWatchManager.Watch(mTrackEnded, &OscillatorNode::OnTrackEnded);
 }
 
 /* static */
@@ -451,9 +453,8 @@ JSObject* OscillatorNode::WrapObject(JSContext* aCx,
 }
 
 void OscillatorNode::DestroyMediaTrack() {
-  if (mTrack) {
-    mTrack->RemoveMainThreadListener(this);
-  }
+  mWatchManager.Shutdown();
+  mTrackEnded.DisconnectIfConnected();
   AudioNode::DestroyMediaTrack();
 }
 
@@ -481,6 +482,9 @@ void OscillatorNode::SendPeriodicWaveToTrack() {
 }
 
 void OscillatorNode::Start(double aWhen, ErrorResult& aRv) {
+  WEB_AUDIO_API_LOG("{:f}: {} {} Start({:f})", Context()->CurrentTime(),
+                    NodeType(), Id(), aWhen);
+
   if (!WebAudioUtils::IsTimeValid(aWhen)) {
     aRv.ThrowRangeError<MSG_VALUE_OUT_OF_RANGE>("start time");
     return;
@@ -505,6 +509,9 @@ void OscillatorNode::Start(double aWhen, ErrorResult& aRv) {
 }
 
 void OscillatorNode::Stop(double aWhen, ErrorResult& aRv) {
+  WEB_AUDIO_API_LOG("{:f}: {} {} Stop({:f})", Context()->CurrentTime(),
+                    NodeType(), Id(), aWhen);
+
   if (!WebAudioUtils::IsTimeValid(aWhen)) {
     aRv.ThrowRangeError<MSG_VALUE_OUT_OF_RANGE>("stop time");
     return;
@@ -525,8 +532,8 @@ void OscillatorNode::Stop(double aWhen, ErrorResult& aRv) {
                                 std::max(0.0, aWhen));
 }
 
-void OscillatorNode::NotifyMainThreadTrackEnded() {
-  MOZ_ASSERT(mTrack->IsEnded());
+void OscillatorNode::OnTrackEnded() {
+  MOZ_ASSERT(mTrackEnded);
 
   class EndedEventDispatcher final : public Runnable {
    public:

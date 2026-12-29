@@ -10,7 +10,7 @@
 #include "BounceTrackingRecord.h"
 #include "BounceTrackingMapEntry.h"
 #include "ClearDataCallback.h"
-#include "PromiseNativeWrapper.h"
+#include "ProfileAfterChangeGate.h"
 
 #include "BounceTrackingStateGlobal.h"
 #include "ErrorList.h"
@@ -18,10 +18,14 @@
 #include "mozilla/ClearOnShutdown.h"
 #include "mozilla/Logging.h"
 #include "mozilla/Maybe.h"
+#include "mozilla/Try.h"
 #include "mozilla/Services.h"
 #include "mozilla/StaticPrefs_privacy.h"
-#include "mozilla/dom/Promise.h"
+#include "mozilla/dom/Promise-inl.h"
+#include "mozilla/dom/PromiseNativeHandler.h"
+#include "nsComponentManagerUtils.h"
 #include "nsDebug.h"
+#include "nsGlobalWindowInner.h"
 #include "nsHashPropertyBag.h"
 #include "nsIClearDataService.h"
 #include "nsIObserverService.h"
@@ -65,6 +69,13 @@ already_AddRefed<BounceTrackingProtection>
 BounceTrackingProtection::GetSingleton() {
   MOZ_ASSERT(XRE_IsParentProcess());
 
+  nsresult rv = EnsurePastProfileAfterChange();
+  if (NS_FAILED(rv)) {
+    // We haven't reached "profile-after-change" yet, so we can't initialize
+    // BounceTrackingProtection. Return nullptr.
+    return nullptr;
+  }
+
   // Init previously failed, don't try again.
   if (sInitFailed) {
     return nullptr;
@@ -84,7 +95,7 @@ BounceTrackingProtection::GetSingleton() {
     RunOnShutdown([] {
       if (sBounceTrackingProtection &&
           sBounceTrackingProtection->mRemoteExceptionList) {
-        Unused << sBounceTrackingProtection->mRemoteExceptionList->Shutdown();
+        (void)sBounceTrackingProtection->mRemoteExceptionList->Shutdown();
       }
       sBounceTrackingProtection = nullptr;
     });
@@ -92,6 +103,7 @@ BounceTrackingProtection::GetSingleton() {
     nsresult rv = sBounceTrackingProtection->Init();
     if (NS_WARN_IF(NS_FAILED(rv))) {
       sInitFailed = true;
+      sBounceTrackingProtection = nullptr;
       return nullptr;
     }
   }
@@ -115,25 +127,25 @@ nsresult BounceTrackingProtection::Init() {
   MOZ_ASSERT(StaticPrefs::privacy_bounceTrackingProtection_mode() !=
                  nsIBounceTrackingProtection::MODE_DISABLED,
              "Mode pref must have an enabled state for init to be called.");
-  MOZ_LOG(
+  MOZ_LOG_FMT(
       gBounceTrackingProtectionLog, LogLevel::Info,
-      ("Init BounceTrackingProtection. Config: mode: %d, "
-       "bounceTrackingActivationLifetimeSec: %d, bounceTrackingGracePeriodSec: "
-       "%d, bounceTrackingPurgeTimerPeriodSec: %d, "
-       "clientBounceDetectionTimerPeriodMS: %d, requireStatefulBounces: %d, "
-       "HasMigratedUserActivationData: %d",
-       StaticPrefs::privacy_bounceTrackingProtection_mode(),
-       StaticPrefs::
-           privacy_bounceTrackingProtection_bounceTrackingActivationLifetimeSec(),
-       StaticPrefs::
-           privacy_bounceTrackingProtection_bounceTrackingGracePeriodSec(),
-       StaticPrefs::
-           privacy_bounceTrackingProtection_bounceTrackingPurgeTimerPeriodSec(),
-       StaticPrefs::
-           privacy_bounceTrackingProtection_clientBounceDetectionTimerPeriodMS(),
-       StaticPrefs::privacy_bounceTrackingProtection_requireStatefulBounces(),
-       StaticPrefs::
-           privacy_bounceTrackingProtection_hasMigratedUserActivationData()));
+      "Init BounceTrackingProtection. Config: mode: {}, "
+      "bounceTrackingActivationLifetimeSec: {}, bounceTrackingGracePeriodSec: "
+      "{}, bounceTrackingPurgeTimerPeriodSec: {}, "
+      "clientBounceDetectionTimerPeriodMS: {}, "
+      "HasMigratedUserActivationData: {}",
+      static_cast<nsIBounceTrackingProtection::Modes>(
+          StaticPrefs::privacy_bounceTrackingProtection_mode()),
+      StaticPrefs::
+          privacy_bounceTrackingProtection_bounceTrackingActivationLifetimeSec(),
+      StaticPrefs::
+          privacy_bounceTrackingProtection_bounceTrackingGracePeriodSec(),
+      StaticPrefs::
+          privacy_bounceTrackingProtection_bounceTrackingPurgeTimerPeriodSec(),
+      StaticPrefs::
+          privacy_bounceTrackingProtection_clientBounceDetectionTimerPeriodMS(),
+      StaticPrefs::
+          privacy_bounceTrackingProtection_hasMigratedUserActivationData());
 
   mStorage = new BounceTrackingProtectionStorage();
 
@@ -142,8 +154,8 @@ nsresult BounceTrackingProtection::Init() {
 
   rv = MaybeMigrateUserInteractionPermissions();
   if (NS_WARN_IF(NS_FAILED(rv))) {
-    MOZ_LOG(gBounceTrackingProtectionLog, LogLevel::Error,
-            ("user activation permission migration failed"));
+    MOZ_LOG_FMT(gBounceTrackingProtectionLog, LogLevel::Error,
+                "user activation permission migration failed");
   }
 
   // Register feature pref listener which dynamically enables or disables the
@@ -181,9 +193,9 @@ nsresult BounceTrackingProtection::UpdateBounceTrackingPurgeTimer(
     return NS_OK;
   }
 
-  MOZ_LOG(gBounceTrackingProtectionLog, LogLevel::Debug,
-          ("Scheduling mBounceTrackingPurgeTimer. Interval: %d seconds.",
-           purgeTimerPeriod));
+  MOZ_LOG_FMT(gBounceTrackingProtectionLog, LogLevel::Debug,
+              "Scheduling mBounceTrackingPurgeTimer. Interval: {} seconds.",
+              purgeTimerPeriod);
 
   return NS_NewTimerWithCallback(
       getter_AddRefs(mBounceTrackingPurgeTimer),
@@ -194,14 +206,14 @@ nsresult BounceTrackingProtection::UpdateBounceTrackingPurgeTimer(
         sBounceTrackingProtection->PurgeBounceTrackers()->Then(
             GetMainThreadSerialEventTarget(), __func__,
             [] {
-              MOZ_LOG(gBounceTrackingProtectionLog, LogLevel::Debug,
-                      ("%s: PurgeBounceTrackers finished after timer call.",
-                       __FUNCTION__));
+              MOZ_LOG_FMT(gBounceTrackingProtectionLog, LogLevel::Debug,
+                          "{}: PurgeBounceTrackers finished after timer call.",
+                          __FUNCTION__);
             },
             [] { NS_WARNING("RunPurgeBounceTrackers failed"); });
       },
       purgeTimerPeriod * PR_MSEC_PER_SEC, nsITimer::TYPE_REPEATING_SLACK,
-      "mBounceTrackingPurgeTimer");
+      "mBounceTrackingPurgeTimer"_ns);
 }
 
 // static
@@ -222,8 +234,8 @@ nsresult BounceTrackingProtection::OnModeChange(bool aIsStartup) {
   nsIBounceTrackingProtection::Modes mode =
       static_cast<nsIBounceTrackingProtection::Modes>(modeInt);
 
-  MOZ_LOG(gBounceTrackingProtectionLog, LogLevel::Debug,
-          ("%s: mode: %d.", __FUNCTION__, mode));
+  MOZ_LOG_FMT(gBounceTrackingProtectionLog, LogLevel::Debug, "{}: mode: {}.",
+              __FUNCTION__, mode);
   if (sInitFailed) {
     return NS_ERROR_FAILURE;
   }
@@ -246,13 +258,9 @@ nsresult BounceTrackingProtection::OnModeChange(bool aIsStartup) {
       mode == nsIBounceTrackingProtection::MODE_ENABLED_STANDBY) {
     // No further cleanup needed if we're just starting up.
     if (aIsStartup) {
-      MOZ_ASSERT(!mStorageObserver);
       MOZ_ASSERT(!mBounceTrackingPurgeTimer);
       return result;
     }
-
-    // Destroy storage observer to stop receiving storage notifications.
-    mStorageObserver = nullptr;
 
     // Stop regular purging.
     nsresult rv = UpdateBounceTrackingPurgeTimer(false);
@@ -270,13 +278,8 @@ nsresult BounceTrackingProtection::OnModeChange(bool aIsStartup) {
   MOZ_ASSERT(mode == nsIBounceTrackingProtection::MODE_ENABLED ||
              mode == nsIBounceTrackingProtection::MODE_ENABLED_DRY_RUN);
 
-  // Create and init storage observer.
-  mStorageObserver = new BounceTrackingStorageObserver();
-  nsresult rv = mStorageObserver->Init();
-  NS_ENSURE_SUCCESS(rv, rv);
-
   // Schedule regular purging.
-  rv = UpdateBounceTrackingPurgeTimer(true);
+  nsresult rv = UpdateBounceTrackingPurgeTimer(true);
   NS_ENSURE_SUCCESS(rv, rv);
 
   return result;
@@ -286,95 +289,116 @@ nsresult BounceTrackingProtection::RecordStatefulBounces(
     BounceTrackingState* aBounceTrackingState) {
   NS_ENSURE_ARG_POINTER(aBounceTrackingState);
 
-  MOZ_LOG(gBounceTrackingProtectionLog, LogLevel::Debug,
-          ("%s: aBounceTrackingState: %s", __FUNCTION__,
-           aBounceTrackingState->Describe().get()));
+  MOZ_LOG_FMT(gBounceTrackingProtectionLog, LogLevel::Debug,
+              "{}: aBounceTrackingState: {}", __FUNCTION__,
+              *aBounceTrackingState);
+
+  aBounceTrackingState->DropRetargetedLoadBounces();
 
   // Assert: navigable’s bounce tracking record is not null.
-  const Maybe<BounceTrackingRecord>& record =
+  BounceTrackingRecord* record =
       aBounceTrackingState->GetBounceTrackingRecord();
-  NS_ENSURE_TRUE(record, NS_ERROR_FAILURE);
+  if (!record) {
+    MOZ_LOG_FMT(gBounceTrackingProtectionLog, LogLevel::Debug,
+                "GetBounceTrackingRecord returned nothing");
+    return NS_ERROR_FAILURE;
+  }
 
-  // Get the bounce tracker map and the user activation map.
-  RefPtr<BounceTrackingStateGlobal> globalState =
-      mStorage->GetOrCreateStateGlobal(aBounceTrackingState);
-  MOZ_ASSERT(globalState);
+  // The storage partition the tab's own bounces are written into is keyed by
+  // the BounceTrackingState's cached OriginAttributes. Assert it still matches
+  // the tab's current top BrowsingContext, so that if a tab's userContextId
+  // were ever to change during its lifetime we don't file bounces under a
+  // container the tab no longer lives in. A load switching container is
+  // retargeted into a new tab instead. The BrowsingContext may be gone when
+  // recording on tab close during shutdown; in that case there is nothing to
+  // compare against and we skip the check. See Bug 2054941.
+#ifdef DEBUG
+  if (RefPtr<dom::BrowsingContext> bc =
+          aBounceTrackingState->CurrentBrowsingContext()) {
+    MOZ_ASSERT(bc->OriginAttributesRef().EqualsIgnoringFPD(
+                   aBounceTrackingState->OriginAttributesRef()),
+               "BTP: recording bounces under a container that no longer "
+               "matches the tab's BrowsingContext (Bug 2054941).");
+  }
+#endif
 
   nsTArray<nsCString> classifiedHosts;
+  RefPtr<BounceTrackingStateGlobal> globalState;
 
-  // For each host in navigable’s bounce tracking record's bounce set:
-  for (const nsACString& host : record->GetBounceHosts()) {
-    // Skip "null" entries, they are only used for logging purposes.
-    if (host.EqualsLiteral("null")) {
+  // Each bounce is classified in the storage partition it ran in, which can
+  // differ from the tab's if the load was retargeted into another container.
+  // For each site in navigable’s bounce tracking record's bounce set:
+  for (const BounceTrackingSite& site : record->BounceSites()) {
+    // Skip null sites, they are only used for logging purposes.
+    if (site.IsNull()) {
       continue;
     }
 
-    // If host equals navigable’s bounce tracking record's initial host,
+    // If site equals navigable’s bounce tracking record's initial site,
     // continue.
-    if (host == record->GetInitialHost()) {
-      MOZ_LOG(gBounceTrackingProtectionLog, LogLevel::Debug,
-              ("%s: Skip host == initialHost: %s", __FUNCTION__,
-               PromiseFlatCString(host).get()));
+    if (site == record->InitialSite()) {
+      MOZ_LOG_FMT(gBounceTrackingProtectionLog, LogLevel::Debug,
+                  "{}: Skip site == initialSite: {}", __FUNCTION__, site);
       continue;
     }
-    // If host equals navigable’s bounce tracking record's final host, continue.
-    if (host == record->GetFinalHost()) {
-      MOZ_LOG(gBounceTrackingProtectionLog, LogLevel::Debug,
-              ("%s: Skip host == finalHost: %s", __FUNCTION__,
-               PromiseFlatCString(host).get()));
-      continue;
-    }
-
-    // If user activation map contains host, continue.
-    if (globalState->HasUserActivation(host)) {
-      MOZ_LOG(gBounceTrackingProtectionLog, LogLevel::Debug,
-              ("%s: Skip host with recent user activation: %s", __FUNCTION__,
-               PromiseFlatCString(host).get()));
+    // If site equals navigable’s bounce tracking record's final site,
+    // continue.
+    if (site == record->FinalSite()) {
+      MOZ_LOG_FMT(gBounceTrackingProtectionLog, LogLevel::Debug,
+                  "{}: Skip site == finalSite: {}", __FUNCTION__, site);
       continue;
     }
 
-    // If stateful bounce tracking map contains host, continue.
-    if (globalState->HasBounceTracker(host)) {
-      MOZ_LOG(gBounceTrackingProtectionLog, LogLevel::Debug,
-              ("%s: Skip already existing host: %s", __FUNCTION__,
-               PromiseFlatCString(host).get()));
+    // The bounce tracker map and the user activation map of the site's
+    // partition. Created only for sites left to check, so null sites don't
+    // create a state global. Consecutive sites usually share a partition.
+    if (!globalState ||
+        globalState->OriginAttributesRef() != site.OriginAttributesRef()) {
+      globalState =
+          mStorage->GetOrCreateStateGlobal(site.OriginAttributesRef());
+      MOZ_ASSERT(globalState);
+    }
+
+    // If user activation map contains site, continue.
+    if (globalState->HasUserActivation(site)) {
+      MOZ_LOG_FMT(gBounceTrackingProtectionLog, LogLevel::Debug,
+                  "{}: Skip site with recent user activation: {}", __FUNCTION__,
+                  site);
       continue;
     }
 
-    // If navigable’s bounce tracking record's storage access set does not
-    // contain host, continue.
-    if (StaticPrefs::
-            privacy_bounceTrackingProtection_requireStatefulBounces() &&
-        !record->GetStorageAccessHosts().Contains(host)) {
-      MOZ_LOG(gBounceTrackingProtectionLog, LogLevel::Debug,
-              ("%s: Skip host without storage access: %s", __FUNCTION__,
-               PromiseFlatCString(host).get()));
+    // If stateful bounce tracking map contains site, continue.
+    if (globalState->HasBounceTracker(site)) {
+      MOZ_LOG_FMT(gBounceTrackingProtectionLog, LogLevel::Debug,
+                  "{}: Skip already existing site: {}", __FUNCTION__, site);
       continue;
     }
 
-    // Set stateful bounce tracking map[host] to topDocument’s relevant settings
-    // object's current wall time.
+    // Set stateful bounce tracking map[site] to topDocument’s relevant
+    // settings object’s current wall time.
     PRTime now = PR_Now();
-    MOZ_ASSERT(!globalState->HasBounceTracker(host));
-    nsresult rv = globalState->RecordBounceTracker(host, now);
+    MOZ_ASSERT(!globalState->HasBounceTracker(site));
+    nsresult rv = globalState->RecordBounceTracker(site, now, false, record);
     if (NS_WARN_IF(NS_FAILED(rv))) {
       continue;
     }
 
-    classifiedHosts.AppendElement(host);
+    // A site can be classified in more than one container.
+    if (!classifiedHosts.Contains(site.SiteHost())) {
+      classifiedHosts.AppendElement(site.SiteHost());
+    }
 
-    MOZ_LOG(gBounceTrackingProtectionLog, LogLevel::Info,
-            ("%s: Added bounce tracker candidate. siteHost: %s, "
-             "aBounceTrackingState: %s",
-             __FUNCTION__, PromiseFlatCString(host).get(),
-             aBounceTrackingState->Describe().get()));
+    MOZ_LOG_FMT(gBounceTrackingProtectionLog, LogLevel::Info,
+                "{}: Added bounce tracker candidate. site: {}, "
+                "aBounceTrackingState: {}",
+                __FUNCTION__, site, *aBounceTrackingState);
   }
 
   // Set navigable’s bounce tracking record to null.
   aBounceTrackingState->ResetBounceTrackingRecord();
-  MOZ_LOG(gBounceTrackingProtectionLog, LogLevel::Debug,
-          ("%s: Done, reset aBounceTrackingState: %s", __FUNCTION__,
-           aBounceTrackingState->Describe().get()));
+  MOZ_LOG_FMT(gBounceTrackingProtectionLog, LogLevel::Debug,
+              "{}: Done, reset aBounceTrackingState: {}", __FUNCTION__,
+              *aBounceTrackingState);
 
   // Log a message to the web console for each classified host.
   nsresult rv = LogBounceTrackersClassifiedToWebConsole(aBounceTrackingState,
@@ -392,6 +416,13 @@ nsresult BounceTrackingProtection::RecordStatefulBounces(
 
     nsresult rv = props->SetPropertyAsUint64(
         u"browserId"_ns, aBounceTrackingState->GetBrowserId());
+    NS_ENSURE_SUCCESS(rv, rv);
+
+    // Number of hosts classified as bounce trackers in this call. Tests use
+    // this to distinguish a finalization that classified trackers from one that
+    // finalized an empty or fully exempt record.
+    rv = props->SetPropertyAsUint32(u"bounceTrackerCandidateCount"_ns,
+                                    classifiedHosts.Length());
     NS_ENSURE_SUCCESS(rv, rv);
 
     rv = obsSvc->NotifyObservers(
@@ -416,30 +447,22 @@ nsresult BounceTrackingProtection::RecordUserActivation(
     return NS_OK;
   }
 
-  if (!BounceTrackingState::ShouldTrackPrincipal(aPrincipal)) {
+  BounceTrackingSite site =
+      MOZ_TRY(BounceTrackingSite::FromPrincipal(aPrincipal));
+  if (site.IsNull()) {
     return NS_OK;
   }
 
-  nsAutoCString siteHost;
-  nsresult rv = aPrincipal->GetBaseDomain(siteHost);
-  NS_ENSURE_SUCCESS(rv, rv);
-
-  if (MOZ_LOG_TEST(gBounceTrackingProtectionLog, LogLevel::Debug)) {
-    nsAutoCString oaStr;
-    aPrincipal->OriginAttributesRef().CreateSuffix(oaStr);
-
-    MOZ_LOG_FMT(gBounceTrackingProtectionLog, LogLevel::Debug,
-                "{}: originAttributes: {}, siteHost: {}", __FUNCTION__, oaStr,
-                siteHost.get());
-  }
+  MOZ_LOG_FMT(gBounceTrackingProtectionLog, LogLevel::Debug, "{}: site: {}",
+              __FUNCTION__, site);
 
   RefPtr<BounceTrackingStateGlobal> globalState =
       btp->mStorage->GetOrCreateStateGlobal(aPrincipal);
   MOZ_ASSERT(globalState);
 
   // aActivationTime defaults to current time if no value is provided.
-  rv = globalState->RecordUserActivation(siteHost,
-                                         aActivationTime.valueOr(PR_Now()));
+  nsresult rv = globalState->RecordUserActivation(
+      site, aActivationTime.valueOr(PR_Now()));
   NS_ENSURE_SUCCESS(rv, rv);
 
   if (aTopBrowsingContext) {
@@ -455,7 +478,7 @@ nsresult BounceTrackingProtection::RecordUserActivation(
     // If we don't have it, just return OK here.
     NS_ENSURE_TRUE(bounceTrackingState, NS_OK);
 
-    return bounceTrackingState->OnUserActivation(siteHost);
+    return bounceTrackingState->OnUserActivation(site);
   }
   return NS_OK;
 }
@@ -483,14 +506,12 @@ nsresult BounceTrackingProtection::RecordUserActivation(
 NS_IMETHODIMP
 BounceTrackingProtection::Observe(nsISupports* aSubject, const char* aTopic,
                                   const char16_t* aData) {
-  MOZ_LOG(gBounceTrackingProtectionLog, LogLevel::Debug,
-          ("%s: aTopic: %s", __FUNCTION__, aTopic));
+  MOZ_LOG_FMT(gBounceTrackingProtectionLog, LogLevel::Debug, "{}: aTopic: {}",
+              __FUNCTION__, aTopic);
 
   if (!strcmp(aTopic, "idle-daily")) {
-#ifndef MOZ_WIDGET_ANDROID  // OHTTP is not supported on Android.
     // Submit custom telemetry ping.
     glean_pings::BounceTrackingProtection.Submit();
-#endif  // #ifndef MOZ_WIDGET_ANDROID
   }
   return NS_OK;
 }
@@ -514,7 +535,7 @@ BounceTrackingProtection::TestGetBounceTrackerCandidateHosts(
   for (auto iter = globalState->BounceTrackersMapRef().ConstIter();
        !iter.Done(); iter.Next()) {
     RefPtr<nsIBounceTrackingMapEntry> candidate = new BounceTrackingMapEntry(
-        globalState->OriginAttributesRef(), iter.Key(), iter.Data());
+        globalState->SiteFor(iter.Key()), iter.Data().mBounceTime);
     aCandidates.AppendElement(candidate);
   }
 
@@ -540,7 +561,7 @@ BounceTrackingProtection::TestGetUserActivationHosts(
   for (auto iter = globalState->UserActivationMapRef().ConstIter();
        !iter.Done(); iter.Next()) {
     RefPtr<nsIBounceTrackingMapEntry> candidate = new BounceTrackingMapEntry(
-        globalState->OriginAttributesRef(), iter.Key(), iter.Data());
+        globalState->SiteFor(iter.Key()), iter.Data());
     aHosts.AppendElement(candidate);
   }
 
@@ -594,6 +615,12 @@ BounceTrackingProtection::ClearBySiteHostAndOriginAttributes(
     return NS_ERROR_INVALID_ARG;
   }
 
+  // Bounce tracking state is only kept for top level sites, which a partitioned
+  // principal never is.
+  if (!originAttributes.mPartitionKey.IsEmpty()) {
+    return NS_OK;
+  }
+
   // Reset per tab state for tabs matching the given OriginAttributes.
   BounceTrackingState::ResetAllForOriginAttributes(originAttributes);
 
@@ -605,6 +632,7 @@ BounceTrackingProtection::ClearBySiteHostAndOriginAttributesPattern(
     const nsACString& aSiteHost, JS::Handle<JS::Value> aOriginAttributesPattern,
     JSContext* aCx) {
   NS_ENSURE_ARG_POINTER(aCx);
+  NS_ENSURE_TRUE(!aSiteHost.IsEmpty(), NS_ERROR_INVALID_ARG);
 
   OriginAttributesPattern pattern;
   if (!aOriginAttributesPattern.isObject() ||
@@ -688,6 +716,42 @@ BounceTrackingProtection::HasRecentlyPurgedSite(const nsACString& aSiteHost,
 }
 
 NS_IMETHODIMP
+BounceTrackingProtection::GetRecentPurgedChainEntriesForSite(
+    const nsACString& aSiteHost,
+    nsTArray<RefPtr<nsIBounceTrackingPurgeEntry>>& aEntries) {
+  NS_ENSURE_TRUE(!aSiteHost.IsEmpty(), NS_ERROR_INVALID_ARG);
+
+  nsTArray<RefPtr<BounceTrackingPurgeEntry>> matchingEntries;
+
+  for (const auto& globalEntry : mStorage->StateGlobalMapRef()) {
+    RefPtr<BounceTrackingStateGlobal> stateGlobal = globalEntry.GetData();
+    MOZ_ASSERT(stateGlobal);
+
+    for (auto iter = stateGlobal->RecentPurgesMapRef().ConstIter();
+         !iter.Done(); iter.Next()) {
+      for (const auto& entry : iter.Data()) {
+        bool matches = iter.Key() == aSiteHost;
+        if (!matches) {
+          BounceTrackingRecord* record = entry->GetBounceChainRecord();
+          if (record) {
+            matches = record->InitialSite().SiteHost() == aSiteHost ||
+                      record->FinalSite().SiteHost() == aSiteHost ||
+                      record->HasBounceSiteHost(aSiteHost);
+          }
+        }
+        if (matches) {
+          matchingEntries.InsertElementSorted(entry,
+                                              PurgeEntryTimeComparator{});
+        }
+      }
+    }
+  }
+
+  aEntries.AppendElements(matchingEntries);
+  return NS_OK;
+}
+
+NS_IMETHODIMP
 BounceTrackingProtection::TestGetSiteHostExceptions(
     nsTArray<nsCString>& aSiteHostExceptions) {
   aSiteHostExceptions.Clear();
@@ -727,12 +791,43 @@ BounceTrackingProtection::TestRunPurgeBounceTrackers(
         // resolver value of a JS Promise.
         nsTArray<nsCString> purgedSitesHosts;
         for (const auto& entry : purgedEntries) {
-          purgedSitesHosts.AppendElement(entry->SiteHostRef());
+          purgedSitesHosts.AppendElement(entry->SiteRef().SiteHost());
         }
         promise->MaybeResolve(purgedSitesHosts);
       },
       [promise](const PurgeBounceTrackersMozPromise::RejectValueType& error) {
         promise->MaybeReject(error);
+      });
+
+  promise.forget(aPromise);
+  return NS_OK;
+}
+
+NS_IMETHODIMP
+BounceTrackingProtection::TestFlushStorage(JSContext* aCx,
+                                           mozilla::dom::Promise** aPromise) {
+  NS_ENSURE_ARG_POINTER(aCx);
+  NS_ENSURE_ARG_POINTER(aPromise);
+
+  nsIGlobalObject* globalObject = xpc::CurrentNativeGlobal(aCx);
+  if (!globalObject) {
+    return NS_ERROR_UNEXPECTED;
+  }
+
+  ErrorResult result;
+  RefPtr<dom::Promise> promise = dom::Promise::Create(globalObject, result);
+  if (result.Failed()) {
+    return result.StealNSResult();
+  }
+
+  mStorage->TestFlush()->Then(
+      GetMainThreadSerialEventTarget(), __func__,
+      [promise](const GenericPromise::ResolveOrRejectValue& aValue) {
+        if (aValue.IsResolve()) {
+          promise->MaybeResolveWithUndefined();
+        } else {
+          promise->MaybeReject(aValue.RejectValue());
+        }
       });
 
   promise.forget(aPromise);
@@ -763,9 +858,10 @@ BounceTrackingProtection::TestAddBounceTrackerCandidate(
   ToLowerCase(host);
 
   // Can not have a host in both maps.
-  nsresult rv = stateGlobal->TestRemoveUserActivation(host);
+  BounceTrackingSite site = stateGlobal->SiteFor(host);
+  nsresult rv = stateGlobal->TestRemoveUserActivation(site);
   NS_ENSURE_SUCCESS(rv, rv);
-  return stateGlobal->RecordBounceTracker(host, aBounceTime);
+  return stateGlobal->RecordBounceTracker(site, aBounceTime);
 }
 
 NS_IMETHODIMP
@@ -787,7 +883,8 @@ BounceTrackingProtection::TestAddUserActivation(
   nsAutoCString host(aHost);
   ToLowerCase(host);
 
-  return stateGlobal->RecordUserActivation(host, aActivationTime);
+  return stateGlobal->RecordUserActivation(stateGlobal->SiteFor(host),
+                                           aActivationTime);
 }
 
 NS_IMETHODIMP
@@ -893,8 +990,19 @@ BounceTrackingProtection::EnsureRemoteExceptionListService() {
 
   // Convert to MozPromise so it can be handled from C++ side. Also store the
   // promise so that subsequent calls to this method can wait for init too.
-  mRemoteExceptionListInitPromise =
-      PromiseNativeWrapper::ConvertJSPromiseToMozPromise(jsPromise);
+  RefPtr<GenericNonExclusivePromise::Private> resultPromise =
+      new GenericNonExclusivePromise::Private(__func__);
+  mRemoteExceptionListInitPromise = resultPromise;
+
+  jsPromise->AddCallbacksWithCycleCollectedArgs(
+      [resultPromise](JSContext*, JS::Handle<JS::Value>, ErrorResult&) {
+        resultPromise->Resolve(true, __func__);
+      },
+      [resultPromise](JSContext*, JS::Handle<JS::Value>, ErrorResult&) {
+        resultPromise->Reject(NS_ERROR_FAILURE, __func__);
+      });
+  jsPromise->AppendNativeHandler(
+      new dom::MozPromiseRejectOnDestruction{resultPromise, __func__});
 
   return mRemoteExceptionListInitPromise;
 }
@@ -906,16 +1014,16 @@ BounceTrackingProtection::PurgeBounceTrackers() {
           nsIBounceTrackingProtection::MODE_ENABLED &&
       StaticPrefs::privacy_bounceTrackingProtection_mode() !=
           nsIBounceTrackingProtection::MODE_ENABLED_DRY_RUN) {
-    MOZ_LOG(gBounceTrackingProtectionLog, LogLevel::Debug,
-            ("%s: Skip: Purging disabled via mode pref.", __FUNCTION__));
+    MOZ_LOG_FMT(gBounceTrackingProtectionLog, LogLevel::Debug,
+                "{}: Skip: Purging disabled via mode pref.", __FUNCTION__);
     return PurgeBounceTrackersMozPromise::CreateAndReject(
         nsresult::NS_ERROR_NOT_AVAILABLE, __func__);
   }
 
   // Prevent multiple purge operations from running at the same time.
   if (mPurgeInProgress) {
-    MOZ_LOG(gBounceTrackingProtectionLog, LogLevel::Debug,
-            ("%s: Skip: Purge already in progress.", __FUNCTION__));
+    MOZ_LOG_FMT(gBounceTrackingProtectionLog, LogLevel::Debug,
+                "{}: Skip: Purge already in progress.", __FUNCTION__);
     return PurgeBounceTrackersMozPromise::CreateAndReject(
         nsresult::NS_ERROR_NOT_AVAILABLE, __func__);
   }
@@ -933,6 +1041,7 @@ BounceTrackingProtection::PurgeBounceTrackers() {
           const GenericNonExclusivePromise::ResolveOrRejectValue& aResult) {
         if (aResult.IsReject()) {
           nsresult rv = aResult.RejectValue();
+          self->mPurgeInProgress = false;
           resultPromise->Reject(rv, __func__);
           return;
         }
@@ -954,14 +1063,15 @@ BounceTrackingProtection::PurgeBounceTrackers() {
           if (MOZ_LOG_TEST(gBounceTrackingProtectionLog, LogLevel::Debug)) {
             nsAutoCString oaSuffix;
             originAttributes.CreateSuffix(oaSuffix);
-            MOZ_LOG(gBounceTrackingProtectionLog, LogLevel::Debug,
-                    ("%s: Running purge algorithm for OA: '%s'", __FUNCTION__,
-                     oaSuffix.get()));
+            MOZ_LOG_FMT(gBounceTrackingProtectionLog, LogLevel::Debug,
+                        "{}: Running purge algorithm for OA: '{}'",
+                        __FUNCTION__, oaSuffix);
           }
 
           nsresult rv = self->PurgeBounceTrackersForStateGlobal(
               stateGlobal, bounceTrackingAllowList, clearPromises);
           if (NS_WARN_IF(NS_FAILED(rv))) {
+            self->mPurgeInProgress = false;
             resultPromise->Reject(rv, __func__);
             return;
           }
@@ -978,9 +1088,9 @@ BounceTrackingProtection::PurgeBounceTrackers() {
                            ResolveOrRejectValue&& aResults) {
                   MOZ_ASSERT(aResults.IsResolve(), "AllSettled never rejects");
 
-                  MOZ_LOG(gBounceTrackingProtectionLog, LogLevel::Debug,
-                          ("%s: Done. Cleared %zu hosts.", __FUNCTION__,
-                           aResults.ResolveValue().Length()));
+                  MOZ_LOG_FMT(gBounceTrackingProtectionLog, LogLevel::Debug,
+                              "{}: Done. Cleared {} hosts.", __FUNCTION__,
+                              aResults.ResolveValue().Length());
 
                   if (!aResults.ResolveValue().IsEmpty()) {
                     glean::bounce_tracking_protection::num_hosts_per_purge_run
@@ -1013,7 +1123,7 @@ BounceTrackingProtection::PurgeBounceTrackers() {
                   // MODE_ENABLED so we know in Nimbus when a client would have
                   // been exposed to BTP had it been enabled. This enables us to
                   // compare the control and treatment branches with exposure.
-                  Unused << NimbusFeatures::RecordExposureEvent(
+                  (void)NimbusFeatures::RecordExposureEvent(
                       "bounceTrackingProtection"_ns, false);
 
                   if (StaticPrefs::privacy_bounceTrackingProtection_mode() ==
@@ -1022,7 +1132,7 @@ BounceTrackingProtection::PurgeBounceTrackers() {
                     for (const auto& entry : purgedSites) {
                       RefPtr<BounceTrackingStateGlobal> stateGlobal =
                           self->mStorage->GetOrCreateStateGlobal(
-                              entry->OriginAttributesRef());
+                              entry->SiteRef().OriginAttributesRef());
                       MOZ_ASSERT(stateGlobal);
                       DebugOnly<nsresult> rv =
                           stateGlobal->RecordPurgedTracker(entry);
@@ -1061,7 +1171,7 @@ void BounceTrackingProtection::ReportPurgedTrackersToAntiTrackingDB(
   ContentBlockingLog log;
   for (const RefPtr<BounceTrackingPurgeEntry>& entry : aPurgedSiteHosts) {
     nsAutoCString origin("https://");
-    origin.Append(entry->SiteHostRef());
+    origin.Append(entry->SiteRef().SiteHost());
 
     log.RecordLogParent(
         origin, nsIWebProgressListener::STATE_PURGED_BOUNCETRACKER, true);
@@ -1074,8 +1184,8 @@ nsresult BounceTrackingProtection::PurgeBounceTrackersForStateGlobal(
     BounceTrackingAllowList& aBounceTrackingAllowList,
     nsTArray<RefPtr<ClearDataMozPromise>>& aClearPromises) {
   MOZ_ASSERT(aStateGlobal);
-  MOZ_LOG(gBounceTrackingProtectionLog, LogLevel::Debug,
-          ("%s: %s", __FUNCTION__, aStateGlobal->Describe().get()));
+  MOZ_LOG_FMT(gBounceTrackingProtectionLog, LogLevel::Debug, "{}: {}",
+              __FUNCTION__, *aStateGlobal);
 
   // Ensure we only purge when pref configuration allows it.
   if (StaticPrefs::privacy_bounceTrackingProtection_mode() !=
@@ -1096,12 +1206,14 @@ nsresult BounceTrackingProtection::PurgeBounceTrackersForStateGlobal(
 
   // Collect hosts to remove from the bounce trackers map. We can not remove
   // them while iterating over the map.
-  nsTArray<nsCString> bounceTrackerCandidatesToRemove;
+  nsTArray<BounceTrackingSite> bounceTrackerCandidatesToRemove;
 
   for (auto hostIter = aStateGlobal->BounceTrackersMapRef().ConstIter();
        !hostIter.Done(); hostIter.Next()) {
-    const nsACString& host = hostIter.Key();
-    const PRTime& bounceTime = hostIter.Data();
+    BounceTrackingSite site = aStateGlobal->SiteFor(hostIter.Key());
+    const nsACString& host = site.SiteHost();
+    const auto& candidate = hostIter.Data();
+    const PRTime bounceTime = candidate.mBounceTime;
 
     // If bounceTime + bounce tracking grace period is after now, then continue.
     // The host is still within the grace period and must not be purged.
@@ -1110,9 +1222,9 @@ nsresult BounceTrackingProtection::PurgeBounceTrackersForStateGlobal(
                     privacy_bounceTrackingProtection_bounceTrackingGracePeriodSec() *
                 PR_USEC_PER_SEC >
         now) {
-      MOZ_LOG(gBounceTrackingProtectionLog, LogLevel::Debug,
-              ("%s: Skip host within bounce tracking grace period %s",
-               __FUNCTION__, PromiseFlatCString(host).get()));
+      MOZ_LOG_FMT(gBounceTrackingProtectionLog, LogLevel::Debug,
+                  "{}: Skip host within bounce tracking grace period {}",
+                  __FUNCTION__, host);
 
       continue;
     }
@@ -1123,15 +1235,13 @@ nsresult BounceTrackingProtection::PurgeBounceTrackersForStateGlobal(
     // browser implementations to determine whether the site is currently open
     // on the top level.
     bool hostIsActive;
-    rv = BounceTrackingState::HasBounceTrackingStateForSite(
-        host, aStateGlobal->OriginAttributesRef(), hostIsActive);
+    rv = BounceTrackingState::HasBounceTrackingStateForSite(site, hostIsActive);
     if (NS_WARN_IF(NS_FAILED(rv))) {
       hostIsActive = false;
     }
     if (hostIsActive) {
-      MOZ_LOG(gBounceTrackingProtectionLog, LogLevel::Debug,
-              ("%s: Skip host which is active %s", __FUNCTION__,
-               PromiseFlatCString(host).get()));
+      MOZ_LOG_FMT(gBounceTrackingProtectionLog, LogLevel::Debug,
+                  "{}: Skip host which is active {}", __FUNCTION__, host);
       continue;
     }
 
@@ -1151,35 +1261,31 @@ nsresult BounceTrackingProtection::PurgeBounceTrackersForStateGlobal(
       if (MOZ_LOG_TEST(gBounceTrackingProtectionLog, LogLevel::Debug)) {
         nsAutoCString originAttributeSuffix;
         aStateGlobal->OriginAttributesRef().CreateSuffix(originAttributeSuffix);
-        MOZ_LOG(gBounceTrackingProtectionLog, LogLevel::Debug,
-                ("%s: Skip allow-listed: host: %s, "
-                 "originAttributes: %s",
-                 __FUNCTION__, PromiseFlatCString(host).get(),
-                 originAttributeSuffix.get()));
+        MOZ_LOG_FMT(gBounceTrackingProtectionLog, LogLevel::Debug,
+                    "{}: Skip allow-listed: host: {}, originAttributes: {}",
+                    __FUNCTION__, host, originAttributeSuffix);
       }
       // Remove allow-listed host so we don't need to check in again next purge
       // run. If it gets classified again and the allow-list entry gets removed
       // it will be purged in the next run.
-      bounceTrackerCandidatesToRemove.AppendElement(host);
+      bounceTrackerCandidatesToRemove.AppendElement(site);
       continue;
     }
 
     // No exception above applies, clear state for the given host.
-    MOZ_LOG(gBounceTrackingProtectionLog, LogLevel::Info,
-            ("%s: Purging bounce tracker. siteHost: %s, bounceTime: %" PRIu64
-             " aStateGlobal: %s",
-             __FUNCTION__, PromiseFlatCString(host).get(), bounceTime,
-             aStateGlobal->Describe().get()));
+    MOZ_LOG_FMT(gBounceTrackingProtectionLog, LogLevel::Info,
+                "{}: Purging bounce tracker. siteHost: {}, bounceTime: {} "
+                "aStateGlobal: {}",
+                __FUNCTION__, host, bounceTime, *aStateGlobal);
 
     // Remove it from the bounce trackers map, it's about to be purged. If the
     // clear call fails still remove it. We want to avoid an ever growing list
     // of hosts in case of repeated failures.
-    bounceTrackerCandidatesToRemove.AppendElement(host);
+    bounceTrackerCandidatesToRemove.AppendElement(site);
 
     RefPtr<ClearDataMozPromise> clearDataPromise;
-    rv = PurgeStateForHostAndOriginAttributes(
-        host, bounceTime, aStateGlobal->OriginAttributesRef(),
-        getter_AddRefs(clearDataPromise));
+    rv = PurgeStateForSite(site, bounceTime, candidate.mRecord,
+                           getter_AddRefs(clearDataPromise));
     if (NS_WARN_IF(NS_FAILED(rv))) {
       continue;
     }
@@ -1193,17 +1299,16 @@ nsresult BounceTrackingProtection::PurgeBounceTrackersForStateGlobal(
   return aStateGlobal->RemoveBounceTrackers(bounceTrackerCandidatesToRemove);
 }
 
-nsresult BounceTrackingProtection::PurgeStateForHostAndOriginAttributes(
-    const nsACString& aHost, PRTime bounceTime,
-    const OriginAttributes& aOriginAttributes,
-    ClearDataMozPromise** aClearPromise) {
-  MOZ_ASSERT(!aHost.IsEmpty());
+nsresult BounceTrackingProtection::PurgeStateForSite(
+    const BounceTrackingSite& aSite, PRTime bounceTime,
+    BounceTrackingRecord* aChainRecord, ClearDataMozPromise** aClearPromise) {
+  MOZ_ASSERT(!aSite.IsNull());
   MOZ_ASSERT(aClearPromise);
 
   RefPtr<ClearDataMozPromise::Private> clearPromise =
       new ClearDataMozPromise::Private(__func__);
   RefPtr<ClearDataCallback> cb =
-      new ClearDataCallback(clearPromise, aOriginAttributes, aHost, bounceTime);
+      new ClearDataCallback(clearPromise, aSite, bounceTime, aChainRecord);
 
   if (StaticPrefs::privacy_bounceTrackingProtection_mode() ==
       nsIBounceTrackingProtection::MODE_ENABLED_DRY_RUN) {
@@ -1220,11 +1325,6 @@ nsresult BounceTrackingProtection::PurgeStateForHostAndOriginAttributes(
       do_GetService("@mozilla.org/clear-data-service;1", &rv);
   NS_ENSURE_SUCCESS(rv, rv);
 
-  // nsIClearDataService expects a schemeless site which for IPV6 addresses
-  // includes brackets. Add them if needed.
-  nsAutoCString hostToPurge(aHost);
-  nsContentUtils::MaybeFixIPv6Host(hostToPurge);
-
   // When clearing data for a specific site host we need to ensure that we
   // only clear for matching OriginAttributes. For example if the current
   // state global is private browsing only we must not clear normal browsing
@@ -1237,22 +1337,34 @@ nsresult BounceTrackingProtection::PurgeStateForHostAndOriginAttributes(
   // partitionKey and firstPartyDomain are omitted making them wildcards. We
   // want to clear across partitions since BTP should clear all data for a
   // given top level.
-  pattern.mUserContextId.Construct(aOriginAttributes.mUserContextId);
-  pattern.mPrivateBrowsingId.Construct(aOriginAttributes.mPrivateBrowsingId);
+  const OriginAttributes& originAttributes = aSite.OriginAttributesRef();
+  pattern.mUserContextId.Construct(originAttributes.mUserContextId);
+  pattern.mPrivateBrowsingId.Construct(originAttributes.mPrivateBrowsingId);
   pattern.mGeckoViewSessionContextId.Construct(
-      aOriginAttributes.mGeckoViewSessionContextId);
+      originAttributes.mGeckoViewSessionContextId);
 
   NS_ENSURE_TRUE(pattern.ToJSON(oaPatternString), NS_ERROR_FAILURE);
 
+  // XPIDL consts can't use & or ~, so CLEAR_STATE_FOR_TRACKER_PURGING lists
+  // its flags explicitly. Catch it drifting from CLEAR_COOKIES_AND_SITE_DATA.
+  static_assert(
+      nsIClearDataService::CLEAR_STATE_FOR_TRACKER_PURGING ==
+          ((nsIClearDataService::CLEAR_ALL_CACHES |
+            nsIClearDataService::CLEAR_COOKIES_AND_SITE_DATA |
+            nsIClearDataService::CLEAR_CLIENT_AUTH_REMEMBER_SERVICE |
+            nsIClearDataService::CLEAR_MEDIA_DEVICES |
+            nsIClearDataService::CLEAR_STORAGE_ACCESS) &
+           ~nsIClearDataService::CLEAR_BOUNCE_TRACKING_PROTECTION_STATE),
+      "CLEAR_STATE_FOR_TRACKER_PURGING is out of sync with "
+      "CLEAR_COOKIES_AND_SITE_DATA");
+
   rv = clearDataService->DeleteDataFromSiteAndOriginAttributesPatternString(
-      hostToPurge, oaPatternString, false,
-      // Exempt purging our own state for the given tracker since we already
-      // update it ourselves. Additionally a nested call to the
+      aSite.SiteHost(), oaPatternString, false,
+      // CLEAR_STATE_FOR_TRACKER_PURGING excludes our own state. We already
+      // update it ourselves and a nested call to the
       // BounceTrackingProtectionCleaner while iterating over the candidate set
       // may lead to crashes.
-      nsIClearDataService::CLEAR_STATE_FOR_TRACKER_PURGING &
-          ~nsIClearDataService::CLEAR_BOUNCE_TRACKING_PROTECTION_STATE,
-      cb);
+      nsIClearDataService::CLEAR_STATE_FOR_TRACKER_PURGING, cb);
   NS_ENSURE_SUCCESS(rv, rv);
 
   clearPromise.forget(aClearPromise);
@@ -1298,8 +1410,9 @@ nsresult BounceTrackingProtection::ClearExpiredUserInteractions(
 }
 
 void BounceTrackingProtection::MaybeLogPurgedWarningForSite(
-    nsIPrincipal* aPrincipal, BounceTrackingState* aBounceTrackingState) {
-  NS_ENSURE_TRUE_VOID(aPrincipal);
+    const BounceTrackingSite& aSite,
+    BounceTrackingState* aBounceTrackingState) {
+  NS_ENSURE_TRUE_VOID(!aSite.IsNull());
   NS_ENSURE_TRUE_VOID(aBounceTrackingState);
 
   // Ensure that the BTS is connected to a BrowsingContext. We will later use
@@ -1313,18 +1426,14 @@ void BounceTrackingProtection::MaybeLogPurgedWarningForSite(
   // Check if the site is in the recently purged log. If it is we should log a
   // console warning.
   RefPtr<BounceTrackingStateGlobal> stateGlobal =
-      mStorage->GetStateGlobal(aPrincipal);
+      mStorage->GetStateGlobal(aSite.OriginAttributesRef());
   if (!stateGlobal) {
     // No state global which means we don't have any purge data for the given
     // OriginAttributes on record.
     return;
   }
 
-  nsAutoCString siteHost;
-  nsresult rv = aPrincipal->GetBaseDomain(siteHost);
-  NS_ENSURE_SUCCESS_VOID(rv);
-
-  if (!stateGlobal->RecentPurgesMapRef().Contains(siteHost)) {
+  if (!stateGlobal->RecentPurgesMapRef().Contains(aSite.SiteHost())) {
     // No recent purge found for the given site.
     return;
   }
@@ -1341,7 +1450,7 @@ void BounceTrackingProtection::MaybeLogPurgedWarningForSite(
 
   auto siteHostArg = l10nArgs.Value().Entries().AppendElement();
   siteHostArg->mKey = "siteHost";
-  siteHostArg->mValue.SetValue().SetAsUTF8String().Assign(siteHost);
+  siteHostArg->mValue.SetValue().SetAsUTF8String().Assign(aSite.SiteHost());
 
   // Construct the localized string.
   nsAutoCString message;
@@ -1352,7 +1461,7 @@ void BounceTrackingProtection::MaybeLogPurgedWarningForSite(
     return;
   }
 
-  rv = nsContentUtils::ReportToConsoleByWindowID(
+  nsresult rv = nsContentUtils::ReportToConsoleByWindowID(
       NS_ConvertUTF8toUTF16(message), nsIScriptError::warningFlag,
       "bounceTrackingProtection"_ns,
       browsingContext->GetCurrentInnerWindowId());
@@ -1367,9 +1476,9 @@ nsresult BounceTrackingProtection::MaybeMigrateUserInteractionPermissions() {
     return NS_OK;
   }
 
-  MOZ_LOG(
-      gBounceTrackingProtectionLog, LogLevel::Debug,
-      ("%s: Importing user activation data from permissions", __FUNCTION__));
+  MOZ_LOG_FMT(gBounceTrackingProtectionLog, LogLevel::Debug,
+              "{}: Importing user activation data from permissions",
+              __FUNCTION__);
 
   // Get all user activation permissions that are within our user activation
   // lifetime. We don't care about the rest since they are considered expired
@@ -1398,9 +1507,9 @@ nsresult BounceTrackingProtection::MaybeMigrateUserInteractionPermissions() {
                                       userActivationPermissions);
   NS_ENSURE_SUCCESS(rv, rv);
 
-  MOZ_LOG(gBounceTrackingProtectionLog, LogLevel::Debug,
-          ("%s: Found %zu (non-expired) user activation permissions",
-           __FUNCTION__, userActivationPermissions.Length()));
+  MOZ_LOG_FMT(gBounceTrackingProtectionLog, LogLevel::Debug,
+              "{}: Found {} (non-expired) user activation permissions",
+              __FUNCTION__, userActivationPermissions.Length());
 
   for (const auto& perm : userActivationPermissions) {
     nsCOMPtr<nsIPrincipal> permPrincipal;

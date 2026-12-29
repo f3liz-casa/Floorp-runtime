@@ -1,4 +1,3 @@
-/* -*- Mode: C++; tab-width: 2; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -8,13 +7,13 @@
 
 #include "mozilla/ComputedStyle.h"
 #include "mozilla/PresShell.h"
+#include "mozilla/ReflowInput.h"
 #include "mozilla/StaticPrefs_layout.h"
 #include "nsCOMPtr.h"
 #include "nsCSSFrameConstructor.h"
 #include "nsCSSRendering.h"
 #include "nsCellMap.h"  //table cell navigation
 #include "nsDisplayList.h"
-#include "nsGkAtoms.h"
 #include "nsHTMLParts.h"
 #include "nsIContent.h"
 #include "nsIFrame.h"
@@ -175,10 +174,13 @@ void nsTableRowGroupFrame::InitRepeatedFrame(
 }
 
 // Handle the child-traversal part of DisplayGenericTablePart
-static void DisplayRows(nsDisplayListBuilder* aBuilder, nsIFrame* aFrame,
+static void DisplayRows(nsDisplayListBuilder* aBuilder,
+                        nsTableRowGroupFrame* aFrame,
                         const nsDisplayListSet& aLists) {
+  if (aFrame->HidesContent()) {
+    return;
+  }
   nscoord overflowAbove;
-  nsTableRowGroupFrame* f = static_cast<nsTableRowGroupFrame*>(aFrame);
   // Don't try to use the row cursor if we have to descend into placeholders;
   // we might have rows containing placeholders, where the row's overflow
   // area doesn't intersect the dirty rect but we need to descend into the row
@@ -187,10 +189,10 @@ static void DisplayRows(nsDisplayListBuilder* aBuilder, nsIFrame* aFrame,
   // the rows in |f|, but that's exactly what we're trying to avoid, so we
   // approximate it by checking it for |f|: if it's true for any row
   // in |f| then it's true for |f| itself.
-  nsIFrame* kid = aBuilder->ShouldDescendIntoFrame(f, true)
+  nsIFrame* kid = aBuilder->ShouldDescendIntoFrame(aFrame, true)
                       ? nullptr
-                      : f->GetFirstRowContaining(aBuilder->GetVisibleRect().y,
-                                                 &overflowAbove);
+                      : aFrame->GetFirstRowContaining(
+                            aBuilder->GetVisibleRect().y, &overflowAbove);
 
   if (kid) {
     // have a cursor, use it
@@ -199,7 +201,7 @@ static void DisplayRows(nsDisplayListBuilder* aBuilder, nsIFrame* aFrame,
           aBuilder->GetVisibleRect().YMost()) {
         break;
       }
-      f->BuildDisplayListForChild(aBuilder, kid, aLists);
+      aFrame->BuildDisplayListForChild(aBuilder, kid, aLists);
       kid = kid->GetNextSibling();
     }
     return;
@@ -207,14 +209,14 @@ static void DisplayRows(nsDisplayListBuilder* aBuilder, nsIFrame* aFrame,
 
   // No cursor. Traverse children the hard way and build a cursor while we're at
   // it
-  nsTableRowGroupFrame::FrameCursorData* cursor = f->SetupRowCursor();
-  kid = f->PrincipalChildList().FirstChild();
+  nsTableRowGroupFrame::FrameCursorData* cursor = aFrame->SetupRowCursor();
+  kid = aFrame->PrincipalChildList().FirstChild();
   while (kid) {
-    f->BuildDisplayListForChild(aBuilder, kid, aLists);
+    aFrame->BuildDisplayListForChild(aBuilder, kid, aLists);
 
     if (cursor) {
       if (!cursor->AppendFrame(kid)) {
-        f->ClearRowCursor();
+        aFrame->ClearRowCursor();
         return;
       }
     }
@@ -429,7 +431,6 @@ void nsTableRowGroupFrame::ReflowChildren(
         const LogicalPoint offset(wm, 0,
                                   aReflowInput.mBCoord - oldPosition.B(wm));
         kidFrame->MovePositionBy(wm, offset);
-        nsTableFrame::RePositionViews(kidFrame);
         kidFrame->InvalidateFrameSubtree();
       }
 
@@ -456,15 +457,71 @@ void nsTableRowGroupFrame::ReflowChildren(
 
   if (aReflowInput.mReflowInput.mFlags.mSpecialBSizeReflow) {
     DidResizeRows(aDesiredSize);
+    if (ReflowOrthogonalCells(aPresContext,
+                              [&]() { return &aReflowInput.mReflowInput; })) {
+      DidResizeRows(aDesiredSize);
+    }
     if (isPaginated) {
       CacheRowBSizesForPrinting(GetFirstRow(), wm);
     }
   } else if (needToCalcRowBSizes) {
     CalculateRowBSizes(aPresContext, aDesiredSize, aReflowInput.mReflowInput);
+    if (ReflowOrthogonalCells(aPresContext,
+                              [&]() { return &aReflowInput.mReflowInput; })) {
+      DidResizeRows(aDesiredSize);
+    }
     if (!reflowAllKids) {
       InvalidateFrame();
     }
   }
+}
+
+bool nsTableRowGroupFrame::ReflowOrthogonalCells(
+    nsPresContext* aPresContext,
+    FunctionRef<const ReflowInput*()> aGetReflowInput) {
+  nsTableFrame* tableFrame = GetTableFrame();
+  const WritingMode wm = GetWritingMode();
+  const bool borderCollapse = tableFrame->IsBorderCollapse();
+  bool didReflow = false;
+
+  for (nsTableRowFrame* row = GetFirstRow(); row; row = row->GetNextRow()) {
+    Maybe<ReflowInput> rowReflowInput;
+    for (nsTableCellFrame* cell = row->GetFirstCell(); cell;
+         cell = cell->GetNextCell()) {
+      nsIFrame* inner = cell->Inner();
+      if (!inner->GetWritingMode().IsOrthogonalTo(wm)) {
+        continue;
+      }
+      // After its final reflow the content fills the cell's block-size, so if
+      // it still does, it is already laid out for the cell's current size.
+      if (inner->BSize(wm) ==
+          cell->BSize(wm) - cell->GetBorderWidth(wm).BStartEnd(wm)) {
+        continue;
+      }
+      if (!rowReflowInput) {
+        const ReflowInput& rgReflowInput = *aGetReflowInput();
+        const LogicalSize rowAvailSize(wm, rgReflowInput.AvailableISize(),
+                                       NS_UNCONSTRAINEDSIZE);
+        rowReflowInput.emplace(aPresContext, rgReflowInput, row, rowAvailSize,
+                               Nothing(),
+                               ReflowInput::InitFlag::CallerWillInit);
+        InitChildReflowInput(aPresContext, borderCollapse, *rowReflowInput);
+      }
+
+      // The cell's desired size is what CalculateRowBSizes uses to size the
+      // rows it spans, so it must keep reflecting the size its content needs
+      // rather than the size we give it here.
+      ReflowOutput desiredSize(wm);
+      desiredSize.SetSize(wm, cell->GetDesiredSize());
+
+      row->ReflowOrthogonalCellContent(aPresContext, *rowReflowInput, cell,
+                                       cell->GetLogicalSize(wm),
+                                       row->GetSize());
+      cell->SetDesiredSize(desiredSize);
+      didReflow = true;
+    }
+  }
+  return didReflow;
 }
 
 nsTableRowFrame* nsTableRowGroupFrame::GetFirstRow() const {
@@ -825,7 +882,6 @@ void nsTableRowGroupFrame::CalculateRowBSizes(nsPresContext* aPresContext,
                                          false);
 
       if (deltaB != 0) {
-        nsTableFrame::RePositionViews(rowFrame);
         // XXXbz we don't need to update our overflow area?
       }
     }
@@ -888,7 +944,6 @@ nscoord nsTableRowGroupFrame::CollapseRowGroupIfNecessary(nscoord aBTotalOffset,
   overflow.UnionAllWith(
       nsRect(0, 0, groupRect.Width(aWM), groupRect.Height(aWM)));
   FinishAndStoreOverflow(overflow, groupRect.Size(aWM).GetPhysicalSize(aWM));
-  nsTableFrame::RePositionViews(this);
   nsTableFrame::InvalidateTableFrame(this, oldGroupRect, oldGroupInkOverflow,
                                      false);
 
@@ -1020,7 +1075,7 @@ void nsTableRowGroupFrame::UndoContinuedRow(nsPresContext* aPresContext,
 
   // Needs to match `CreateContinuingRowFrame` - we're assuming that continued
   // frames always go into overflow frames list.
-  AutoFrameListPtr overflows(aPresContext, StealOverflowFrames());
+  AutoFrameListPtr overflows(StealOverflowFrames());
   if (!rowBefore || !overflows || overflows->IsEmpty() ||
       overflows->FirstChild() != aRow) {
     NS_ERROR("invalid continued row");
@@ -1042,8 +1097,7 @@ void nsTableRowGroupFrame::SplitRowGroup(nsPresContext* aPresContext,
                                          ReflowOutput& aDesiredSize,
                                          const ReflowInput& aReflowInput,
                                          nsTableFrame* aTableFrame,
-                                         nsReflowStatus& aStatus,
-                                         bool aRowForcedPageBreak) {
+                                         nsReflowStatus& aStatus) {
   MOZ_ASSERT(aPresContext->IsPaginated(),
              "SplitRowGroup currently supports only paged media");
 
@@ -1121,7 +1175,7 @@ void nsTableRowGroupFrame::SplitRowGroup(nsPresContext* aPresContext,
                           ReflowChildFlags::NoMoveFrame);
         rowFrame->DidResize(ForceAlignTopForTableCell::Yes);
 
-        if (!aRowForcedPageBreak && !aStatus.IsFullyComplete() &&
+        if (!aStatus.IsFullyComplete() &&
             ShouldAvoidBreakInside(aReflowInput)) {
           aStatus.SetInlineLineBreakBeforeAndReset();
           break;
@@ -1159,7 +1213,7 @@ void nsTableRowGroupFrame::SplitRowGroup(nsPresContext* aPresContext,
           // with a constrained block-size yet (we will find out when
           // SplitSpanningCells is called below)
           if (rowMetrics.BSize(wm) > availSize.BSize(wm) ||
-              (aStatus.IsInlineBreakBefore() && !aRowForcedPageBreak)) {
+              aStatus.IsInlineBreakBefore()) {
             // cases (1) and (2)
             if (isTopOfPage) {
               // We're on top of the page, so keep the row on this page. There
@@ -1194,8 +1248,7 @@ void nsTableRowGroupFrame::SplitRowGroup(nsPresContext* aPresContext,
         NS_ASSERTION(!contRow,
                      "We should not have created a continuation if none of "
                      "this row fits");
-        if (!prevRowFrame ||
-            (!aRowForcedPageBreak && ShouldAvoidBreakInside(aReflowInput))) {
+        if (!prevRowFrame || ShouldAvoidBreakInside(aReflowInput)) {
           aStatus.SetInlineLineBreakBeforeAndReset();
           break;
         }
@@ -1358,8 +1411,8 @@ void nsTableRowGroupFrame::Reflow(nsPresContext* aPresContext,
     const bool savedSpecialBSizeReflow = mutableRIFlags.mSpecialBSizeReflow;
     mutableRIFlags.mSpecialBSizeReflow = false;
 
-    SplitRowGroup(aPresContext, aDesiredSize, aReflowInput, tableFrame, aStatus,
-                  splitDueToPageBreak);
+    SplitRowGroup(aPresContext, aDesiredSize, aReflowInput, tableFrame,
+                  aStatus);
 
     mutableRIFlags.mSpecialBSizeReflow = savedSpecialBSizeReflow;
   }
@@ -1513,8 +1566,7 @@ void nsTableRowGroupFrame::RemoveFrame(DestroyContext& aContext,
   ClearRowCursor();
 
   // XXX why are we doing the QI stuff?  There shouldn't be any non-rows here.
-  nsTableRowFrame* rowFrame = do_QueryFrame(aOldFrame);
-  if (rowFrame) {
+  if (nsTableRowFrame* rowFrame = do_QueryFrame(aOldFrame)) {
     nsTableFrame* tableFrame = GetTableFrame();
     // remove the rows from the table (and flag a rebalance)
     tableFrame->RemoveRows(*rowFrame, 1, true);
@@ -1523,7 +1575,7 @@ void nsTableRowGroupFrame::RemoveFrame(DestroyContext& aContext,
                                   NS_FRAME_HAS_DIRTY_CHILDREN);
     tableFrame->SetGeometryDirty();
   }
-  mFrames.DestroyFrame(aContext, aOldFrame);
+  nsContainerFrame::RemoveFrame(aContext, aListID, aOldFrame);
 }
 
 /* virtual */
@@ -1604,8 +1656,7 @@ bool nsTableRowGroupFrame::HasInternalBreakAfter() const {
 
 nsTableRowGroupFrame* NS_NewTableRowGroupFrame(PresShell* aPresShell,
                                                ComputedStyle* aStyle) {
-  return new (aPresShell)
-      nsTableRowGroupFrame(aStyle, aPresShell->GetPresContext());
+  return new nsTableRowGroupFrame(aStyle, aPresShell->GetPresContext());
 }
 
 NS_IMPL_FRAMEARENA_HELPERS(nsTableRowGroupFrame)
@@ -1668,11 +1719,11 @@ Result<nsILineIterator::LineInfo, nsresult> nsTableRowGroupFrame::GetLine(
   return Err(NS_ERROR_FAILURE);
 }
 
-int32_t nsTableRowGroupFrame::FindLineContaining(nsIFrame* aFrame,
+int32_t nsTableRowGroupFrame::FindLineContaining(const nsIFrame* aFrame,
                                                  int32_t aStartLine) {
   NS_ENSURE_TRUE(aFrame, -1);
 
-  nsTableRowFrame* rowFrame = do_QueryFrame(aFrame);
+  const nsTableRowFrame* rowFrame = do_QueryFrame(aFrame);
   if (MOZ_UNLIKELY(!rowFrame)) {
     // When we do not have valid table structure in the DOM tree, somebody wants
     // to check the line number with an out-of-flow child of this frame because

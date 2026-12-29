@@ -6,18 +6,24 @@
 
 include("/third_party/opentelemetry-cpp/opentelemetry-config.mozbuild")
 
+if CONFIG["CC_TYPE"] in ("clang", "clang-cl", "gcc"):
+    CXXFLAGS += ["-Wno-unused-function"]
+
 LOCAL_INCLUDES += [
   "/third_party/opentelemetry-cpp/sdk"
 ]
 
 UNIFIED_SOURCES += [
   "exporter.cc",
+  "multi_recordable.cc",
   "provider.cc",
   "random_id_generator.cc",
   "random_id_generator_factory.cc",
   "samplers/always_on_factory.cc",
   "simple_processor_factory.cc",
   "span.cc",
+  "span_data.cc",
+  "span_limits.cc",
   "tracer.cc",
   "tracer_config.cc",
   "tracer_context.cc",
@@ -27,3 +33,7 @@ UNIFIED_SOURCES += [
 ]
 
 FINAL_LIBRARY = "xul"
+
+SOURCE_HEADERS += [
+	"span.h",
+]

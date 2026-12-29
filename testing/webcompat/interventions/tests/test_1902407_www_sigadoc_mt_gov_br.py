@@ -1,11 +1,9 @@
-import asyncio
-
 import pytest
 
 URL = "https://www.sigadoc.mt.gov.br/"
 
 HERO_CSS = "#username"
-UNSUPPORTED_TEXT = "Recomendamos o navegador Google Chrome para acesso"
+UNSUPPORTED_TEXT = "Google Chrome"
 UNSUPPORTED_CSS = "#isChrome"
 
 
@@ -13,8 +11,8 @@ UNSUPPORTED_CSS = "#isChrome"
 @pytest.mark.with_interventions
 async def test_enabled(client):
     await client.navigate(URL, wait="none")
-    client.await_css(HERO_CSS, is_displayed=True)
-    await asyncio.sleep(3)
+    client.await_css(HERO_CSS, is_displayed=True, timeout=30)
+    await client.stall(3)
     assert not client.find_css(UNSUPPORTED_CSS, is_displayed=True)
     assert not client.find_text(UNSUPPORTED_TEXT, is_displayed=True)
 
@@ -23,6 +21,6 @@ async def test_enabled(client):
 @pytest.mark.without_interventions
 async def test_disabled(client):
     await client.navigate(URL, wait="none")
-    client.await_css(HERO_CSS, is_displayed=True)
+    client.await_css(HERO_CSS, is_displayed=True, timeout=30)
     assert client.await_css(UNSUPPORTED_CSS, is_displayed=True)
     assert client.await_text(UNSUPPORTED_TEXT, is_displayed=True)

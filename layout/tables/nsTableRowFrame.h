@@ -1,11 +1,9 @@
-/* -*- Mode: C++; tab-width: 2; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
-#ifndef nsTableRowFrame_h__
-#define nsTableRowFrame_h__
+#ifndef nsTableRowFrame_h_
+#define nsTableRowFrame_h_
 
-#include "mozilla/Attributes.h"
 #include "mozilla/WritingModes.h"
 #include "nsContainerFrame.h"
 #include "nsTableRowGroupFrame.h"
@@ -159,6 +157,19 @@ class nsTableRowFrame : public nsContainerFrame {
                           const ReflowInput& aReflowInput, bool aIsTopOfPage,
                           nsTableCellFrame* aCellFrame, nscoord aAvailableBSize,
                           nsReflowStatus& aStatus);
+
+  /**
+   * Reflow the content of a cell whose content is orthogonal to the table,
+   * once the cell's final size is known, so that the content fills it.
+   * @param aReflowInput this row's reflow input
+   * @param aAvailSize   the cell's final size, in the table's writing mode
+   */
+  void ReflowOrthogonalCellContent(nsPresContext* aPresContext,
+                                   const ReflowInput& aReflowInput,
+                                   nsTableCellFrame* aCellFrame,
+                                   const mozilla::LogicalSize& aAvailSize,
+                                   const nsSize& aContainerSize);
+
   /**
    * Collapse the row if required, apply col and colgroup visibility: collapse
    * info to the cells in the row.
@@ -217,6 +228,8 @@ class nsTableRowFrame : public nsContainerFrame {
 
   nsTableRowFrame* GetPrevRow() const;
   nsTableRowFrame* GetNextRow() const;
+  // Like GetNextRow(), but continues into the next-in-flows of our row group.
+  nsTableRowFrame* GetNextRowAcrossFragments() const;
 
   bool HasUnpaginatedBSize() const {
     return HasAnyStateBits(NS_TABLE_ROW_HAS_UNPAGINATED_BSIZE);
@@ -255,10 +268,6 @@ class nsTableRowFrame : public nsContainerFrame {
 
   LogicalSides GetLogicalSkipSides() const override;
 
-  // row-specific methods
-
-  nscoord ComputeCellXOffset(const ReflowInput& aState, nsIFrame* aKidFrame,
-                             const nsMargin& aKidMargin) const;
   /**
    * Called for incremental/dirty and resize reflows. If aDirtyOnly is true then
    * only reflow dirty cells.
@@ -296,9 +305,6 @@ class nsTableRowFrame : public nsContainerFrame {
   // half of the border only
   nscoord mBStartBorderWidth = 0;
   nscoord mBEndBorderWidth = 0;
-  nscoord mIEndContBorderWidth = 0;
-  nscoord mBStartContBorderWidth = 0;
-  nscoord mIStartContBorderWidth = 0;
 
   /**
    * Sets the NS_ROW_HAS_CELL_WITH_STYLE_BSIZE bit to indicate whether

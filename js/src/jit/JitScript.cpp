@@ -1,24 +1,26 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*-
- * vim: set ts=8 sts=2 et sw=2 tw=80:
- * This Source Code Form is subject to the terms of the Mozilla Public
+/* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
-
-#include "jit/JitScript-inl.h"
 
 #include "mozilla/BinarySearch.h"
 #include "mozilla/CheckedInt.h"
 
 #include <utility>
 
+#include "gc/GCMarker.h"
 #include "jit/BaselineIC.h"
 #include "jit/BaselineJIT.h"
 #include "jit/BytecodeAnalysis.h"
+#include "jit/CacheIRCompiler.h"
+#include "jit/IonOptimizationLevels.h"  // jit::OptimizationInfo
 #include "jit/IonScript.h"
 #include "jit/JitFrames.h"
 #include "jit/JitSpewer.h"
+#include "jit/JitZone.h"
 #include "jit/ScriptFromCalleeToken.h"
+#include "jit/ShapeList.h"
 #include "jit/TrialInlining.h"
+#include "jit/WarpSnapshot.h"
 #include "js/ColumnNumber.h"  // JS::LimitedColumnNumberOneOrigin
 #include "vm/BytecodeUtil.h"
 #include "vm/Compartment.h"
@@ -26,7 +28,9 @@
 #include "vm/JitActivation.h"
 #include "vm/JSScript.h"
 
+#include "gc/BufferAllocator-inl.h"
 #include "gc/GCContext-inl.h"
+#include "jit/JitScript-inl.h"
 #include "jit/JSJitFrameIter-inl.h"
 #include "vm/JSContext-inl.h"
 #include "vm/JSScript-inl.h"
@@ -48,10 +52,10 @@ JitScript::JitScript(JSScript* script, Offset fallbackStubsOffset,
   // Ensure the baselineScript_ and ionScript_ fields match the BaselineDisabled
   // and IonDisabled script flags.
   if (!script->canBaselineCompile()) {
-    setBaselineScriptImpl(script, BaselineDisabledScriptPtr);
+    setIsBaselineDisabled();
   }
   if (!script->canIonCompile()) {
-    setIonScriptImpl(script, IonDisabledScriptPtr);
+    setIsIonDisabled();
   }
 }
 
@@ -88,6 +92,19 @@ bool JSScript::createJitScript(JSContext* cx) {
   if (cx->runtime()->geckoProfiler().enabled()) {
     profileString = cx->runtime()->geckoProfiler().profileString(cx, this);
     if (!profileString) {
+      return false;
+    }
+
+    if (!cx->runtime()->geckoProfiler().insertScriptSource(scriptSource())) {
+      ReportOutOfMemory(cx);
+      return false;
+    }
+  }
+
+  if (JitOptions.emitInterpreterEntryTrampoline &&
+      IsBaselineInterpreterEnabled()) {
+    if (!cx->zone()->jitZone()->getOrCreateInterpreterEntryTrampoline(cx,
+                                                                      this)) {
       return false;
     }
   }
@@ -129,6 +146,13 @@ bool JSScript::createJitScript(JSContext* cx) {
 
   cx->zone()->jitZone()->registerJitScript(jitScript.get());
 
+  uint32_t baseWarmUpThreshold =
+      jit::OptimizationInfo::baseWarmUpThresholdForScript(cx, this);
+  jitScript->setIonThreshold(baseWarmUpThreshold);
+
+  // Ensure concurrent marking doesn't see uninitialized jitScript.
+  MemoryReleaseFence(cx->zone());
+
   warmUpData_.initJitScript(jitScript.release());
   AddCellMemory(this, allocSize.value(), MemoryUse::JitScript);
 
@@ -166,13 +190,11 @@ void JSScript::releaseJitScriptOnFinalize(JS::GCContext* gcx) {
   MOZ_ASSERT(hasJitScript());
 
   if (hasIonScript()) {
-    IonScript* ion = jitScript()->clearIonScript(gcx, this);
-    jit::IonScript::Destroy(gcx, ion);
+    jitScript()->clearIonScriptOnFinalize(gcx);
   }
 
   if (hasBaselineScript()) {
-    BaselineScript* baseline = jitScript()->clearBaselineScript(gcx, this);
-    jit::BaselineScript::Destroy(gcx, baseline);
+    jitScript()->clearBaselineScriptOnFinalize(gcx);
   }
 
   releaseJitScript(gcx);
@@ -183,17 +205,11 @@ void JitScript::trace(JSTracer* trc) {
 
   icScript_.trace(trc);
 
-  if (hasBaselineScript()) {
-    baselineScript()->trace(trc);
-  }
+  TraceEdgeAndBuffer(trc, &baselineScript_, "JitScript::baselineScript_");
 
-  if (hasIonScript()) {
-    ionScript()->trace(trc);
-  }
+  TraceEdgeAndBuffer(trc, &ionScript_, "JitScript::ionScript_");
 
-  if (templateEnv_.isSome()) {
-    TraceNullableEdge(trc, templateEnv_.ptr(), "jitscript-template-env");
-  }
+  TraceEdge(trc, &templateEnv_, "jitscript-template-env");
 
   if (hasInliningRoot()) {
     inliningRoot()->trace(trc);
@@ -217,10 +233,13 @@ void JitScript::traceWeak(JSTracer* trc) {
 }
 
 void ICScript::trace(JSTracer* trc) {
+  gc::AutoMarkingLock lock(trc, markingLock_);
+
   // Mark all IC stub codes hanging off the IC stub entries.
   for (size_t i = 0; i < numICEntries(); i++) {
     ICEntry& ent = icEntry(i);
-    ent.trace(trc);
+    ICFallbackStub* fallback = fallbackStub(i);
+    ent.trace(trc, fallback);
   }
 
   for (gc::AllocSite* site : allocSites_) {
@@ -233,7 +252,8 @@ bool ICScript::traceWeak(JSTracer* trc) {
   bool allSurvived = true;
   for (size_t i = 0; i < numICEntries(); i++) {
     ICEntry& ent = icEntry(i);
-    if (!ent.traceWeak(trc)) {
+    ICFallbackStub* fallback = fallbackStub(i);
+    if (!ent.traceWeak(trc, fallback)) {
       allSurvived = false;
     }
   }
@@ -347,6 +367,16 @@ void JitScript::ensureProfileString(JSContext* cx, JSScript* script) {
   }
 }
 
+void JitScript::ensureProfilerScriptSource(JSContext* cx, JSScript* script) {
+  MOZ_ASSERT(cx->runtime()->geckoProfiler().enabled());
+
+  AutoEnterOOMUnsafeRegion oomUnsafe;
+  if (!cx->runtime()->geckoProfiler().insertScriptSource(
+          script->scriptSource())) {
+    oomUnsafe.crash("Failed to insert profiled script source");
+  }
+}
+
 /* static */
 void JitScript::Destroy(Zone* zone, JitScript* script) {
   script->prepareForDestruction(zone);
@@ -393,6 +423,7 @@ void JitScript::prepareForDestruction(Zone* zone) {
   owningScript_ = nullptr;
   baselineScript_.set(zone, nullptr);
   ionScript_.set(zone, nullptr);
+  templateEnv_ = nullptr;
 }
 
 struct FallbackStubs {
@@ -483,7 +514,7 @@ void JitScript::purgeInactiveICScripts() {
   }
 }
 
-void JitScript::purgeStubs(JSScript* script, ICStubSpace& newStubSpace) {
+void JitScript::purgeStubs(JSScript* script) {
   MOZ_ASSERT(script->jitScript() == this);
 
   Zone* zone = script->zone();
@@ -498,6 +529,10 @@ void JitScript::purgeStubs(JSScript* script, ICStubSpace& newStubSpace) {
 
   JitSpew(JitSpew_BaselineIC, "Purging optimized stubs");
 
+  // We can use the stub space of the outer script's JitRealm for all ICScripts
+  // because we never inline cross-realm calls.
+  ICStubSpace& newStubSpace = *script->realm()->jitRealm().stubSpace();
+
   forEachICScript(
       [&](ICScript* script) { script->purgeStubs(zone, newStubSpace); });
 
@@ -505,6 +540,8 @@ void JitScript::purgeStubs(JSScript* script, ICStubSpace& newStubSpace) {
 }
 
 void ICScript::purgeStubs(Zone* zone, ICStubSpace& newStubSpace) {
+  gc::AutoMarkingLock lock(zone, markingLock());
+
   for (size_t i = 0; i < numICEntries(); i++) {
     ICEntry& entry = icEntry(i);
     ICFallbackStub* fallback = fallbackStub(i);
@@ -532,7 +569,8 @@ void ICScript::purgeStubs(Zone* zone, ICStubSpace& newStubSpace) {
       ICCacheIRStub* prev = nullptr;
       ICStub* stub = entry.firstStub();
       while (stub != fallback) {
-        ICCacheIRStub* clone = stub->toCacheIRStub()->clone(rt, newStubSpace);
+        ICCacheIRStub* clone = stub->toCacheIRStub()->clone(
+            rt, newStubSpace, ICCacheIRStub::ICScriptHandling::AssertActive);
         if (prev) {
           prev->setNext(clone);
         } else {
@@ -547,20 +585,22 @@ void ICScript::purgeStubs(Zone* zone, ICStubSpace& newStubSpace) {
 
     MOZ_ASSERT(!hasInlinedChild(fallback->pcOffset()));
 
-    fallback->discardStubs(zone, &entry);
+    fallback->discardStubs(zone, &entry, lock);
     fallback->state().reset();
   }
 }
 
 bool JitScript::ensureHasCachedBaselineJitData(JSContext* cx,
                                                HandleScript script) {
-  if (templateEnv_.isSome()) {
+  if (flags_.initializedTemplateEnv) {
     return true;
   }
 
+  MOZ_ASSERT(!templateEnv_);
+
   if (!script->function() ||
       !script->function()->needsFunctionEnvironmentObjects()) {
-    templateEnv_.emplace();
+    flags_.initializedTemplateEnv = true;
     return true;
   }
 
@@ -581,14 +621,15 @@ bool JitScript::ensureHasCachedBaselineJitData(JSContext* cx,
     }
   }
 
-  templateEnv_.emplace(templateEnv);
+  templateEnv_ = templateEnv;
+  flags_.initializedTemplateEnv = true;
   return true;
 }
 
 bool JitScript::ensureHasCachedIonData(JSContext* cx, HandleScript script) {
   MOZ_ASSERT(script->jitScript() == this);
 
-  if (usesEnvironmentChain_.isSome()) {
+  if (usesEnvironmentChain_ != UsesEnvironmentChain::Unknown) {
     return true;
   }
 
@@ -596,7 +637,9 @@ bool JitScript::ensureHasCachedIonData(JSContext* cx, HandleScript script) {
     return false;
   }
 
-  usesEnvironmentChain_.emplace(ScriptUsesEnvironmentChain(script));
+  usesEnvironmentChain_ = ScriptUsesEnvironmentChain(script)
+                              ? UsesEnvironmentChain::Yes
+                              : UsesEnvironmentChain::No;
   return true;
 }
 
@@ -623,55 +666,74 @@ JitScript::functionEnvironmentTemplates(JSFunction* fun) const {
 }
 
 void JitScript::setBaselineScriptImpl(JSScript* script,
-                                      BaselineScript* baselineScript) {
-  JSRuntime* rt = script->runtimeFromMainThread();
-  setBaselineScriptImpl(rt->gcContext(), script, baselineScript);
-}
+                                      BaselineScript* baselineScript,
+                                      ScriptState baselineState) {
+  checkBaselineState();
+  MOZ_ASSERT((baselineState == ScriptState::HasScript) == bool(baselineScript));
 
-void JitScript::setBaselineScriptImpl(JS::GCContext* gcx, JSScript* script,
-                                      BaselineScript* baselineScript) {
-  if (hasBaselineScript()) {
-    gcx->removeCellMemory(script, baselineScript_->allocBytes(),
-                          MemoryUse::BaselineScript);
-    baselineScript_.set(script->zone(), nullptr);
-  }
-
-  MOZ_ASSERT(ionScript_ == nullptr || ionScript_ == IonDisabledScriptPtr);
+  MOZ_ASSERT(ionState_ == ScriptState::None ||
+             ionState_ == ScriptState::Disabled);
 
   baselineScript_.set(script->zone(), baselineScript);
-  if (hasBaselineScript()) {
-    AddCellMemory(script, baselineScript_->allocBytes(),
-                  MemoryUse::BaselineScript);
-  }
+  baselineState_ = baselineState;
 
   script->resetWarmUpResetCounter();
-  script->updateJitCodeRaw(gcx->runtime());
+  script->updateJitCodeRaw(script->runtimeFromMainThread());
 }
 
-void JitScript::setIonScriptImpl(JSScript* script, IonScript* ionScript) {
+BaselineScript* JitScript::clearBaselineScript(JS::GCContext* gcx,
+                                               JSScript* script) {
+  MOZ_ASSERT(!gcx->isMarking() && !gcx->isSweeping() && !gcx->isFinalizing());
+
+  BaselineScript* baseline = baselineScript();
+  setBaselineScriptImpl(script, nullptr, ScriptState::None);
+  return baseline;
+}
+
+void JitScript::clearBaselineScriptOnFinalize(JS::GCContext* gcx) {
+  // No barrier is required if we are finalizing.
+  MOZ_ASSERT(gcx->isFinalizing());
+  baselineScript_.unbarrieredSet(nullptr);
+  baselineState_ = ScriptState::None;
+}
+
+void JitScript::setIonScriptImpl(JSScript* script, IonScript* ionScript,
+                                 ScriptState ionState) {
   JSRuntime* rt = script->runtimeFromMainThread();
-  setIonScriptImpl(rt->gcContext(), script, ionScript);
+  setIonScriptImpl(rt->gcContext(), script, ionScript, ionState);
 }
 
 void JitScript::setIonScriptImpl(JS::GCContext* gcx, JSScript* script,
-                                 IonScript* ionScript) {
-  MOZ_ASSERT_IF(ionScript != IonDisabledScriptPtr,
+                                 IonScript* ionScript, ScriptState ionState) {
+  checkIonState();
+  MOZ_ASSERT_IF(ionState != ScriptState::Disabled,
                 !baselineScript()->hasPendingIonCompileTask());
 
-  JS::Zone* zone = script->zone();
+  Zone* zone = script->zone();
   if (hasIonScript()) {
-    gcx->removeCellMemory(script, ionScript_->allocBytes(),
-                          MemoryUse::IonScript);
     ionScript_.set(zone, nullptr);
   }
 
   ionScript_.set(zone, ionScript);
+  ionState_ = ionState;
   MOZ_ASSERT_IF(hasIonScript(), hasBaselineScript());
-  if (hasIonScript()) {
-    AddCellMemory(script, ionScript_->allocBytes(), MemoryUse::IonScript);
-  }
 
   script->updateJitCodeRaw(gcx->runtime());
+}
+
+IonScript* JitScript::clearIonScript(JS::GCContext* gcx, JSScript* script) {
+  MOZ_ASSERT(!gcx->isMarking() && !gcx->isSweeping() && !gcx->isFinalizing());
+
+  IonScript* ion = ionScript();
+  setIonScriptImpl(gcx, script, nullptr, ScriptState::None);
+  return ion;
+}
+
+void JitScript::clearIonScriptOnFinalize(JS::GCContext* gcx) {
+  // No barrier is required if we are finalizing.
+  MOZ_ASSERT(gcx->isFinalizing());
+  ionScript_.unbarrieredSet(nullptr);
+  ionState_ = ScriptState::None;
 }
 
 #ifdef JS_STRUCTURED_SPEW
@@ -733,9 +795,18 @@ using StubHashMap = HashMap<ICCacheIRStub*, ICCacheIRStub*,
 
 static void MarkActiveICScriptsAndCopyStubs(
     JSContext* cx, const JitActivationIterator& activation,
-    ICStubSpace& newStubSpace, StubHashMap& alreadyClonedStubs) {
+    StubHashMap& alreadyClonedStubs) {
+  auto isPreservingCode = [](JSScript* script) {
+    return script->realm()->jitRealm().isPreservingCode();
+  };
+
   for (OnlyJSJitFrameIter iter(activation); !iter.done(); ++iter) {
     const JSJitFrameIter& frame = iter.frame();
+
+    if (frame.isScripted() && isPreservingCode(frame.script())) {
+      continue;
+    }
+
     switch (frame.type()) {
       case FrameType::BaselineJS:
         frame.script()->jitScript()->icScript()->setActive();
@@ -748,28 +819,28 @@ static void MarkActiveICScriptsAndCopyStubs(
       case FrameType::BaselineStub: {
         auto* layout = reinterpret_cast<BaselineStubFrameLayout*>(frame.fp());
         if (layout->maybeStubPtr() && !layout->maybeStubPtr()->isFallback()) {
-          ICCacheIRStub* stub = layout->maybeStubPtr()->toCacheIRStub();
-          auto lookup = alreadyClonedStubs.lookupForAdd(stub);
-          if (!lookup) {
-            ICCacheIRStub* newStub = stub->clone(cx->runtime(), newStubSpace);
-            AutoEnterOOMUnsafeRegion oomUnsafe;
-            if (!alreadyClonedStubs.add(lookup, stub, newStub)) {
-              oomUnsafe.crash("MarkActiveICScriptsAndCopyStubs");
+          // The stub belongs to the caller's JitScript, so clone it into the
+          // stub space for the caller's realm.
+          OnlyJSJitFrameIter callerIter(iter);
+          ++callerIter;
+          MOZ_RELEASE_ASSERT(callerIter.frame().type() ==
+                             FrameType::BaselineJS);
+          JSScript* callerScript = callerIter.frame().script();
+          if (!isPreservingCode(callerScript)) {
+            ICCacheIRStub* stub = layout->maybeStubPtr()->toCacheIRStub();
+            auto lookup = alreadyClonedStubs.lookupForAdd(stub);
+            if (!lookup) {
+              ICStubSpace& newStubSpace =
+                  *callerScript->realm()->jitRealm().stubSpace();
+              ICCacheIRStub* newStub =
+                  stub->clone(cx->runtime(), newStubSpace,
+                              ICCacheIRStub::ICScriptHandling::MarkActive);
+              AutoEnterOOMUnsafeRegion oomUnsafe;
+              if (!alreadyClonedStubs.add(lookup, stub, newStub)) {
+                oomUnsafe.crash("MarkActiveICScriptsAndCopyStubs");
+              }
             }
-          }
-          layout->setStubPtr(lookup->value());
-
-          // If this is a trial-inlining call site, also preserve the callee
-          // ICScript. Inlined constructor calls invoke CreateThisFromIC (which
-          // can trigger GC) before using the inlined ICScript.
-          JSJitFrameIter parentFrame(frame);
-          ++parentFrame;
-          BaselineFrame* blFrame = parentFrame.baselineFrame();
-          jsbytecode* pc;
-          parentFrame.baselineScriptAndPc(nullptr, &pc);
-          uint32_t pcOffset = blFrame->script()->pcToOffset(pc);
-          if (blFrame->icScript()->hasInlinedChild(pcOffset)) {
-            blFrame->icScript()->findInlinedChild(pcOffset)->setActive();
+            layout->setStubPtr(lookup->value());
           }
         }
         break;
@@ -780,7 +851,9 @@ static void MarkActiveICScriptsAndCopyStubs(
               frame.exitFrame()->as<LazyLinkExitFrameLayout>();
           JSScript* script =
               ScriptFromCalleeToken(ll->jsFrame()->calleeToken());
-          script->jitScript()->icScript()->setActive();
+          if (!isPreservingCode(script)) {
+            script->jitScript()->icScript()->setActive();
+          }
         }
         break;
       case FrameType::Bailout:
@@ -802,8 +875,7 @@ static void MarkActiveICScriptsAndCopyStubs(
   }
 }
 
-void jit::MarkActiveICScriptsAndCopyStubs(Zone* zone,
-                                          ICStubSpace& newStubSpace) {
+void jit::MarkActiveICScriptsAndCopyStubs(Zone* zone) {
   if (zone->isAtomsZone()) {
     return;
   }
@@ -811,8 +883,7 @@ void jit::MarkActiveICScriptsAndCopyStubs(Zone* zone,
   JSContext* cx = TlsContext.get();
   for (JitActivationIterator iter(cx); !iter.done(); ++iter) {
     if (iter->compartment()->zone() == zone) {
-      MarkActiveICScriptsAndCopyStubs(cx, iter, newStubSpace,
-                                      alreadyClonedStubs);
+      MarkActiveICScriptsAndCopyStubs(cx, iter, alreadyClonedStubs);
     }
   }
 }
@@ -833,7 +904,8 @@ InliningRoot* JitScript::getOrCreateInliningRoot(JSContext* cx,
 }
 
 gc::AllocSite* ICScript::getOrCreateAllocSite(JSScript* outerScript,
-                                              uint32_t pcOffset) {
+                                              uint32_t pcOffset,
+                                              const gc::AutoMarkingLock& lock) {
   // The script must be the outer script.
   MOZ_ASSERT(outerScript->jitScript()->icScript() == this ||
              (inliningRoot() && inliningRoot()->owningScript() == outerScript));
@@ -842,47 +914,68 @@ gc::AllocSite* ICScript::getOrCreateAllocSite(JSScript* outerScript,
   MOZ_ASSERT_IF(pcOffset != gc::AllocSite::EnvSitePCOffset,
                 pcOffset < bytecodeSize());
 
-  for (gc::AllocSite* site : allocSites_) {
-    if (site->pcOffset() == pcOffset) {
-      MOZ_ASSERT(site->isNormal());
-      MOZ_ASSERT(site->script() == outerScript);
-      MOZ_ASSERT(site->traceKind() == JS::TraceKind::Object);
-      return site;
-    }
+  size_t index;
+  if (mozilla::BinarySearchIf(
+          allocSites_, 0, allocSites_.length(),
+          [pcOffset](gc::AllocSite* site) {
+            uint32_t offset = site->pcOffset();
+            return pcOffset == offset ? 0 : (pcOffset < offset ? -1 : 1);
+          },
+          &index)) {
+    gc::AllocSite* site = allocSites_[index];
+    MOZ_ASSERT(site->isNormal());
+    MOZ_ASSERT(site->script() == outerScript);
+    MOZ_ASSERT(site->traceKind() == JS::TraceKind::Object);
+    return site;
   }
 
+  Zone* zone = outerScript->zone();
   Nursery& nursery = outerScript->runtimeFromMainThread()->gc.nursery();
   if (!nursery.canCreateAllocSite()) {
     // Don't block attaching an optimized stub, but don't process allocations
     // for this site.
-    return outerScript->zone()->unknownAllocSite(JS::TraceKind::Object);
+    return zone->unknownAllocSite(JS::TraceKind::Object);
   }
 
   if (!allocSites_.reserve(allocSites_.length() + 1)) {
     return nullptr;
   }
 
-  auto* site = allocSitesSpace_.new_<gc::AllocSite>(
-      outerScript->zone(), outerScript, pcOffset, JS::TraceKind::Object);
+  auto* site = allocSitesSpace_.new_<gc::AllocSite>(zone, outerScript, pcOffset,
+                                                    JS::TraceKind::Object);
   if (!site) {
     return nullptr;
   }
 
-  allocSites_.infallibleAppend(site);
+  MOZ_ALWAYS_TRUE(allocSites_.insert(allocSites_.begin() + index, site));
+
+#ifdef DEBUG
+  static constexpr size_t MaxSitesToCheck = 16;
+  size_t begin = 0;
+  size_t end = allocSites_.length();
+  if (end > MaxSitesToCheck) {
+    begin = index > 0 ? index - 1 : 0;
+    end = std::min(index + 2, end);
+  }
+  for (size_t i = begin + 1; i < end; i++) {
+    MOZ_ASSERT(allocSites_[i - 1]->pcOffset() < allocSites_[i]->pcOffset());
+  }
+#endif
 
   nursery.noteAllocSiteCreated();
 
   return site;
 }
 
-void ICScript::ensureEnvAllocSite(JSScript* outerScript) {
+void ICScript::ensureEnvAllocSite(JSScript* outerScript,
+                                  const gc::AutoMarkingLock& lock) {
   if (envAllocSite_) {
     return;
   }
 
   // Use a dummy offset for this site.
   uint32_t pcoffset = gc::AllocSite::EnvSitePCOffset;
-  gc::AllocSite* site = getOrCreateAllocSite(outerScript, pcoffset);
+  gc::AllocSite* site = getOrCreateAllocSite(outerScript, pcoffset, lock);
   if (!site) {
     // Use the unknown site on failure.
     site = outerScript->zone()->unknownAllocSite(JS::TraceKind::Object);
@@ -930,7 +1023,7 @@ void JitScript::addSizeOfIncludingThis(mozilla::MallocSizeOf mallocSizeOf,
                                        size_t* data, size_t* allocSites) const {
   *data += mallocSizeOf(this);
 
-  forEachICScript([=](const ICScript* script) {
+  forEachICScript([=, this](const ICScript* script) {
     // |data| already includes the outer ICScript because it's part of the
     // JitScript.
     if (script != &icScript_) {
@@ -965,13 +1058,69 @@ JitScript* ICScript::outerJitScript() {
 //    changes from 0.
 // 4. The hash will change if the failure count of the fallback stub
 //    changes from 0.
-HashNumber ICScript::hash() {
+// 5. The hash will change if the set of shapes stored in ShapeListSnapshot
+//    is changed by stub folding or GC (the shapes in ShapeListObject are weak
+//    pointers).
+HashNumber ICScript::hash(JSContext* cx) {
   HashNumber h = 0;
   for (size_t i = 0; i < numICEntries(); i++) {
     ICStub* stub = icEntry(i).firstStub();
+    ICFallbackStub* fallback = fallbackStub(i);
 
     // Hash the address of the first stub.
     h = mozilla::AddToHash(h, stub);
+
+    // Hash shapes snapshotted in ShapeListSnapshot for GuardMultipleShapes.
+    if (!stub->isFallback() && fallback->mayHaveFoldedStub()) {
+      const CacheIRStubInfo* stubInfo = stub->toCacheIRStub()->stubInfo();
+      CacheIRReader reader(stubInfo);
+      while (reader.more()) {
+        CacheOp op = reader.readOp();
+        switch (op) {
+          case CacheOp::GuardMultipleShapes: {
+            auto args = reader.argsForGuardMultipleShapes();
+            JSObject* shapes =
+                stubInfo->getStubField<StubField::Type::JSObject>(
+                    stub->toCacheIRStub(), args.shapesOffset);
+            auto* shapesObject = &shapes->as<ShapeListObject>();
+            size_t numShapes = shapesObject->length();
+            if (ShapeListSnapshot::shouldSnapshot(numShapes)) {
+              for (size_t i = 0; i < numShapes; i++) {
+                Shape* shape = shapesObject->getUnbarriered(i);
+                h = mozilla::AddToHash(h, shape);
+              }
+              // Also include the GC number to handle the case where we bail
+              // out, add an additional shape, remove this new shape during GC,
+              // and then recompile with the current set of shapes.
+              // See bug 2002447.
+              h = mozilla::AddToHash(h, cx->runtime()->gc.majorGCCount());
+            }
+            break;
+          }
+          case CacheOp::GuardMultipleShapesToOffset: {
+            auto args = reader.argsForGuardMultipleShapesToOffset();
+            JSObject* shapes =
+                stubInfo->getStubField<StubField::Type::JSObject>(
+                    stub->toCacheIRStub(), args.shapesOffset);
+            auto* shapesObject = &shapes->as<ShapeListWithOffsetsObject>();
+            size_t numShapes = shapesObject->numShapes();
+            if (ShapeListSnapshot::shouldSnapshot(numShapes)) {
+              for (size_t i = 0; i < numShapes; i++) {
+                Shape* shape = shapesObject->getShapeUnbarriered(i);
+                h = mozilla::AddToHash(h, shape);
+                h = mozilla::AddToHash(h, shapesObject->getOffset(i));
+              }
+              // See GuardMultipleShapes above.
+              h = mozilla::AddToHash(h, cx->runtime()->gc.majorGCCount());
+            }
+            break;
+          }
+          default:
+            reader.skip(CacheIROpInfos[size_t(op)].argLength);
+            break;
+        }
+      }
+    }
 
     // Hash whether subsequent stubs have entry count 0.
     if (!stub->isFallback()) {

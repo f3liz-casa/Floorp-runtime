@@ -3,141 +3,64 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
+import { NetworkGeoPositionObject } from "moz-src:///dom/system/NetworkGeoPosition.sys.mjs";
 
 const lazy = {};
 
 ChromeUtils.defineESModuleGetters(lazy, {
-  LocationHelper: "resource://gre/modules/LocationHelper.sys.mjs",
+  LocationHelper: "moz-src:///dom/base/LocationHelper.sys.mjs",
   clearTimeout: "resource://gre/modules/Timer.sys.mjs",
+  NetworkGeolocationCache:
+    "moz-src:///dom/system/NetworkGeolocationCache.sys.mjs",
   setTimeout: "resource://gre/modules/Timer.sys.mjs",
 });
 
 // GeolocationPositionError has no interface object, so we can't use that here.
 const POSITION_UNAVAILABLE = 2;
 
-XPCOMUtils.defineLazyPreferenceGetter(
-  lazy,
-  "gLoggingEnabled",
-  "geo.provider.network.logging.enabled",
-  false
+ChromeUtils.defineLazyGetter(lazy, "log", () =>
+  console.createInstance({
+    maxLogLevelPref: "geo.provider.network.loglevel",
+    logModule: "NetworkGeolocationProvider",
+  })
 );
 
-function LOG(aMsg) {
-  if (lazy.gLoggingEnabled) {
-    dump("*** WIFI GEO: " + aMsg + "\n");
+// Registrable domains of the network geolocation services we report on
+// individually, mapped to their geolocation.network_provider Glean label.
+const KNOWN_PROVIDER_DOMAINS = new Map([
+  ["googleapis.com", "google"],
+  ["beacondb.net", "beacondb"],
+]);
+
+/**
+ * Categorize the configured network geolocation endpoint for telemetry.
+ *
+ * @param   {string} url The url
+ * @returns {string} The geolocation.network_provider label to record:
+ *                   a value in KNOWN_PROVIDER_DOMAINS, "other" for an
+ *                   unrecognized host, or "unknown" if the URL has no host we
+ *                   can parse.
+ */
+export function networkProviderLabel(url) {
+  let host;
+  try {
+    host = Services.io.newURI(url).host;
+  } catch {
+    return "unknown";
   }
-}
 
-function CachedRequest(loc, wifiList) {
-  this.location = loc;
+  if (!host) {
+    return "unknown";
+  }
 
-  let wifis = new Set();
-  if (wifiList) {
-    for (let i = 0; i < wifiList.length; i++) {
-      wifis.add(wifiList[i].macAddress);
+  for (let [domain, label] of KNOWN_PROVIDER_DOMAINS) {
+    if (host == domain || host.endsWith("." + domain)) {
+      return label;
     }
   }
 
-  this.hasWifis = () => wifis.size > 0;
-
-  // if 50% of the SSIDS match
-  this.isWifiApproxEqual = function (wifiList) {
-    if (!this.hasWifis()) {
-      return false;
-    }
-
-    // if either list is a 50% subset of the other, they are equal
-    let common = 0;
-    for (let i = 0; i < wifiList.length; i++) {
-      if (wifis.has(wifiList[i].macAddress)) {
-        common++;
-      }
-    }
-    let kPercentMatch = 0.5;
-    return common >= Math.max(wifis.size, wifiList.length) * kPercentMatch;
-  };
-
-  this.isGeoip = function () {
-    return !this.hasWifis();
-  };
+  return "other";
 }
-
-/** @type {CachedRequest?} */
-var gCachedRequest = null;
-var gDebugCacheReasoning = ""; // for logging the caching logic
-
-// This function serves two purposes:
-// 1) do we have a cached request
-// 2) is the cached request better than what newWifiList will obtain
-// If the cached request exists, and we know it to have greater accuracy
-// by the nature of its origin (wifi/geoip), use its cached location.
-//
-// If there is more source info than the cached request had, return false
-// In other cases, MLS is known to produce better/worse accuracy based on the
-// inputs, so base the decision on that.
-function isCachedRequestMoreAccurateThanServerRequest(newWifiList) {
-  gDebugCacheReasoning = "";
-  let isNetworkRequestCacheEnabled = Services.prefs.getBoolPref(
-    "geo.provider.network.debug.requestCache.enabled",
-    true
-  );
-  // Mochitest needs this pref to simulate request failure
-  if (!isNetworkRequestCacheEnabled) {
-    gCachedRequest = null;
-  }
-
-  if (!gCachedRequest || !isNetworkRequestCacheEnabled) {
-    gDebugCacheReasoning = "No cached data";
-    return false;
-  }
-
-  if (!newWifiList) {
-    gDebugCacheReasoning = "New req. is GeoIP.";
-    return true;
-  }
-
-  let hasEqualWifis = false;
-  if (newWifiList) {
-    hasEqualWifis = gCachedRequest.isWifiApproxEqual(newWifiList);
-  }
-
-  gDebugCacheReasoning = `EqualWifis: ${hasEqualWifis}`;
-
-  if (gCachedRequest.hasWifis() && hasEqualWifis) {
-    gDebugCacheReasoning += ", Wifi only.";
-    return true;
-  }
-
-  return false;
-}
-
-function NetworkGeoCoordsObject(lat, lon, acc) {
-  this.latitude = lat;
-  this.longitude = lon;
-  this.accuracy = acc;
-
-  // Neither GLS nor MLS return the following properties, so set them to NaN
-  // here. nsGeoPositionCoords will convert NaNs to null for optional properties
-  // of the JavaScript Coordinates object.
-  this.altitude = NaN;
-  this.altitudeAccuracy = NaN;
-  this.heading = NaN;
-  this.speed = NaN;
-}
-
-NetworkGeoCoordsObject.prototype = {
-  QueryInterface: ChromeUtils.generateQI(["nsIDOMGeoPositionCoords"]),
-};
-
-function NetworkGeoPositionObject(lat, lng, acc) {
-  this.coords = new NetworkGeoCoordsObject(lat, lng, acc);
-  this.address = null;
-  this.timestamp = Date.now();
-}
-
-NetworkGeoPositionObject.prototype = {
-  QueryInterface: ChromeUtils.generateQI(["nsIDOMGeoPosition"]),
-};
 
 export function NetworkGeolocationProvider() {
   /*
@@ -160,9 +83,31 @@ export function NetworkGeolocationProvider() {
     true
   );
 
+  // Upper bound for the exponential backoff applied to the repeating request
+  // timer after consecutive network failures.
+  XPCOMUtils.defineLazyPreferenceGetter(
+    this,
+    "_backoffMaxMs",
+    "geo.provider.network.backoffMaxMs",
+    20 * 1000 // 20sec
+  );
+
+  // Rate at which to scale the repeating request timer duration after
+  // consecutive network failures.
+  XPCOMUtils.defineLazyPreferenceGetter(
+    this,
+    "_backoffScale",
+    "geo.provider.network.backoffScale",
+    1.1 // 10% increase
+  );
+
   this.wifiService = null;
   this.timer = null;
   this.started = false;
+  this._shutdownController = null;
+  // Current repeating-timer interval; grows on failure (up to _backoffMaxMs),
+  // resets to _wifiMonitorTimeout on a new request or a success.
+  this._currentTimerInterval = null;
 }
 
 NetworkGeolocationProvider.prototype = {
@@ -186,23 +131,53 @@ NetworkGeolocationProvider.prototype = {
       this.timer.cancel();
       this.timer = null;
     }
+    // A request that settles after shutdown() must not re-arm the timer.
+    if (!this.started) {
+      return;
+    }
+    if (this._currentTimerInterval == null) {
+      this._currentTimerInterval = this._wifiMonitorTimeout;
+    }
     // Wifi thread triggers NetworkGeolocationProvider to proceed. With no wifi,
-    // do manual timeout.
+    // do manual timeout. The interval is extended by _increaseBackoff() while
+    // requests are failing and restored by _resetBackoff().
     this.timer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
     this.timer.initWithCallback(
       this,
-      this._wifiMonitorTimeout,
+      this._currentTimerInterval,
       this.timer.TYPE_REPEATING_SLACK
     );
   },
 
+  _resetBackoff() {
+    this._currentTimerInterval = this._wifiMonitorTimeout;
+  },
+
+  _increaseBackoff() {
+    let current = this._currentTimerInterval || this._wifiMonitorTimeout;
+    this._currentTimerInterval = Math.min(
+      current * this._backoffScale,
+      this._backoffMaxMs
+    );
+  },
+
   startup() {
-    LOG("startup called.");
+    lazy.log.debug("startup called.");
+
+    // startup() may be called again for each new geolocation request (per
+    // nsIGeolocationProvider). Treat it as a fresh request and restart the
+    // failure backoff so the request is served at the normal cadence instead
+    // of waiting out a prior failure's backoff.
+    this._resetBackoff();
+
     if (this.started) {
+      // Already running: re-arm the repeating timer at the reset interval.
+      this.resetTimer();
       return;
     }
 
     this.started = true;
+    this._shutdownController = new AbortController();
 
     if (this.isWifiScanningEnabled) {
       if (this.wifiService) {
@@ -218,21 +193,17 @@ NetworkGeolocationProvider.prototype = {
   },
 
   watch(c) {
-    LOG("watch called");
+    lazy.log.debug("watch called");
     this.listener = c;
     this.notify();
     this.resetTimer();
   },
 
   shutdown() {
-    LOG("shutdown called");
+    lazy.log.debug("shutdown called");
     if (!this.started) {
       return;
     }
-
-    // Without clearing this, we could end up using the cache almost indefinitely
-    // TODO: add logic for cache lifespan, for now just be safe and clear it
-    gCachedRequest = null;
 
     if (this.timer) {
       this.timer.cancel();
@@ -243,6 +214,8 @@ NetworkGeolocationProvider.prototype = {
       this.wifiService.stopWatching(this);
       this.wifiService = null;
     }
+
+    this._shutdownController.abort();
 
     this.listener = null;
     this.started = false;
@@ -271,7 +244,7 @@ NetworkGeolocationProvider.prototype = {
   },
 
   onError(code) {
-    LOG("wifi error: " + code);
+    lazy.log.debug("wifi error: " + code);
     this.sendLocationRequest(null);
   },
 
@@ -279,7 +252,7 @@ NetworkGeolocationProvider.prototype = {
     if (!this.listener) {
       return;
     }
-    LOG("onStatus called." + statusMessage);
+    lazy.log.debug("onStatus called." + statusMessage);
 
     if (statusMessage && this.listener.notifyStatus) {
       this.listener.notifyStatus(statusMessage);
@@ -320,32 +293,49 @@ NetworkGeolocationProvider.prototype = {
    */
   async sendLocationRequest(wifiData) {
     let data = { wifiAccessPoints: undefined };
+    // Zero or one entry means lookup is only by our own IP address.
     if (wifiData && wifiData.length >= 2) {
       data.wifiAccessPoints = wifiData;
     }
 
-    let useCached = isCachedRequestMoreAccurateThanServerRequest(
+    let cachedLocation = await lazy.NetworkGeolocationCache.getValidLocation(
       data.wifiAccessPoints
     );
 
-    LOG("Use request cache:" + useCached + " reason:" + gDebugCacheReasoning);
+    lazy.log.debug(
+      "Use request cache:" +
+        !!cachedLocation +
+        " reason:" +
+        lazy.NetworkGeolocationCache.debugReason
+    );
 
-    if (useCached) {
-      gCachedRequest.location.timestamp = Date.now();
+    if (cachedLocation) {
+      Glean.geolocation.geolocationCacheHit.NetworkGeolocationProvider.add();
+
+      cachedLocation.timestamp = Date.now();
       if (this.listener) {
-        this.listener.update(gCachedRequest.location);
+        this.listener.update(cachedLocation);
       }
       return;
     }
 
     // From here on, do a network geolocation request //
     let url = Services.urlFormatter.formatURLPref("geo.provider.network.url");
-    LOG("Sending request");
 
     let result;
     try {
-      result = await this.makeRequest(url, wifiData);
-      LOG(
+      // formatURLPref() returns about:blank for a pref without a value.
+      if (!url || url == "about:blank") {
+        throw new Error("No network geolocation service URL is configured");
+      }
+
+      let logStr = data.wifiAccessPoints ? " with wifi APs" : "";
+      lazy.log.info(
+        `Sending IP-address-based geolocation request${logStr} to network service: ${url}`
+      );
+
+      result = await this.fetchLocation(url, wifiData);
+      lazy.log.info(
         `geo provider reported: ${result.location.lng}:${result.location.lat}`
       );
       let newLocation = new NetworkGeoPositionObject(
@@ -358,19 +348,32 @@ NetworkGeolocationProvider.prototype = {
         this.listener.update(newLocation);
       }
 
-      gCachedRequest = new CachedRequest(newLocation, data.wifiAccessPoints);
+      lazy.NetworkGeolocationCache.store(newLocation, data.wifiAccessPoints);
+
+      // Recovered: if we had backed off, return the timer to normal cadence.
+      if (this._currentTimerInterval !== this._wifiMonitorTimeout) {
+        this._resetBackoff();
+        this.resetTimer();
+      }
     } catch (err) {
-      LOG("Location request hit error: " + err.name);
+      lazy.log.error("Location request hit error: " + err.name);
       console.error(err);
       if (err.name == "AbortError") {
         this.onStatus(true, "xhr-timeout");
       } else {
         this.onStatus(true, "xhr-error");
       }
+      // Slow down the repeating retry timer while the endpoint keeps failing,
+      // to avoid hammering it (and draining battery). Capped at _backoffMaxMs.
+      let prevInterval = this._currentTimerInterval;
+      this._increaseBackoff();
+      if (this._currentTimerInterval !== prevInterval) {
+        this.resetTimer();
+      }
     }
   },
 
-  async makeRequest(url, wifiData) {
+  async fetchLocation(url, wifiData) {
     this.onStatus(false, "xhr-start");
 
     let fetchController = new AbortController();
@@ -378,7 +381,10 @@ NetworkGeolocationProvider.prototype = {
       method: "POST",
       headers: { "Content-Type": "application/json; charset=UTF-8" },
       credentials: "omit",
-      signal: fetchController.signal,
+      signal: AbortSignal.any([
+        fetchController.signal,
+        this._shutdownController.signal,
+      ]),
     };
 
     if (wifiData) {
@@ -387,20 +393,52 @@ NetworkGeolocationProvider.prototype = {
 
     let timeoutId = lazy.setTimeout(
       () => fetchController.abort(),
-      Services.prefs.getIntPref("geo.provider.network.timeout")
+      Services.prefs.getIntPref("geo.provider.network.timeout", 60000)
     );
 
-    let req = await fetch(url, fetchOpts);
-    lazy.clearTimeout(timeoutId);
+    let isWifi = wifiData && wifiData.length >= 2;
+    let label = isWifi ? "network_wifi_and_ip" : "network_ip";
+    Glean.geolocation.geolocationService[label].add();
+    Glean.geolocation.networkProvider[networkProviderLabel(url)].add();
 
-    if (!req.ok) {
+    let response;
+    try {
+      response = await fetch(url, fetchOpts);
+    } catch (err) {
+      Glean.geolocation.networkFailures[label].add();
+      throw err;
+    } finally {
+      lazy.clearTimeout(timeoutId);
+    }
+
+    if (!response.ok) {
+      Glean.geolocation.networkFailures[label].add();
       throw new Error(
-        `The geolocation provider returned a non-ok status ${req.status}`,
-        { cause: await req.text() }
+        `The geolocation provider returned a non-ok status ${response.status}`,
+        { cause: await response.text() }
       );
     }
 
-    let result = req.json();
+    let result;
+    try {
+      result = await response.json();
+    } catch (err) {
+      Glean.geolocation.networkFailures[label].add();
+      throw new Error("The geolocation provider returned a non-JSON response", {
+        cause: err,
+      });
+    }
+
+    if (
+      typeof result?.location?.lat != "number" ||
+      typeof result.location.lng != "number"
+    ) {
+      Glean.geolocation.networkFailures[label].add();
+      throw new Error(
+        "The geolocation provider returned a response without a location"
+      );
+    }
+
     return result;
   },
 };

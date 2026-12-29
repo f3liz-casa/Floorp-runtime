@@ -3,7 +3,10 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
-use core::{fmt, mem};
+use core::{
+    fmt::{self, Write as _},
+    mem,
+};
 
 use super::{
     help,
@@ -46,31 +49,35 @@ pub(crate) const F2U64_FUNCTION: &str = "naga_f2u64";
 pub(crate) const IMAGE_SAMPLE_BASE_CLAMP_TO_EDGE_FUNCTION: &str =
     "nagaTextureSampleBaseClampToEdge";
 pub(crate) const IMAGE_LOAD_EXTERNAL_FUNCTION: &str = "nagaTextureLoadExternal";
+pub(crate) const RAY_QUERY_TRACKER_VARIABLE_PREFIX: &str = "naga_query_init_tracker_for_";
+/// Prefix for variables in a naga statement
+pub(crate) const INTERNAL_PREFIX: &str = "naga_";
 
 enum Index {
     Expression(Handle<crate::Expression>),
     Static(u32),
 }
 
-struct EpStructMember {
-    name: String,
-    ty: Handle<crate::Type>,
+pub(super) struct EpStructMember {
+    pub(super) name: String,
+    pub(super) ty: Handle<crate::Type>,
     // technically, this should always be `Some`
     // (we `debug_assert!` this in `write_interface_struct`)
-    binding: Option<crate::Binding>,
-    index: u32,
+    pub(super) binding: Option<crate::Binding>,
+    pub(super) index: u32,
 }
 
 /// Structure contains information required for generating
 /// wrapped structure of all entry points arguments
-struct EntryPointBinding {
+pub(super) struct EntryPointBinding {
     /// Name of the fake EP argument that contains the struct
     /// with all the flattened input data.
-    arg_name: String,
+    pub(super) arg_name: String,
     /// Generated structure name
-    ty_name: String,
+    pub(super) ty_name: String,
     /// Members of generated structure
-    members: Vec<EpStructMember>,
+    pub(super) members: Vec<EpStructMember>,
+    pub(super) local_invocation_index_name: Option<String>,
 }
 
 pub(super) struct EntryPointInterface {
@@ -78,11 +85,14 @@ pub(super) struct EntryPointInterface {
     /// struct with members sorted by binding.
     /// The `EntryPointBinding::members` array is sorted by index,
     /// so that we can walk it in `write_ep_arguments_initialization`.
-    input: Option<EntryPointBinding>,
+    pub(crate) input: Option<EntryPointBinding>,
     /// If `Some`, the output of an entry point is flattened.
     /// The `EntryPointBinding::members` array is sorted by binding,
     /// So that we can walk it in `Statement::Return` handler.
-    output: Option<EntryPointBinding>,
+    pub(crate) output: Option<EntryPointBinding>,
+    pub(crate) mesh_vertices: Option<EntryPointBinding>,
+    pub(crate) mesh_primitives: Option<EntryPointBinding>,
+    pub(crate) mesh_indices: Option<EntryPointBinding>,
 }
 
 #[derive(Clone, Eq, PartialEq, PartialOrd, Ord)]
@@ -103,9 +113,19 @@ impl InterfaceKey {
 }
 
 #[derive(Copy, Clone, PartialEq)]
-enum Io {
+pub(super) enum Io {
     Input,
     Output,
+    MeshVertices,
+    MeshPrimitives,
+}
+
+/// Argument list for nested entry points
+pub(super) struct NestedEntryPointArgs {
+    /// Arguments literally declared by the user
+    pub user_args: Vec<String>,
+    pub task_payload: Option<String>,
+    pub local_invocation_index: String,
 }
 
 const fn is_subgroup_builtin_binding(binding: &Option<crate::Binding>) -> bool {
@@ -119,6 +139,15 @@ const fn is_subgroup_builtin_binding(binding: &Option<crate::Binding>) -> bool {
             | crate::BuiltIn::NumSubgroups
             | crate::BuiltIn::SubgroupId
     )
+}
+
+/// The invocations that share the zero initialization of workgroup variables.
+#[derive(Clone, Copy)]
+struct WorkgroupInitInvocations<'a> {
+    /// Name of the local invocation index.
+    local_index: &'a str,
+    /// Number of invocations in the workgroup.
+    workgroup_size: u32,
 }
 
 /// Information for how to generate a `binding_array<sampler>` access.
@@ -140,6 +169,7 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
             options,
             pipeline_options,
             entry_point_io: crate::FastHashMap::default(),
+            early_depth_test: None,
             named_expressions: crate::NamedExpressions::default(),
             wrapped: super::Wrapped::default(),
             written_committed_intersection: false,
@@ -147,6 +177,8 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
             continue_ctx: back::continue_forward::ContinueCtx::default(),
             temp_access_chain: Vec::new(),
             need_bake_expressions: Default::default(),
+            function_task_payload_var: Default::default(),
+            immediate_raw_names: crate::FastHashMap::default(),
         }
     }
 
@@ -155,7 +187,8 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
         self.namer.reset(
             module,
             &super::keywords::RESERVED_SET,
-            super::keywords::RESERVED_CASE_INSENSITIVE,
+            proc::KeywordSet::empty(),
+            &super::keywords::RESERVED_CASE_INSENSITIVE_SET,
             super::keywords::RESERVED_PREFIXES,
             &mut self.names,
         );
@@ -166,6 +199,8 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
         self.written_candidate_intersection = false;
         self.continue_ctx.clear();
         self.need_bake_expressions.clear();
+        self.function_task_payload_var.clear();
+        self.immediate_raw_names.clear();
     }
 
     /// Generates statements to be inserted immediately before and at the very
@@ -214,6 +249,15 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
             let min_ref_count = func.expressions[exp_handle].bake_ref_count();
             if min_ref_count <= expr_info.ref_count {
                 self.need_bake_expressions.insert(exp_handle);
+            }
+            if let Expression::Load { pointer } = *expr {
+                if info[pointer]
+                    .ty
+                    .inner_with(&module.types)
+                    .is_atomic_pointer(&module.types)
+                {
+                    self.need_bake_expressions.insert(exp_handle);
+                }
             }
 
             if let Expression::Math { fun, arg, arg1, .. } = *expr {
@@ -297,6 +341,13 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
     ) -> Result<super::ReflectionInfo, Error> {
         self.reset(module);
 
+        if module.uses_mesh_shaders() && self.options.shader_model < ShaderModel::V6_5 {
+            return Err(Error::ShaderModelTooLow(
+                "mesh shaders".to_string(),
+                ShaderModel::V6_5,
+            ));
+        }
+
         // Write special constants, if needed
         if let Some(ref bt) = self.options.special_constants_binding {
             writeln!(self.out, "struct {SPECIAL_CBUF_TYPE} {{")?;
@@ -334,6 +385,9 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
             writeln!(self.out)?;
         }
 
+        let ep_range = get_entry_points(module, self.pipeline_options.entry_point.as_ref())
+            .map_err(|(stage, name)| Error::EntryPointNotFound(stage, name))?;
+
         // Save all entry point output types
         let ep_results = module
             .entry_points
@@ -363,13 +417,16 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                     }
                 });
 
-                self.write_struct(
-                    module,
-                    handle,
-                    members,
-                    span,
-                    ep_result.map(|r| (r.0, Io::Output)),
-                )?;
+                let early_depth_test = shared_early_depth_test(module, ep_range.clone(), handle);
+                self.with_early_depth_test(early_depth_test, |this| {
+                    this.write_struct(
+                        module,
+                        handle,
+                        members,
+                        span,
+                        ep_result.map(|r| (r.0, Io::Output)),
+                    )
+                })?;
                 writeln!(self.out)?;
             }
         }
@@ -398,25 +455,19 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
             self.write_global(module, global)?;
         }
 
+        // Write the functions that assemble the values of immediates
+        self.write_immediate_constructors(module)?;
+
         if !module.global_variables.is_empty() {
             // Add extra newline for readability
             writeln!(self.out)?;
         }
 
-        let ep_range = get_entry_points(module, self.pipeline_options.entry_point.as_ref())
-            .map_err(|(stage, name)| Error::EntryPointNotFound(stage, name))?;
-
         // Write all entry points wrapped structs
         for index in ep_range.clone() {
             let ep = &module.entry_points[index];
             let ep_name = self.names[&NameKey::EntryPoint(index as u16)].clone();
-            let ep_io = self.write_ep_interface(
-                module,
-                &ep.function,
-                ep.stage,
-                &ep_name,
-                fragment_entry_point,
-            )?;
+            let ep_io = self.write_ep_interface(module, ep, &ep_name, fragment_entry_point)?;
             self.entry_point_io.insert(index, ep_io);
         }
 
@@ -441,7 +492,7 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                             _ => false,
                         })
                 {
-                    log::info!(
+                    log::debug!(
                         "Skipping function {:?} (name {:?}) because global {:?} is inaccessible",
                         handle,
                         function.name,
@@ -461,7 +512,7 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
 
             self.write_wrapped_functions(module, &ctx)?;
 
-            self.write_function(module, name.as_str(), function, &ctx, info)?;
+            self.write_function(module, name.as_str(), function, &ctx, info, String::new())?;
 
             writeln!(self.out)?;
         }
@@ -507,18 +558,34 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
 
             self.write_wrapped_functions(module, &ctx)?;
 
-            if ep.stage == ShaderStage::Compute {
+            // Mesh/task shaders have a wrapper entry point which is declared after the "main"
+            // user-written function. We therefore cannot always just document the next function.
+            let mut attribute_string = String::new();
+            if ep.stage.compute_like() {
                 // HLSL is calling workgroup size "num threads"
                 let num_threads = ep.workgroup_size;
                 writeln!(
-                    self.out,
+                    attribute_string,
                     "[numthreads({}, {}, {})]",
                     num_threads[0], num_threads[1], num_threads[2]
                 )?;
             }
+            if ep.stage == ShaderStage::Fragment
+                && ep.early_depth_test == Some(crate::EarlyDepthTest::Force)
+            {
+                writeln!(attribute_string, "[earlydepthstencil]")?;
+            }
+            if let Some(ref info) = ep.mesh_info {
+                let topology_str = match info.topology {
+                    crate::MeshOutputTopology::Points => unreachable!(),
+                    crate::MeshOutputTopology::Lines => "line",
+                    crate::MeshOutputTopology::Triangles => "triangle",
+                };
+                writeln!(attribute_string, "[outputtopology(\"{topology_str}\")]")?;
+            }
 
             let name = self.names[&NameKey::EntryPoint(index as u16)].clone();
-            self.write_function(module, &name, &ep.function, &ctx, info)?;
+            self.write_function(module, &name, &ep.function, &ctx, info, attribute_string)?;
 
             if index < module.entry_points.len() - 1 {
                 writeln!(self.out)?;
@@ -534,8 +601,18 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
 
     fn write_modifier(&mut self, binding: &crate::Binding) -> BackendResult {
         match *binding {
-            crate::Binding::BuiltIn(crate::BuiltIn::Position { invariant: true }) => {
-                write!(self.out, "precise ")?;
+            crate::Binding::BuiltIn(crate::BuiltIn::Position { invariant }) => {
+                if invariant {
+                    write!(self.out, "precise ")?;
+                }
+                if self.conservative_depth().is_some() {
+                    // This is only valid for shaders that are not multisampled, which
+                    // `conservative_depth` ensures.
+                    write!(self.out, "noperspective centroid ")?;
+                }
+            }
+            crate::Binding::BuiltIn(crate::BuiltIn::Barycentric { perspective: false }) => {
+                write!(self.out, "noperspective ")?;
             }
             crate::Binding::Location {
                 interpolation,
@@ -560,43 +637,107 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
         Ok(())
     }
 
+    /// Gets the conservative depth that the fragment shader being written promises, if it is used.
+    ///
+    /// Fragment shaders expect the position input to be at the center of the pixel. DXC only
+    /// accepts `SV_DepthGreaterEqual` and `SV_DepthLessEqual` when the `SV_Position` input is
+    /// declared `noperspective centroid`. That is the pixel center when there is one sample per
+    /// pixel, but under MSAA it can differ, which would change the position that the shader sees.
+    /// Conservative depth is therefore only used for pipelines that are not multisampled.
+    /// Multisampled pipelines use an unrestricted depth output and leave the position input alone.
+    const fn conservative_depth(&self) -> Option<crate::ConservativeDepth> {
+        match self.early_depth_test {
+            Some(crate::EarlyDepthTest::Allow {
+                conservative:
+                    conservative @ (crate::ConservativeDepth::GreaterEqual
+                    | crate::ConservativeDepth::LessEqual),
+            }) if !self.pipeline_options.multisampled => Some(conservative),
+            _ => None,
+        }
+    }
+
+    /// Runs `write` with [`Self::early_depth_test`] set to `early_depth_test`.
+    fn with_early_depth_test<T>(
+        &mut self,
+        early_depth_test: Option<crate::EarlyDepthTest>,
+        write: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        self.early_depth_test = early_depth_test;
+        let result = write(self);
+        self.early_depth_test = None;
+        result
+    }
+
     //TODO: we could force fragment outputs to always go through `entry_point_io.output` path
     // if they are struct, so that the `stage` argument here could be omitted.
-    fn write_semantic(
+    pub(super) fn write_semantic(
         &mut self,
         binding: &Option<crate::Binding>,
         stage: Option<(ShaderStage, Io)>,
     ) -> BackendResult {
-        match *binding {
+        let is_per_primitive = match *binding {
             Some(crate::Binding::BuiltIn(builtin)) if !is_subgroup_builtin_binding(binding) => {
-                let builtin_str = builtin.to_hlsl_str()?;
-                write!(self.out, " : {builtin_str}")?;
+                if builtin == crate::BuiltIn::ViewIndex
+                    && self.options.shader_model < ShaderModel::V6_1
+                {
+                    return Err(Error::ShaderModelTooLow(
+                        "used @builtin(view_index) or SV_ViewID".to_string(),
+                        ShaderModel::V6_1,
+                    ));
+                }
+                if let Some(builtin_str) = builtin.to_hlsl_str()? {
+                    let builtin_str = match (builtin, self.conservative_depth()) {
+                        (
+                            crate::BuiltIn::FragDepth,
+                            Some(crate::ConservativeDepth::GreaterEqual),
+                        ) => "SV_DepthGreaterEqual",
+                        (crate::BuiltIn::FragDepth, Some(crate::ConservativeDepth::LessEqual)) => {
+                            "SV_DepthLessEqual"
+                        }
+                        _ => builtin_str,
+                    };
+                    write!(self.out, " : {builtin_str}")?;
+                }
+                false
             }
             Some(crate::Binding::Location {
-                blend_src: Some(1), ..
+                blend_src: Some(1),
+                per_primitive,
+                ..
             }) => {
                 write!(self.out, " : SV_Target1")?;
+                per_primitive
             }
-            Some(crate::Binding::Location { location, .. }) => {
+            Some(crate::Binding::Location {
+                location,
+                per_primitive,
+                ..
+            }) => {
                 if stage == Some((ShaderStage::Fragment, Io::Output)) {
                     write!(self.out, " : SV_Target{location}")?;
                 } else {
                     write!(self.out, " : {LOCATION_SEMANTIC}{location}")?;
                 }
+                per_primitive
             }
-            _ => {}
+            _ => false,
+        };
+        if is_per_primitive {
+            write!(self.out, " : primitive")?;
         }
 
         Ok(())
     }
 
-    fn write_interface_struct(
+    pub(super) fn write_interface_struct(
         &mut self,
         module: &Module,
         shader_stage: (ShaderStage, Io),
         struct_name: String,
+        var_name: Option<&str>,
         mut members: Vec<EpStructMember>,
     ) -> Result<EntryPointBinding, Error> {
+        let struct_name = self.namer.call(&struct_name);
         // Sort the members so that first come the user-defined varyings
         // in ascending locations, and then built-ins. This allows VS and FS
         // interfaces to match with regards to order.
@@ -604,10 +745,22 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
 
         write!(self.out, "struct {struct_name}")?;
         writeln!(self.out, " {{")?;
+        let mut local_invocation_index_name = None;
+        let mut subgroup_id_used = false;
         for m in members.iter() {
             // Sanity check that each IO member is a built-in or is assigned a
             // location. Also see note about nesting in `write_ep_input_struct`.
             debug_assert!(m.binding.is_some());
+
+            match m.binding {
+                Some(crate::Binding::BuiltIn(crate::BuiltIn::SubgroupId)) => {
+                    subgroup_id_used = true;
+                }
+                Some(crate::Binding::BuiltIn(crate::BuiltIn::LocalInvocationIndex)) => {
+                    local_invocation_index_name = Some(m.name.clone());
+                }
+                _ => (),
+            }
 
             if is_subgroup_builtin_binding(&m.binding) {
                 continue;
@@ -617,21 +770,14 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                 self.write_modifier(binding)?;
             }
             self.write_type(module, m.ty)?;
-            write!(self.out, " {}", &m.name)?;
+            write!(self.out, " {}", m.name)?;
             self.write_semantic(&m.binding, Some(shader_stage))?;
             writeln!(self.out, ";")?;
         }
-        if members.iter().any(|arg| {
-            matches!(
-                arg.binding,
-                Some(crate::Binding::BuiltIn(crate::BuiltIn::SubgroupId))
-            )
-        }) {
-            writeln!(
-                self.out,
-                "{}uint __local_invocation_index : SV_GroupIndex;",
-                back::INDENT
-            )?;
+        if subgroup_id_used && local_invocation_index_name.is_none() {
+            let name = self.namer.call("local_invocation_index");
+            writeln!(self.out, "{}uint {name} : SV_GroupIndex;", back::INDENT)?;
+            local_invocation_index_name = Some(name);
         }
         writeln!(self.out, "}};")?;
         writeln!(self.out)?;
@@ -642,15 +788,18 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                 // bring back the original order
                 members.sort_by_key(|m| m.index);
             }
-            Io::Output => {
+            Io::Output | Io::MeshVertices | Io::MeshPrimitives => {
                 // keep it sorted by binding
             }
         }
 
         Ok(EntryPointBinding {
-            arg_name: self.namer.call(struct_name.to_lowercase().as_str()),
+            arg_name: self
+                .namer
+                .call(var_name.unwrap_or(struct_name.to_lowercase().as_str())),
             ty_name: struct_name,
             members,
+            local_invocation_index_name,
         })
     }
 
@@ -698,7 +847,7 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
             }
         }
 
-        self.write_interface_struct(module, (stage, Io::Input), struct_name, fake_members)
+        self.write_interface_struct(module, (stage, Io::Input), struct_name, None, fake_members)
     }
 
     /// Flatten all entry point results into a single struct.
@@ -707,11 +856,12 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
     fn write_ep_output_struct(
         &mut self,
         module: &Module,
+        entry_point: &crate::EntryPoint,
         result: &crate::FunctionResult,
-        stage: ShaderStage,
         entry_point_name: &str,
         frag_ep: Option<&FragmentEntryPoint<'_>>,
     ) -> Result<EntryPointBinding, Error> {
+        let stage = entry_point.stage;
         let struct_name = format!("{stage:?}Output_{entry_point_name}");
 
         let empty = [];
@@ -765,6 +915,10 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                 }
             }
 
+            if discards_frag_depth(entry_point) && is_frag_depth(member.binding.as_ref()) {
+                continue;
+            }
+
             let member_name = self.namer.call_or(&member.name, "member");
             fake_members.push(EpStructMember {
                 name: member_name,
@@ -774,7 +928,7 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
             });
         }
 
-        self.write_interface_struct(module, (stage, Io::Output), struct_name, fake_members)
+        self.write_interface_struct(module, (stage, Io::Output), struct_name, None, fake_members)
     }
 
     /// Writes special interface structures for an entry point. The special structures have
@@ -783,11 +937,12 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
     fn write_ep_interface(
         &mut self,
         module: &Module,
-        func: &crate::Function,
-        stage: ShaderStage,
+        ep: &crate::EntryPoint,
         ep_name: &str,
         frag_ep: Option<&FragmentEntryPoint<'_>>,
     ) -> Result<EntryPointInterface, Error> {
+        let func = &ep.function;
+        let stage = ep.stage;
         Ok(EntryPointInterface {
             input: if !func.arguments.is_empty()
                 && (stage == ShaderStage::Fragment
@@ -796,15 +951,37 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                         .iter()
                         .any(|arg| is_subgroup_builtin_binding(&arg.binding)))
             {
-                Some(self.write_ep_input_struct(module, func, stage, ep_name)?)
+                Some(self.with_early_depth_test(ep.early_depth_test, |this| {
+                    this.write_ep_input_struct(module, func, stage, ep_name)
+                })?)
             } else {
                 None
             },
             output: match func.result {
-                Some(ref fr) if fr.binding.is_none() && stage == ShaderStage::Vertex => {
-                    Some(self.write_ep_output_struct(module, fr, stage, ep_name, frag_ep)?)
+                Some(ref fr)
+                    if fr.binding.is_none()
+                        && (stage == ShaderStage::Vertex
+                            || (discards_frag_depth(ep)
+                                && !only_writes_discarded_depth(module, ep))) =>
+                {
+                    Some(self.write_ep_output_struct(module, ep, fr, ep_name, frag_ep)?)
                 }
                 _ => None,
+            },
+            mesh_vertices: if let Some(ref info) = ep.mesh_info {
+                Some(self.write_ep_mesh_output_struct(module, ep_name, false, info)?)
+            } else {
+                None
+            },
+            mesh_primitives: if let Some(ref info) = ep.mesh_info {
+                Some(self.write_ep_mesh_output_struct(module, ep_name, true, info)?)
+            } else {
+                None
+            },
+            mesh_indices: if let Some(ref info) = ep.mesh_info {
+                Some(self.write_ep_mesh_output_indices(info.topology)?)
+            } else {
+                None
             },
         })
     }
@@ -830,8 +1007,37 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
             Some(crate::Binding::BuiltIn(crate::BuiltIn::SubgroupId)) => {
                 write!(
                     self.out,
-                    "{}.__local_invocation_index / WaveGetLaneCount()",
-                    ep_input.arg_name
+                    "{}.{} / WaveGetLaneCount()",
+                    ep_input.arg_name,
+                    // When writing SubgroupId, we always guarantee that local_invocation_index_name is written
+                    ep_input.local_invocation_index_name.as_ref().unwrap()
+                )?;
+            }
+            // WGSL's fragment `position.w` is 1/w of the clip position, D3D's `SV_Position.w` is w.
+            Some(crate::Binding::BuiltIn(crate::BuiltIn::Position { .. }))
+                if ep.stage == ShaderStage::Fragment =>
+            {
+                write!(
+                    self.out,
+                    "float4({0}.{1}.xyz, 1.0 / {0}.{1}.w)",
+                    ep_input.arg_name, fake_member.name,
+                )?;
+            }
+            Some(crate::Binding::Location {
+                interpolation: Some(crate::Interpolation::PerVertex),
+                ..
+            }) => {
+                if self.options.shader_model < ShaderModel::V6_1 {
+                    return Err(Error::ShaderModelTooLow(
+                        "per_vertex fragment inputs".to_string(),
+                        ShaderModel::V6_1,
+                    ));
+                }
+                write!(
+                    self.out,
+                    "{{ GetAttributeAtVertex({0}.{1}, 0), GetAttributeAtVertex({0}.{1}, 1), GetAttributeAtVertex({0}.{1}, 2) }}",
+                    ep_input.arg_name,
+                    fake_member.name,
                 )?;
             }
             _ => {
@@ -924,20 +1130,13 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
         // External textures are handled entirely differently, so defer entirely to that method.
         // We do so prior to calling resolve_resource_binding() below, as we even need to resolve
         // their bindings separately.
-        let is_external_texture = matches!(
-            *handle_ty,
-            TypeInner::Image {
-                class: crate::ImageClass::External,
-                ..
-            }
-        );
-        if is_external_texture {
+        if handle_ty.is_external_image() {
             return self.write_global_external_texture(module, handle, global);
         }
 
         if let Some(ref binding) = global.binding {
             if let Err(err) = self.options.resolve_resource_binding(binding) {
-                log::info!(
+                log::debug!(
                     "Skipping global {:?} (name {:?}) for being inaccessible: {}",
                     handle,
                     global.name,
@@ -954,6 +1153,11 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
             return self.write_global_sampler(module, handle, global);
         }
 
+        // Immediates are handled entirely differently, so defer entirely to that method.
+        if global.space == crate::AddressSpace::Immediate {
+            return self.write_global_immediate(module, handle, global);
+        }
+
         // https://docs.microsoft.com/en-us/windows/win32/direct3dhlsl/dx-graphics-hlsl-variable-register
         let register_ty = match global.space {
             crate::AddressSpace::Function => unreachable!("Function address space"),
@@ -962,7 +1166,7 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                 self.write_type(module, global.ty)?;
                 ""
             }
-            crate::AddressSpace::WorkGroup => {
+            crate::AddressSpace::WorkGroup | crate::AddressSpace::TaskPayload => {
                 write!(self.out, "groupshared ")?;
                 self.write_type(module, global.ty)?;
                 ""
@@ -974,6 +1178,12 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                 "b"
             }
             crate::AddressSpace::Storage { access } => {
+                if global
+                    .memory_decorations
+                    .contains(crate::MemoryDecorations::COHERENT)
+                {
+                    write!(self.out, "globallycoherent ")?;
+                }
                 let (prefix, register) = if access.contains(crate::StorageAccess::STORE) {
                     ("RW", "u")
                 } else {
@@ -994,53 +1204,16 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                 self.write_type(module, global.ty)?;
                 register
             }
-            crate::AddressSpace::PushConstant => {
-                // The type of the push constants will be wrapped in `ConstantBuffer`
-                write!(self.out, "ConstantBuffer<")?;
-                "b"
+            crate::AddressSpace::Immediate => {
+                unreachable!("Immediates are handled by `write_global_immediate`")
+            }
+            crate::AddressSpace::RayPayload | crate::AddressSpace::IncomingRayPayload => {
+                unimplemented!()
             }
         };
 
-        // If the global is a push constant write the type now because it will be a
-        // generic argument to `ConstantBuffer`
-        if global.space == crate::AddressSpace::PushConstant {
-            self.write_global_type(module, global.ty)?;
-
-            // need to write the array size if the type was emitted with `write_type`
-            if let TypeInner::Array { base, size, .. } = module.types[global.ty].inner {
-                self.write_array_size(module, base, size)?;
-            }
-
-            // Close the angled brackets for the generic argument
-            write!(self.out, ">")?;
-        }
-
         let name = &self.names[&NameKey::GlobalVariable(handle)];
         write!(self.out, " {name}")?;
-
-        // Push constants need to be assigned a binding explicitly by the consumer
-        // since naga has no way to know the binding from the shader alone
-        if global.space == crate::AddressSpace::PushConstant {
-            match module.types[global.ty].inner {
-                TypeInner::Struct { .. } => {}
-                _ => {
-                    return Err(Error::Unimplemented(format!(
-                        "push-constant '{name}' has non-struct type; tracked by: https://github.com/gfx-rs/wgpu/issues/5683"
-                    )));
-                }
-            }
-
-            let target = self
-                .options
-                .push_constants_target
-                .as_ref()
-                .expect("No bind target was defined for the push constants block");
-            write!(self.out, ": register(b{}", target.register)?;
-            if target.space != 0 {
-                write!(self.out, ", space{}", target.space)?;
-            }
-            write!(self.out, ")")?;
-        }
 
         if let Some(ref binding) = global.binding {
             // this was already resolved earlier when we started evaluating an entry point.
@@ -1083,7 +1256,7 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
             write!(
                 self.out,
                 " {}",
-                &self.names[&NameKey::GlobalVariable(handle)]
+                self.names[&NameKey::GlobalVariable(handle)]
             )?;
 
             // need to write the array size if the type was emitted with `write_type`
@@ -1178,7 +1351,7 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
         {
             Ok(bindings) => bindings,
             Err(err) => {
-                log::info!(
+                log::debug!(
                     "Skipping global {:?} (name {:?}) for being inaccessible: {}",
                     handle,
                     global.name,
@@ -1319,7 +1492,7 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                     write!(
                         self.out,
                         " {}",
-                        &self.names[&NameKey::StructMember(handle, index as u32)]
+                        self.names[&NameKey::StructMember(handle, index as u32)]
                     )?;
                     // Write [size]
                     self.write_array_size(module, base, size)?;
@@ -1339,7 +1512,7 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                             write!(self.out, "; ")?;
                         }
                         self.write_value_type(module, &vec_ty)?;
-                        write!(self.out, " {}_{}", &self.names[&field_name_key], i)?;
+                        write!(self.out, " {}_{}", self.names[&field_name_key], i)?;
                     }
                 }
                 _ => {
@@ -1360,7 +1533,7 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                     write!(
                         self.out,
                         " {}",
-                        &self.names[&NameKey::StructMember(handle, index as u32)]
+                        self.names[&NameKey::StructMember(handle, index as u32)]
                     )?;
                 }
             }
@@ -1397,10 +1570,10 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
         if let Some(MatrixType {
             columns,
             rows: crate::VectorSize::Bi,
-            width: 4,
+            width,
         }) = matrix_data
         {
-            write!(self.out, "__mat{}x2", columns as u8)?;
+            write!(self.out, "__mat{}x2_f{}", columns as u8, width * 8)?;
         } else {
             // Even though Naga IR matrices are column-major, we must describe
             // matrices passed from the CPU as being in row-major order.
@@ -1511,12 +1684,33 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
         func: &crate::Function,
         func_ctx: &back::FunctionCtx<'_>,
         info: &valid::FunctionInfo,
+        header: String,
     ) -> BackendResult {
         // Function Declaration Syntax - https://docs.microsoft.com/en-us/windows/win32/direct3dhlsl/dx-graphics-hlsl-function-syntax
 
         self.update_expressions_to_bake(module, func, info);
+        let ep = match func_ctx.ty {
+            back::FunctionType::EntryPoint(idx) => Some(&module.entry_points[idx as usize]),
+            back::FunctionType::Function(_) => None,
+        };
 
-        if let Some(ref result) = func.result {
+        let nested = matches!(
+            ep,
+            Some(crate::EntryPoint {
+                stage: ShaderStage::Task | ShaderStage::Mesh,
+                ..
+            })
+        );
+        if !nested {
+            write!(self.out, "{header}")?;
+        }
+
+        let result = func
+            .result
+            .as_ref()
+            .filter(|_| !ep.is_some_and(|ep| only_writes_discarded_depth(module, ep)));
+
+        if let Some(result) = result {
             // Write typedef if return type is an array
             let array_return_type = match module.types[result.ty].inner {
                 TypeInner::Array { base, size, .. } => {
@@ -1562,39 +1756,84 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
             write!(self.out, "void")?;
         }
 
+        let nested_name = if nested {
+            self.namer.call(&format!("_{name}"))
+        } else {
+            name.to_string()
+        };
+
         // Write function name
-        write!(self.out, " {name}(")?;
+        write!(self.out, " {nested_name}(")?;
 
         let need_workgroup_variables_initialization =
             self.need_workgroup_variables_initialization(func_ctx, module);
 
+        let mut any_args_written = false;
+        let mut separator = || {
+            if any_args_written {
+                ", "
+            } else {
+                any_args_written = true;
+                ""
+            }
+        };
+
+        let needs_local_invocation_index_name = need_workgroup_variables_initialization || nested;
+        let mut local_invocation_index_name = None;
+        // For nested entry points, collect arg names as we write them so that
+        // write_nested_function_outer can pass the exact same names to the call site.
+        let mut nested_wgsl_args: Vec<String> = Vec::new();
+        let mut nested_task_payload_name: Option<String> = None;
         // Write function arguments for non entry point functions
         match func_ctx.ty {
             back::FunctionType::Function(handle) => {
                 for (index, arg) in func.arguments.iter().enumerate() {
-                    if index != 0 {
-                        write!(self.out, ", ")?;
-                    }
-
+                    write!(self.out, "{}", separator())?;
                     self.write_function_argument(module, handle, arg, index)?;
+                }
+                // If this reads a task payload variable the variable needs to be passed as an `in` argument
+                for (var_handle, var) in module.global_variables.iter() {
+                    let uses = info[var_handle];
+                    if uses.contains(valid::GlobalUse::READ)
+                        && !uses.contains(valid::GlobalUse::WRITE)
+                        && var.space == crate::AddressSpace::TaskPayload
+                    {
+                        self.function_task_payload_var.insert(handle, var_handle);
+                        write!(self.out, "{}in ", separator())?;
+
+                        self.write_type(module, var.ty)?;
+                        let name = &self.names[&NameKey::GlobalVariable(var_handle)];
+                        write!(self.out, " {name}")?;
+                        break;
+                    }
                 }
             }
             back::FunctionType::EntryPoint(ep_index) => {
+                let ep = &module.entry_points[ep_index as usize];
                 if let Some(ref ep_input) =
                     self.entry_point_io.get(&(ep_index as usize)).unwrap().input
                 {
                     write!(self.out, "{} {}", ep_input.ty_name, ep_input.arg_name)?;
+                    separator();
+                    nested_wgsl_args.push(ep_input.arg_name.clone());
                 } else {
-                    let stage = module.entry_points[ep_index as usize].stage;
+                    let stage = ep.stage;
                     for (index, arg) in func.arguments.iter().enumerate() {
-                        if index != 0 {
-                            write!(self.out, ", ")?;
-                        }
+                        write!(self.out, "{}", separator())?;
                         self.write_type(module, arg.ty)?;
 
                         let argument_name =
                             &self.names[&NameKey::EntryPointArgument(ep_index, index as u32)];
 
+                        if arg.binding
+                            == Some(crate::Binding::BuiltIn(
+                                crate::BuiltIn::LocalInvocationIndex,
+                            ))
+                        {
+                            local_invocation_index_name = Some(argument_name.clone());
+                        }
+
+                        nested_wgsl_args.push(argument_name.clone());
                         write!(self.out, " {argument_name}")?;
                         if let TypeInner::Array { base, size, .. } = module.types[arg.ty].inner {
                             self.write_array_size(module, base, size)?;
@@ -1603,18 +1842,24 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                         self.write_semantic(&arg.binding, Some((stage, Io::Input)))?;
                     }
                 }
-                if need_workgroup_variables_initialization {
-                    if self
-                        .entry_point_io
-                        .get(&(ep_index as usize))
-                        .unwrap()
-                        .input
-                        .is_some()
-                        || !func.arguments.is_empty()
-                    {
-                        write!(self.out, ", ")?;
+                if ep.stage == ShaderStage::Mesh {
+                    if let Some(var_handle) = ep.task_payload {
+                        let var = &module.global_variables[var_handle];
+                        write!(self.out, "{}in ", separator())?;
+                        self.write_type(module, var.ty)?;
+                        let arg_name = &self.names[&NameKey::GlobalVariable(var_handle)];
+                        write!(self.out, " {arg_name}")?;
+                        nested_task_payload_name = Some(arg_name.clone());
+                        if let TypeInner::Array { base, size, .. } = module.types[var.ty].inner {
+                            self.write_array_size(module, base, size)?;
+                        }
                     }
-                    write!(self.out, "uint3 __local_invocation_id : SV_GroupThreadID")?;
+                }
+                if needs_local_invocation_index_name && local_invocation_index_name.is_none() {
+                    let name = self.namer.call("local_invocation_index");
+                    write!(self.out, "{}uint {name}", separator())?;
+                    write!(self.out, " : SV_GroupIndex")?;
+                    local_invocation_index_name = Some(name);
                 }
             }
         }
@@ -1623,9 +1868,11 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
 
         // Write semantic if it present
         if let back::FunctionType::EntryPoint(index) = func_ctx.ty {
-            let stage = module.entry_points[index as usize].stage;
-            if let Some(crate::FunctionResult { ref binding, .. }) = func.result {
-                self.write_semantic(binding, Some((stage, Io::Output)))?;
+            let entry_point = &module.entry_points[index as usize];
+            if let Some(result) = result {
+                self.with_early_depth_test(entry_point.early_depth_test, |this| {
+                    this.write_semantic(&result.binding, Some((entry_point.stage, Io::Output)))
+                })?;
             }
         }
 
@@ -1633,12 +1880,22 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
         writeln!(self.out)?;
         writeln!(self.out, "{{")?;
 
-        if need_workgroup_variables_initialization {
-            self.write_workgroup_variables_initialization(func_ctx, module)?;
+        if need_workgroup_variables_initialization && !nested {
+            // need_workgroup_variables_initialization forces this to be written
+            // if the user doesn't specify it (so this must be Some())
+            self.write_workgroup_variables_initialization(
+                func_ctx,
+                module,
+                local_invocation_index_name.as_ref().unwrap(),
+            )?;
         }
 
         if let back::FunctionType::EntryPoint(index) = func_ctx.ty {
             self.write_ep_arguments_initialization(module, func, index)?;
+        }
+
+        if let back::FunctionType::EntryPoint(_) = func_ctx.ty {
+            self.write_immediates_initialization(module, info)?;
         }
 
         // Write function local variables
@@ -1655,9 +1912,9 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                 self.write_array_size(module, base, size)?;
             }
 
-            match module.types[local.ty].inner {
+            let is_ray_query = match module.types[local.ty].inner {
                 // from https://microsoft.github.io/DirectX-Specs/d3d/Raytracing.html#tracerayinline-example-1 it seems that ray queries shouldn't be zeroed
-                TypeInner::RayQuery { .. } => {}
+                TypeInner::RayQuery { .. } => true,
                 _ => {
                     write!(self.out, " = ")?;
                     // Write the local initializer if needed
@@ -1667,10 +1924,21 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                         // Zero initialize local variables
                         self.write_default_init(module, local.ty)?;
                     }
+                    false
                 }
-            }
+            };
             // Finish the local with `;` and add a newline (only for readability)
-            writeln!(self.out, ";")?
+            writeln!(self.out, ";")?;
+            // If it's a ray query, we also want a tracker variable
+            if is_ray_query {
+                write!(self.out, "{}", back::INDENT)?;
+                self.write_value_type(module, &TypeInner::Scalar(Scalar::U32))?;
+                writeln!(
+                    self.out,
+                    " {RAY_QUERY_TRACKER_VARIABLE_PREFIX}{} = 0;",
+                    self.names[&func_ctx.name_key(handle)]
+                )?;
+            }
         }
 
         if !func.local_variables.is_empty() {
@@ -1684,6 +1952,24 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
         }
 
         writeln!(self.out, "}}")?;
+
+        if nested {
+            self.write_nested_function_outer(
+                module,
+                func_ctx,
+                &header,
+                name,
+                need_workgroup_variables_initialization,
+                &nested_name,
+                ep.unwrap(),
+                NestedEntryPointArgs {
+                    user_args: nested_wgsl_args,
+                    task_payload: nested_task_payload_name,
+                    // guaranteed to be set for nested functions (task/mesh shaders)
+                    local_invocation_index: local_invocation_index_name.unwrap(),
+                },
+            )?;
+        }
 
         self.named_expressions.clear();
 
@@ -1699,11 +1985,7 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
     ) -> BackendResult {
         // External texture arguments must be expanded into separate
         // arguments for each plane and the params buffer.
-        if let TypeInner::Image {
-            class: crate::ImageClass::External,
-            ..
-        } = module.types[arg.ty].inner
-        {
+        if module.types[arg.ty].inner.is_external_image() {
             return self.write_function_external_texture_argument(module, handle, index);
         }
 
@@ -1764,37 +2046,177 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
         module: &Module,
     ) -> bool {
         self.options.zero_initialize_workgroup_memory
-            && func_ctx.ty.is_compute_entry_point(module)
+            && func_ctx.ty.is_compute_like_entry_point(module)
             && module.global_variables.iter().any(|(handle, var)| {
-                !func_ctx.info[handle].is_empty() && var.space == crate::AddressSpace::WorkGroup
+                !func_ctx.info[handle].is_empty() && var.space.is_workgroup_like()
             })
     }
 
-    fn write_workgroup_variables_initialization(
+    /// Writes code that zeroes `access`, of type `ty`, with the work spread over the workgroup.
+    ///
+    /// `struct_array_element` is true if `access` is an element of an array that is a struct member.
+    fn write_compute_workgroup_init(
+        &mut self,
+        module: &Module,
+        ty: proc::TypeResolution,
+        access: &str,
+        struct_array_element: bool,
+        dimensions: &mut Vec<(String, u32)>,
+        invocations: WorkgroupInitInvocations,
+    ) -> BackendResult {
+        match *ty.inner_with(&module.types) {
+            TypeInner::Array { base, size, .. } => {
+                let proc::IndexableLength::Known(count) = size.resolve(module.to_ctx())? else {
+                    unreachable!();
+                };
+                let index = self.namer.call("zero_index");
+                let element = format!("{access}[{index}]");
+                dimensions.push((index, count));
+                self.write_compute_workgroup_init(
+                    module,
+                    proc::TypeResolution::Handle(base),
+                    &element,
+                    struct_array_element,
+                    dimensions,
+                    invocations,
+                )?;
+                dimensions.pop();
+            }
+            TypeInner::Struct { ref members, .. } => {
+                for (index, member) in members.iter().enumerate() {
+                    let name =
+                        &self.names[&NameKey::StructMember(ty.handle().unwrap(), index as u32)];
+                    let field = format!("{access}.{name}");
+                    match module.types[member.ty].inner {
+                        TypeInner::Matrix {
+                            columns,
+                            rows: crate::VectorSize::Bi,
+                            scalar,
+                        } if member.binding.is_none() => {
+                            for column in 0..columns as u8 {
+                                self.write_compute_workgroup_init(
+                                    module,
+                                    proc::TypeResolution::Value(TypeInner::Vector {
+                                        size: crate::VectorSize::Bi,
+                                        scalar,
+                                    }),
+                                    &format!("{field}_{column}"),
+                                    false,
+                                    dimensions,
+                                    invocations,
+                                )?;
+                            }
+                        }
+                        _ => {
+                            self.write_compute_workgroup_init(
+                                module,
+                                proc::TypeResolution::Handle(member.ty),
+                                &field,
+                                matches!(module.types[member.ty].inner, TypeInner::Array { .. }),
+                                dimensions,
+                                invocations,
+                            )?;
+                        }
+                    }
+                }
+            }
+            ref inner => {
+                let level = back::Level(1);
+                let body = level.next();
+                let WorkgroupInitInvocations {
+                    local_index,
+                    workgroup_size,
+                } = invocations;
+                if dimensions.is_empty() {
+                    writeln!(self.out, "{level}if ({local_index} == 0) {{")?;
+                } else {
+                    let count = dimensions
+                        .iter()
+                        .try_fold(1u32, |total, &(_, size)| total.checked_mul(size))
+                        .ok_or_else(|| {
+                            Error::Custom("Workgroup array element count overflow".into())
+                        })?;
+                    let index = self.namer.call("zero_flat_index");
+                    // Keep DXC from expanding large aggregate initializers during optimization.
+                    writeln!(self.out, "{level}[loop]")?;
+                    writeln!(self.out, "{level}for (uint {index} = {local_index}; {index} < {count}u; {index} += {workgroup_size}u) {{")?;
+                    let mut stride = count;
+                    for (i, &(ref dimension, size)) in dimensions.iter().enumerate() {
+                        stride /= size;
+                        let mut value = index.clone();
+                        if stride != 1 {
+                            value = format!("{value} / {stride}u");
+                        }
+                        // The loop bound keeps the outermost index in range.
+                        if i != 0 {
+                            if stride != 1 {
+                                value = format!("({value})");
+                            }
+                            value = format!("{value} % {size}u");
+                        }
+                        writeln!(self.out, "{body}uint {dimension} = {value};")?;
+                    }
+                }
+                write!(self.out, "{body}{access} = (")?;
+                if struct_array_element
+                    && matches!(
+                        inner,
+                        TypeInner::Matrix {
+                            rows: crate::VectorSize::Bi,
+                            ..
+                        }
+                    )
+                {
+                    self.write_global_type(module, ty.handle().unwrap())?;
+                } else {
+                    self.write_value_type(module, inner)?;
+                }
+                writeln!(self.out, ")0;")?;
+                writeln!(self.out, "{level}}}")?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes the zero initialization of the workgroup variables that the entry point uses,
+    /// followed by a workgroup barrier.
+    pub(super) fn write_workgroup_variables_initialization(
         &mut self,
         func_ctx: &back::FunctionCtx,
         module: &Module,
+        local_invocation_index: &str,
     ) -> BackendResult {
-        let level = back::Level(1);
-
-        writeln!(
-            self.out,
-            "{level}if (all(__local_invocation_id == uint3(0u, 0u, 0u))) {{"
-        )?;
-
-        let vars = module.global_variables.iter().filter(|&(handle, var)| {
-            !func_ctx.info[handle].is_empty() && var.space == crate::AddressSpace::WorkGroup
-        });
-
-        for (handle, var) in vars {
-            let name = &self.names[&NameKey::GlobalVariable(handle)];
-            write!(self.out, "{}{} = ", level.next(), name)?;
-            self.write_default_init(module, var.ty)?;
-            writeln!(self.out, ";")?;
+        let back::FunctionType::EntryPoint(ep_index) = func_ctx.ty else {
+            unreachable!();
+        };
+        let entry_point = &module.entry_points[ep_index as usize];
+        let workgroup_size = entry_point
+            .workgroup_size
+            .iter()
+            .try_fold(1u32, |total, &size| total.checked_mul(size))
+            .ok_or_else(|| Error::Custom("Workgroup invocation count overflow".into()))?;
+        for (handle, var) in module.global_variables.iter() {
+            // The task payload is read-only in mesh shaders.
+            let task_needs_zero = var.space == crate::AddressSpace::TaskPayload
+                && entry_point.stage == ShaderStage::Task;
+            if !func_ctx.info[handle].is_empty()
+                && (var.space == crate::AddressSpace::WorkGroup || task_needs_zero)
+            {
+                let name = self.names[&NameKey::GlobalVariable(handle)].clone();
+                self.write_compute_workgroup_init(
+                    module,
+                    proc::TypeResolution::Handle(var.ty),
+                    &name,
+                    false,
+                    &mut Vec::new(),
+                    WorkgroupInitInvocations {
+                        local_index: local_invocation_index,
+                        workgroup_size,
+                    },
+                )?;
+            }
         }
-
-        writeln!(self.out, "{level}}}")?;
-        self.write_control_barrier(crate::Barrier::WORK_GROUP, level)
+        self.write_control_barrier(crate::Barrier::WORK_GROUP, back::Level(1))
     }
 
     /// Helper method used to write switches
@@ -2044,6 +2466,9 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
             Statement::Return { value: None } => {
                 writeln!(self.out, "{level}return;")?;
             }
+            Statement::Return { value: Some(_) } if returns_nothing(module, func_ctx) => {
+                writeln!(self.out, "{level}return;")?;
+            }
             Statement::Return { value: Some(expr) } => {
                 let base_ty_res = &func_ctx.info[expr].ty;
                 let mut resolved = base_ty_res.inner_with(&module.types);
@@ -2099,7 +2524,33 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
             }
             Statement::Store { pointer, value } => {
                 let ty_inner = func_ctx.resolve_type(pointer, &module.types);
-                if let Some(crate::AddressSpace::Storage { .. }) = ty_inner.pointer_space() {
+                if ty_inner.is_atomic_pointer(&module.types) {
+                    let pointer_space = ty_inner.pointer_space().unwrap();
+                    let dummy = self.namer.call("dummy");
+                    write!(self.out, "{level}{{ ")?;
+                    if let TypeInner::Pointer { base, .. } = *ty_inner {
+                        self.write_value_type(module, &module.types[base].inner)?;
+                    }
+                    write!(self.out, " {dummy} = 0; ")?;
+                    match pointer_space {
+                        crate::AddressSpace::WorkGroup => {
+                            write!(self.out, "InterlockedExchange(")?;
+                            self.write_expr(module, pointer, func_ctx)?;
+                        }
+                        crate::AddressSpace::Storage { .. } => {
+                            let var_handle = self.fill_access_chain(module, pointer, func_ctx)?;
+                            let var_name = &self.names[&NameKey::GlobalVariable(var_handle)];
+                            write!(self.out, "{var_name}.InterlockedExchange(")?;
+                            let chain = mem::take(&mut self.temp_access_chain);
+                            self.write_storage_address(module, &chain, func_ctx)?;
+                            self.temp_access_chain = chain;
+                        }
+                        _ => unreachable!(),
+                    }
+                    write!(self.out, ", ")?;
+                    self.write_expr(module, value, func_ctx)?;
+                    writeln!(self.out, ", {dummy}); }}")?;
+                } else if let Some(crate::AddressSpace::Storage { .. }) = ty_inner.pointer_space() {
                     let var_handle = self.fill_access_chain(module, pointer, func_ctx)?;
                     self.write_storage_store(
                         module,
@@ -2122,6 +2573,7 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                         },
                         Struct {
                             columns: crate::VectorSize,
+                            width: u8,
                             base: Handle<crate::Expression>,
                         },
                     }
@@ -2164,7 +2616,7 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                                     if let Some(MatrixType {
                                         columns,
                                         rows: crate::VectorSize::Bi,
-                                        width: 4,
+                                        width,
                                     }) = get_inner_matrix_of_struct_array_member(
                                         module,
                                         matrix_expr,
@@ -2174,6 +2626,7 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                                         Some((
                                             MatrixAccess::Struct {
                                                 columns,
+                                                width,
                                                 base: matrix_expr,
                                             },
                                             vector,
@@ -2200,7 +2653,7 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                                 write!(
                                     self.out,
                                     ".{}_{}",
-                                    &self.names[&NameKey::StructMember(ty, index)],
+                                    self.names[&NameKey::StructMember(ty, index)],
                                     vec_index
                                 )?;
 
@@ -2249,7 +2702,11 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                             }
                         }
                         Some((
-                            MatrixAccess::Struct { columns, base },
+                            MatrixAccess::Struct {
+                                columns,
+                                width,
+                                base,
+                            },
                             Some(Index::Expression(vec_index)),
                             scalar,
                         )) => {
@@ -2257,9 +2714,19 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                             // the previously injected functions __set_col_of_matCx2 / __set_el_of_matCx2.
 
                             if scalar.is_some() {
-                                write!(self.out, "__set_el_of_mat{}x2", columns as u8)?;
+                                write!(
+                                    self.out,
+                                    "__set_el_of_mat{}x2_f{}",
+                                    columns as u8,
+                                    width * 8
+                                )?;
                             } else {
-                                write!(self.out, "__set_col_of_mat{}x2", columns as u8)?;
+                                write!(
+                                    self.out,
+                                    "__set_col_of_mat{}x2_f{}",
+                                    columns as u8,
+                                    width * 8
+                                )?;
                             }
                             write!(self.out, "(")?;
                             self.write_expr(module, base, func_ctx)?;
@@ -2289,7 +2756,7 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                             if let Some(MatrixType {
                                 columns,
                                 rows: crate::VectorSize::Bi,
-                                width: 4,
+                                width,
                             }) = get_inner_matrix_of_struct_array_member(
                                 module, pointer, func_ctx, false,
                             ) {
@@ -2298,7 +2765,7 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                                     resolved = &module.types[base].inner;
                                 }
 
-                                write!(self.out, "(__mat{}x2", columns as u8)?;
+                                write!(self.out, "(__mat{}x2_f{}", columns as u8, width * 8)?;
                                 if let TypeInner::Array { base, size, .. } = *resolved {
                                     self.write_array_size(module, base, size)?;
                                 }
@@ -2404,6 +2871,7 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                 result,
             } => {
                 write!(self.out, "{level}")?;
+
                 if let Some(expr) = result {
                     write!(self.out, "const ")?;
                     let name = Baked(expr).to_string();
@@ -2427,13 +2895,25 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                 }
                 let func_name = &self.names[&NameKey::Function(function)];
                 write!(self.out, "{func_name}(")?;
-                for (index, argument) in arguments.iter().enumerate() {
-                    if index != 0 {
-                        write!(self.out, ", ")?;
+                let mut any_args_written = false;
+                let mut separator = || {
+                    if any_args_written {
+                        ", "
+                    } else {
+                        any_args_written = true;
+                        ""
                     }
+                };
+                for argument in arguments {
+                    write!(self.out, "{}", separator())?;
                     self.write_expr(module, *argument, func_ctx)?;
                 }
-                writeln!(self.out, ");")?
+                if let Some(&var) = self.function_task_payload_var.get(&function) {
+                    let name = &self.names[&NameKey::GlobalVariable(var)];
+                    // Pass it through directly, whether its an in variable to this function or the global variable
+                    write!(self.out, "{}{name}", separator())?;
+                }
+                writeln!(self.out, ");")?;
             }
             Statement::Atomic {
                 pointer,
@@ -2555,50 +3035,82 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
             } => {
                 self.write_switch(module, func_ctx, level, selector, cases)?;
             }
-            Statement::RayQuery { query, ref fun } => match *fun {
-                RayQueryFunction::Initialize {
-                    acceleration_structure,
-                    descriptor,
-                } => {
-                    write!(self.out, "{level}")?;
-                    self.write_expr(module, query, func_ctx)?;
-                    write!(self.out, ".TraceRayInline(")?;
-                    self.write_expr(module, acceleration_structure, func_ctx)?;
-                    write!(self.out, ", ")?;
-                    self.write_expr(module, descriptor, func_ctx)?;
-                    write!(self.out, ".flags, ")?;
-                    self.write_expr(module, descriptor, func_ctx)?;
-                    write!(self.out, ".cull_mask, ")?;
-                    write!(self.out, "RayDescFromRayDesc_(")?;
-                    self.write_expr(module, descriptor, func_ctx)?;
-                    writeln!(self.out, "));")?;
+            Statement::RayQuery { query, ref fun } => {
+                // There are three possibilities for a ptr to be:
+                // 1. A variable
+                // 2. A function argument
+                // 3. part of a struct
+                //
+                // 2 and 3 are not possible, a ray query (in naga IR)
+                // is not allowed to be passed into a function, and
+                // all languages disallow it in a struct (you get fun results if
+                // you try it :) ).
+                //
+                // Therefore, the ray query expression must be a variable.
+                let crate::Expression::LocalVariable(query_var) = func_ctx.expressions[query]
+                else {
+                    unreachable!()
+                };
+
+                let tracker_expr_name = format!(
+                    "{RAY_QUERY_TRACKER_VARIABLE_PREFIX}{}",
+                    self.names[&func_ctx.name_key(query_var)]
+                );
+
+                match *fun {
+                    RayQueryFunction::Initialize {
+                        acceleration_structure,
+                        descriptor,
+                    } => {
+                        self.write_initialize_function(
+                            module,
+                            level,
+                            query,
+                            acceleration_structure,
+                            descriptor,
+                            &tracker_expr_name,
+                            func_ctx,
+                        )?;
+                    }
+                    RayQueryFunction::Proceed { result } => {
+                        self.write_proceed(
+                            module,
+                            level,
+                            query,
+                            result,
+                            &tracker_expr_name,
+                            func_ctx,
+                        )?;
+                    }
+                    RayQueryFunction::GenerateIntersection { hit_t } => {
+                        self.write_generate_intersection(
+                            module,
+                            level,
+                            query,
+                            hit_t,
+                            &tracker_expr_name,
+                            func_ctx,
+                        )?;
+                    }
+                    RayQueryFunction::ConfirmIntersection => {
+                        self.write_confirm_intersection(
+                            module,
+                            level,
+                            query,
+                            &tracker_expr_name,
+                            func_ctx,
+                        )?;
+                    }
+                    RayQueryFunction::Terminate => {
+                        self.write_terminate(module, level, query, &tracker_expr_name, func_ctx)?;
+                    }
+                    RayQueryFunction::Begin => {
+                        if self.options.ray_query_initialization_tracking {
+                            writeln!(self.out, "{level}{tracker_expr_name} = 0u;")?;
+                        }
+                    }
                 }
-                RayQueryFunction::Proceed { result } => {
-                    write!(self.out, "{level}")?;
-                    let name = Baked(result).to_string();
-                    write!(self.out, "const bool {name} = ")?;
-                    self.named_expressions.insert(result, name);
-                    self.write_expr(module, query, func_ctx)?;
-                    writeln!(self.out, ".Proceed();")?;
-                }
-                RayQueryFunction::GenerateIntersection { hit_t } => {
-                    write!(self.out, "{level}")?;
-                    self.write_expr(module, query, func_ctx)?;
-                    write!(self.out, ".CommitProceduralPrimitiveHit(")?;
-                    self.write_expr(module, hit_t, func_ctx)?;
-                    writeln!(self.out, ");")?;
-                }
-                RayQueryFunction::ConfirmIntersection => {
-                    write!(self.out, "{level}")?;
-                    self.write_expr(module, query, func_ctx)?;
-                    writeln!(self.out, ".CommitNonOpaqueTriangleHit();")?;
-                }
-                RayQueryFunction::Terminate => {
-                    write!(self.out, "{level}")?;
-                    self.write_expr(module, query, func_ctx)?;
-                    writeln!(self.out, ".Abort();")?;
-                }
-            },
+            }
             Statement::SubgroupBallot { result, predicate } => {
                 write!(self.out, "{level}")?;
                 let name = Baked(result).to_string();
@@ -2747,6 +3259,557 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                 }
                 writeln!(self.out, ");")?;
             }
+            Statement::CooperativeStore { .. } => unimplemented!(),
+            Statement::RayPipelineFunction(_) | Statement::HitObject { .. } => unreachable!(),
+            Statement::DebugPrintf { .. } => unimplemented!(),
+        }
+
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_math_expression(
+        &mut self,
+        module: &Module,
+        fun: crate::MathFunction,
+        arg: Handle<crate::Expression>,
+        arg1: Option<Handle<crate::Expression>>,
+        arg2: Option<Handle<crate::Expression>>,
+        arg3: Option<Handle<crate::Expression>>,
+        func_ctx: &back::FunctionCtx<'_>,
+    ) -> BackendResult {
+        use crate::MathFunction as Mf;
+
+        enum Function {
+            Asincosh { is_sin: bool },
+            Atanh,
+            Pack2x16float,
+            Pack2x16snorm,
+            Pack2x16unorm,
+            Pack4x8snorm,
+            Pack4x8unorm,
+            Pack4xI8,
+            Pack4xU8,
+            Pack4xI8Clamp,
+            Pack4xU8Clamp,
+            Unpack2x16float,
+            Unpack2x16snorm,
+            Unpack2x16unorm,
+            Unpack4x8snorm,
+            Unpack4x8unorm,
+            Unpack4xI8,
+            Unpack4xU8,
+            Dot4I8Packed,
+            Dot4U8Packed,
+            QuantizeToF16,
+            Sign,
+            Regular(&'static str),
+            MissingIntOverload(&'static str),
+            MissingIntReturnType(&'static str),
+            CountTrailingZeros,
+            CountLeadingZeros,
+        }
+
+        let fun = match fun {
+            // comparison
+            Mf::Abs => match func_ctx.resolve_type(arg, &module.types).scalar() {
+                Some(Scalar::I32) => Function::Regular(ABS_FUNCTION),
+                _ => Function::Regular("abs"),
+            },
+            Mf::Min => Function::Regular("min"),
+            Mf::Max => Function::Regular("max"),
+            Mf::Clamp => Function::Regular("clamp"),
+            Mf::Saturate => Function::Regular("saturate"),
+            // trigonometry
+            Mf::Cos => Function::Regular("cos"),
+            Mf::Cosh => Function::Regular("cosh"),
+            Mf::Sin => Function::Regular("sin"),
+            Mf::Sinh => Function::Regular("sinh"),
+            Mf::Tan => Function::Regular("tan"),
+            Mf::Tanh => Function::Regular("tanh"),
+            Mf::Acos => Function::Regular("acos"),
+            Mf::Asin => Function::Regular("asin"),
+            Mf::Atan => Function::Regular("atan"),
+            Mf::Atan2 => Function::Regular("atan2"),
+            Mf::Asinh => Function::Asincosh { is_sin: true },
+            Mf::Acosh => Function::Asincosh { is_sin: false },
+            Mf::Atanh => Function::Atanh,
+            Mf::Radians => Function::Regular("radians"),
+            Mf::Degrees => Function::Regular("degrees"),
+            // decomposition
+            Mf::Ceil => Function::Regular("ceil"),
+            Mf::Floor => Function::Regular("floor"),
+            Mf::Round => Function::Regular("round"),
+            Mf::Fract => Function::Regular("frac"),
+            Mf::Trunc => Function::Regular("trunc"),
+            Mf::Modf => Function::Regular(MODF_FUNCTION),
+            Mf::Frexp => Function::Regular(FREXP_FUNCTION),
+            Mf::Ldexp => Function::Regular("ldexp"),
+            // exponent
+            Mf::Exp => Function::Regular("exp"),
+            Mf::Exp2 => Function::Regular("exp2"),
+            Mf::Log => Function::Regular("log"),
+            Mf::Log2 => Function::Regular("log2"),
+            Mf::Pow => Function::Regular("pow"),
+            // geometry
+            Mf::Dot => Function::Regular("dot"),
+            Mf::Dot4I8Packed => Function::Dot4I8Packed,
+            Mf::Dot4U8Packed => Function::Dot4U8Packed,
+            //Mf::Outer => ,
+            Mf::Cross => Function::Regular("cross"),
+            Mf::Distance => Function::Regular("distance"),
+            Mf::Length => Function::Regular("length"),
+            Mf::Normalize => Function::Regular("normalize"),
+            Mf::FaceForward => Function::Regular("faceforward"),
+            Mf::Reflect => Function::Regular("reflect"),
+            Mf::Refract => Function::Regular("refract"),
+            // computational
+            Mf::Sign => Function::Sign,
+            Mf::Fma => Function::Regular("mad"),
+            Mf::Mix => Function::Regular("lerp"),
+            Mf::Step => Function::Regular("step"),
+            Mf::SmoothStep => Function::Regular("smoothstep"),
+            Mf::Sqrt => Function::Regular("sqrt"),
+            Mf::InverseSqrt => Function::Regular("rsqrt"),
+            //Mf::Inverse =>,
+            Mf::Transpose => Function::Regular("transpose"),
+            Mf::Determinant => Function::Regular("determinant"),
+            Mf::QuantizeToF16 => Function::QuantizeToF16,
+            // bits
+            Mf::CountTrailingZeros => Function::CountTrailingZeros,
+            Mf::CountLeadingZeros => Function::CountLeadingZeros,
+            Mf::CountOneBits => Function::MissingIntOverload("countbits"),
+            Mf::ReverseBits => Function::MissingIntOverload("reversebits"),
+            Mf::FirstTrailingBit => Function::MissingIntReturnType("firstbitlow"),
+            Mf::FirstLeadingBit => Function::MissingIntReturnType("firstbithigh"),
+            Mf::ExtractBits => Function::Regular(EXTRACT_BITS_FUNCTION),
+            Mf::InsertBits => Function::Regular(INSERT_BITS_FUNCTION),
+            // Data Packing
+            Mf::Pack2x16float => Function::Pack2x16float,
+            Mf::Pack2x16snorm => Function::Pack2x16snorm,
+            Mf::Pack2x16unorm => Function::Pack2x16unorm,
+            Mf::Pack4x8snorm => Function::Pack4x8snorm,
+            Mf::Pack4x8unorm => Function::Pack4x8unorm,
+            Mf::Pack4xI8 => Function::Pack4xI8,
+            Mf::Pack4xU8 => Function::Pack4xU8,
+            Mf::Pack4xI8Clamp => Function::Pack4xI8Clamp,
+            Mf::Pack4xU8Clamp => Function::Pack4xU8Clamp,
+            // Data Unpacking
+            Mf::Unpack2x16float => Function::Unpack2x16float,
+            Mf::Unpack2x16snorm => Function::Unpack2x16snorm,
+            Mf::Unpack2x16unorm => Function::Unpack2x16unorm,
+            Mf::Unpack4x8snorm => Function::Unpack4x8snorm,
+            Mf::Unpack4x8unorm => Function::Unpack4x8unorm,
+            Mf::Unpack4xI8 => Function::Unpack4xI8,
+            Mf::Unpack4xU8 => Function::Unpack4xU8,
+            _ => return Err(Error::Unimplemented(format!("write_expr_math {fun:?}"))),
+        };
+
+        match fun {
+            Function::Asincosh { is_sin } => {
+                write!(self.out, "log(")?;
+                self.write_expr(module, arg, func_ctx)?;
+                write!(self.out, " + sqrt(")?;
+                self.write_expr(module, arg, func_ctx)?;
+                write!(self.out, " * ")?;
+                self.write_expr(module, arg, func_ctx)?;
+                match is_sin {
+                    true => write!(self.out, " + 1.0))")?,
+                    false => write!(self.out, " - 1.0))")?,
+                }
+            }
+            Function::Atanh => {
+                write!(self.out, "0.5 * log((1.0 + ")?;
+                self.write_expr(module, arg, func_ctx)?;
+                write!(self.out, ") / (1.0 - ")?;
+                self.write_expr(module, arg, func_ctx)?;
+                write!(self.out, "))")?;
+            }
+            Function::Pack2x16float => {
+                write!(self.out, "(f32tof16(")?;
+                self.write_expr(module, arg, func_ctx)?;
+                write!(self.out, "[0]) | f32tof16(")?;
+                self.write_expr(module, arg, func_ctx)?;
+                write!(self.out, "[1]) << 16)")?;
+            }
+            Function::Pack2x16snorm => {
+                let scale = 32767;
+
+                write!(self.out, "uint((int(round(clamp(")?;
+                self.write_expr(module, arg, func_ctx)?;
+                write!(
+                    self.out,
+                    "[0], -1.0, 1.0) * {scale}.0)) & 0xFFFF) | ((int(round(clamp("
+                )?;
+                self.write_expr(module, arg, func_ctx)?;
+                write!(self.out, "[1], -1.0, 1.0) * {scale}.0)) & 0xFFFF) << 16))",)?;
+            }
+            Function::Pack2x16unorm => {
+                let scale = 65535;
+
+                write!(self.out, "(uint(round(clamp(")?;
+                self.write_expr(module, arg, func_ctx)?;
+                write!(self.out, "[0], 0.0, 1.0) * {scale}.0)) | uint(round(clamp(")?;
+                self.write_expr(module, arg, func_ctx)?;
+                write!(self.out, "[1], 0.0, 1.0) * {scale}.0)) << 16)")?;
+            }
+            Function::Pack4x8snorm => {
+                let scale = 127;
+
+                write!(self.out, "uint((int(round(clamp(")?;
+                self.write_expr(module, arg, func_ctx)?;
+                write!(
+                    self.out,
+                    "[0], -1.0, 1.0) * {scale}.0)) & 0xFF) | ((int(round(clamp("
+                )?;
+                self.write_expr(module, arg, func_ctx)?;
+                write!(
+                    self.out,
+                    "[1], -1.0, 1.0) * {scale}.0)) & 0xFF) << 8) | ((int(round(clamp("
+                )?;
+                self.write_expr(module, arg, func_ctx)?;
+                write!(
+                    self.out,
+                    "[2], -1.0, 1.0) * {scale}.0)) & 0xFF) << 16) | ((int(round(clamp("
+                )?;
+                self.write_expr(module, arg, func_ctx)?;
+                write!(self.out, "[3], -1.0, 1.0) * {scale}.0)) & 0xFF) << 24))",)?;
+            }
+            Function::Pack4x8unorm => {
+                let scale = 255;
+
+                write!(self.out, "(uint(round(clamp(")?;
+                self.write_expr(module, arg, func_ctx)?;
+                write!(self.out, "[0], 0.0, 1.0) * {scale}.0)) | uint(round(clamp(")?;
+                self.write_expr(module, arg, func_ctx)?;
+                write!(
+                    self.out,
+                    "[1], 0.0, 1.0) * {scale}.0)) << 8 | uint(round(clamp("
+                )?;
+                self.write_expr(module, arg, func_ctx)?;
+                write!(
+                    self.out,
+                    "[2], 0.0, 1.0) * {scale}.0)) << 16 | uint(round(clamp("
+                )?;
+                self.write_expr(module, arg, func_ctx)?;
+                write!(self.out, "[3], 0.0, 1.0) * {scale}.0)) << 24)")?;
+            }
+            fun @ (Function::Pack4xI8
+            | Function::Pack4xU8
+            | Function::Pack4xI8Clamp
+            | Function::Pack4xU8Clamp) => {
+                let was_signed = matches!(fun, Function::Pack4xI8 | Function::Pack4xI8Clamp);
+                let clamp_bounds = match fun {
+                    Function::Pack4xI8Clamp => Some(("-128", "127")),
+                    Function::Pack4xU8Clamp => Some(("0", "255")),
+                    _ => None,
+                };
+                if was_signed {
+                    write!(self.out, "uint(")?;
+                }
+                let write_arg = |this: &mut Self| -> BackendResult {
+                    if let Some((min, max)) = clamp_bounds {
+                        write!(this.out, "clamp(")?;
+                        this.write_expr(module, arg, func_ctx)?;
+                        write!(this.out, ", {min}, {max})")?;
+                    } else {
+                        this.write_expr(module, arg, func_ctx)?;
+                    }
+                    Ok(())
+                };
+                write!(self.out, "(")?;
+                write_arg(self)?;
+                write!(self.out, "[0] & 0xFF) | ((")?;
+                write_arg(self)?;
+                write!(self.out, "[1] & 0xFF) << 8) | ((")?;
+                write_arg(self)?;
+                write!(self.out, "[2] & 0xFF) << 16) | ((")?;
+                write_arg(self)?;
+                write!(self.out, "[3] & 0xFF) << 24)")?;
+                if was_signed {
+                    write!(self.out, ")")?;
+                }
+            }
+
+            Function::Unpack2x16float => {
+                write!(self.out, "float2(f16tof32(")?;
+                self.write_expr(module, arg, func_ctx)?;
+                write!(self.out, "), f16tof32((")?;
+                self.write_expr(module, arg, func_ctx)?;
+                write!(self.out, ") >> 16))")?;
+            }
+            Function::Unpack2x16snorm => {
+                let scale = 32767;
+
+                write!(self.out, "(float2(int2(")?;
+                self.write_expr(module, arg, func_ctx)?;
+                write!(self.out, " << 16, ")?;
+                self.write_expr(module, arg, func_ctx)?;
+                write!(self.out, ") >> 16) / {scale}.0)")?;
+            }
+            Function::Unpack2x16unorm => {
+                let scale = 65535;
+
+                write!(self.out, "(float2(")?;
+                self.write_expr(module, arg, func_ctx)?;
+                write!(self.out, " & 0xFFFF, ")?;
+                self.write_expr(module, arg, func_ctx)?;
+                write!(self.out, " >> 16) / {scale}.0)")?;
+            }
+            Function::Unpack4x8snorm => {
+                let scale = 127;
+
+                write!(self.out, "(float4(int4(")?;
+                self.write_expr(module, arg, func_ctx)?;
+                write!(self.out, " << 24, ")?;
+                self.write_expr(module, arg, func_ctx)?;
+                write!(self.out, " << 16, ")?;
+                self.write_expr(module, arg, func_ctx)?;
+                write!(self.out, " << 8, ")?;
+                self.write_expr(module, arg, func_ctx)?;
+                write!(self.out, ") >> 24) / {scale}.0)")?;
+            }
+            Function::Unpack4x8unorm => {
+                let scale = 255;
+
+                write!(self.out, "(float4(")?;
+                self.write_expr(module, arg, func_ctx)?;
+                write!(self.out, " & 0xFF, ")?;
+                self.write_expr(module, arg, func_ctx)?;
+                write!(self.out, " >> 8 & 0xFF, ")?;
+                self.write_expr(module, arg, func_ctx)?;
+                write!(self.out, " >> 16 & 0xFF, ")?;
+                self.write_expr(module, arg, func_ctx)?;
+                write!(self.out, " >> 24) / {scale}.0)")?;
+            }
+            fun @ (Function::Unpack4xI8 | Function::Unpack4xU8) => {
+                write!(self.out, "(")?;
+                if matches!(fun, Function::Unpack4xU8) {
+                    write!(self.out, "u")?;
+                }
+                write!(self.out, "int4(")?;
+                self.write_expr(module, arg, func_ctx)?;
+                write!(self.out, ", ")?;
+                self.write_expr(module, arg, func_ctx)?;
+                write!(self.out, " >> 8, ")?;
+                self.write_expr(module, arg, func_ctx)?;
+                write!(self.out, " >> 16, ")?;
+                self.write_expr(module, arg, func_ctx)?;
+                write!(self.out, " >> 24) << 24 >> 24)")?;
+            }
+            fun @ (Function::Dot4I8Packed | Function::Dot4U8Packed) => {
+                let arg1 = arg1.unwrap();
+
+                if self.options.shader_model >= ShaderModel::V6_4 {
+                    // Intrinsics `dot4add_{i, u}8packed` are available in SM 6.4 and later.
+                    let function_name = match fun {
+                        Function::Dot4I8Packed => "dot4add_i8packed",
+                        Function::Dot4U8Packed => "dot4add_u8packed",
+                        _ => unreachable!(),
+                    };
+                    write!(self.out, "{function_name}(")?;
+                    self.write_expr(module, arg, func_ctx)?;
+                    write!(self.out, ", ")?;
+                    self.write_expr(module, arg1, func_ctx)?;
+                    write!(self.out, ", 0)")?;
+                } else {
+                    // Fall back to a polyfill as `dot4add_u8packed` is not available.
+                    write!(self.out, "dot(")?;
+
+                    if matches!(fun, Function::Dot4U8Packed) {
+                        write!(self.out, "u")?;
+                    }
+                    write!(self.out, "int4(")?;
+                    self.write_expr(module, arg, func_ctx)?;
+                    write!(self.out, ", ")?;
+                    self.write_expr(module, arg, func_ctx)?;
+                    write!(self.out, " >> 8, ")?;
+                    self.write_expr(module, arg, func_ctx)?;
+                    write!(self.out, " >> 16, ")?;
+                    self.write_expr(module, arg, func_ctx)?;
+                    write!(self.out, " >> 24) << 24 >> 24, ")?;
+
+                    if matches!(fun, Function::Dot4U8Packed) {
+                        write!(self.out, "u")?;
+                    }
+                    write!(self.out, "int4(")?;
+                    self.write_expr(module, arg1, func_ctx)?;
+                    write!(self.out, ", ")?;
+                    self.write_expr(module, arg1, func_ctx)?;
+                    write!(self.out, " >> 8, ")?;
+                    self.write_expr(module, arg1, func_ctx)?;
+                    write!(self.out, " >> 16, ")?;
+                    self.write_expr(module, arg1, func_ctx)?;
+                    write!(self.out, " >> 24) << 24 >> 24)")?;
+                }
+            }
+            Function::QuantizeToF16 => {
+                write!(self.out, "f16tof32(f32tof16(")?;
+                self.write_expr(module, arg, func_ctx)?;
+                write!(self.out, "))")?;
+            }
+            // HLSL's `sign` always returns a signed integer, even for floating-point
+            // arguments, so cast the result back to the WGSL result type.
+            Function::Sign => {
+                let inner = func_ctx.resolve_type(arg, &module.types);
+                let is_float = inner.scalar_kind() == Some(ScalarKind::Float);
+                if is_float {
+                    self.write_value_type(module, inner)?;
+                    write!(self.out, "(")?;
+                }
+                write!(self.out, "sign(")?;
+                self.write_expr(module, arg, func_ctx)?;
+                write!(self.out, ")")?;
+                if is_float {
+                    write!(self.out, ")")?;
+                }
+            }
+            Function::Regular(fun_name) => {
+                write!(self.out, "{fun_name}(")?;
+                self.write_expr(module, arg, func_ctx)?;
+                if let Some(arg) = arg1 {
+                    write!(self.out, ", ")?;
+                    self.write_expr(module, arg, func_ctx)?;
+                }
+                if let Some(arg) = arg2 {
+                    write!(self.out, ", ")?;
+                    self.write_expr(module, arg, func_ctx)?;
+                }
+                if let Some(arg) = arg3 {
+                    write!(self.out, ", ")?;
+                    self.write_expr(module, arg, func_ctx)?;
+                }
+                write!(self.out, ")")?
+            }
+            // These overloads are only missing on FXC, so this is only needed for 32bit types,
+            // as non-32bit types are DXC only.
+            Function::MissingIntOverload(fun_name) => {
+                let scalar_kind = func_ctx.resolve_type(arg, &module.types).scalar();
+                if let Some(Scalar::I32) = scalar_kind {
+                    write!(self.out, "asint({fun_name}(asuint(")?;
+                    self.write_expr(module, arg, func_ctx)?;
+                    write!(self.out, ")))")?;
+                } else {
+                    write!(self.out, "{fun_name}(")?;
+                    self.write_expr(module, arg, func_ctx)?;
+                    write!(self.out, ")")?;
+                }
+            }
+            // These overloads are only missing on FXC, so this is only needed for 32bit types,
+            // as non-32bit types are DXC only.
+            Function::MissingIntReturnType(fun_name) => {
+                let scalar_kind = func_ctx.resolve_type(arg, &module.types).scalar();
+                if let Some(Scalar::I32) = scalar_kind {
+                    write!(self.out, "asint({fun_name}(")?;
+                    self.write_expr(module, arg, func_ctx)?;
+                    write!(self.out, "))")?;
+                } else {
+                    write!(self.out, "{fun_name}(")?;
+                    self.write_expr(module, arg, func_ctx)?;
+                    write!(self.out, ")")?;
+                }
+            }
+            Function::CountTrailingZeros => {
+                match *func_ctx.resolve_type(arg, &module.types) {
+                    TypeInner::Vector { size, scalar } => {
+                        let s = match size {
+                            crate::VectorSize::Bi => ".xx",
+                            crate::VectorSize::Tri => ".xxx",
+                            crate::VectorSize::Quad => ".xxxx",
+                        };
+
+                        let scalar_width_bits = scalar.width * 8;
+
+                        if scalar.kind == ScalarKind::Uint || scalar.width != 4 {
+                            write!(self.out, "min(({scalar_width_bits}u){s}, firstbitlow(")?;
+                            self.write_expr(module, arg, func_ctx)?;
+                            write!(self.out, "))")?;
+                        } else {
+                            // This is only needed for the FXC path, on 32bit signed integers.
+                            write!(
+                                self.out,
+                                "asint(min(({scalar_width_bits}u){s}, firstbitlow("
+                            )?;
+                            self.write_expr(module, arg, func_ctx)?;
+                            write!(self.out, ")))")?;
+                        }
+                    }
+                    TypeInner::Scalar(scalar) => {
+                        let scalar_width_bits = scalar.width * 8;
+
+                        if scalar.kind == ScalarKind::Uint || scalar.width != 4 {
+                            write!(self.out, "min({scalar_width_bits}u, firstbitlow(")?;
+                            self.write_expr(module, arg, func_ctx)?;
+                            write!(self.out, "))")?;
+                        } else {
+                            // This is only needed for the FXC path, on 32bit signed integers.
+                            write!(self.out, "asint(min({scalar_width_bits}u, firstbitlow(")?;
+                            self.write_expr(module, arg, func_ctx)?;
+                            write!(self.out, ")))")?;
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+
+                return Ok(());
+            }
+            Function::CountLeadingZeros => {
+                match *func_ctx.resolve_type(arg, &module.types) {
+                    TypeInner::Vector { size, scalar } => {
+                        let s = match size {
+                            crate::VectorSize::Bi => ".xx",
+                            crate::VectorSize::Tri => ".xxx",
+                            crate::VectorSize::Quad => ".xxxx",
+                        };
+
+                        // scalar width - 1
+                        let constant = scalar.width * 8 - 1;
+
+                        if scalar.kind == ScalarKind::Uint {
+                            write!(self.out, "(({constant}u){s} - firstbithigh(")?;
+                            self.write_expr(module, arg, func_ctx)?;
+                            write!(self.out, "))")?;
+                        } else {
+                            let conversion_func = match scalar.width {
+                                4 => "asint",
+                                _ => "",
+                            };
+                            write!(self.out, "(")?;
+                            self.write_expr(module, arg, func_ctx)?;
+                            write!(
+                                self.out,
+                                " < (0){s} ? (0){s} : ({constant}){s} - {conversion_func}(firstbithigh("
+                            )?;
+                            self.write_expr(module, arg, func_ctx)?;
+                            write!(self.out, ")))")?;
+                        }
+                    }
+                    TypeInner::Scalar(scalar) => {
+                        // scalar width - 1
+                        let constant = scalar.width * 8 - 1;
+
+                        if let ScalarKind::Uint = scalar.kind {
+                            write!(self.out, "({constant}u - firstbithigh(")?;
+                            self.write_expr(module, arg, func_ctx)?;
+                            write!(self.out, "))")?;
+                        } else {
+                            let conversion_func = match scalar.width {
+                                4 => "asint",
+                                _ => "",
+                            };
+                            write!(self.out, "(")?;
+                            self.write_expr(module, arg, func_ctx)?;
+                            write!(
+                                self.out,
+                                " < 0 ? 0 : {constant} - {conversion_func}(firstbithigh("
+                            )?;
+                            self.write_expr(module, arg, func_ctx)?;
+                            write!(self.out, ")))")?;
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
         }
 
         Ok(())
@@ -2768,6 +3831,8 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
             crate::Literal::F64(value) => write!(self.out, "{value:?}L")?,
             crate::Literal::F32(value) => write!(self.out, "{value:?}")?,
             crate::Literal::F16(value) => write!(self.out, "{value:?}h")?,
+            crate::Literal::U16(value) => write!(self.out, "uint16_t({value})")?,
+            crate::Literal::I16(value) => write!(self.out, "int16_t({value})")?,
             crate::Literal::U32(value) => write!(self.out, "{value}u")?,
             // `-2147483648` is parsed by some compilers as unary negation of
             // positive 2147483648, which is too large for an int, causing
@@ -3034,11 +4099,18 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                     if let Some(MatrixType {
                         columns,
                         rows: crate::VectorSize::Bi,
-                        width: 4,
+                        width,
                     }) = get_inner_matrix_of_struct_array_member(module, base, func_ctx, true)
-                        .or_else(|| get_global_uniform_matrix(module, base, func_ctx))
+                        .or_else(|| {
+                            get_inner_matrix_of_global_uniform(module, base, func_ctx, true)
+                        })
                     {
-                        write!(self.out, "__get_col_of_mat{}x2(", columns as u8)?;
+                        write!(
+                            self.out,
+                            "__get_col_of_mat{}x2_f{}(",
+                            columns as u8,
+                            width * 8
+                        )?;
                         self.write_expr(module, base, func_ctx)?;
                         write!(self.out, ", ")?;
                         self.write_expr(module, index, func_ctx)?;
@@ -3076,7 +4148,10 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                                 crate::AddressSpace::Function
                                 | crate::AddressSpace::Private
                                 | crate::AddressSpace::WorkGroup
-                                | crate::AddressSpace::PushConstant,
+                                | crate::AddressSpace::Immediate
+                                | crate::AddressSpace::TaskPayload
+                                | crate::AddressSpace::RayPayload
+                                | crate::AddressSpace::IncomingRayPayload,
                             )
                             | None => true,
                             Some(crate::AddressSpace::Uniform) => {
@@ -3154,10 +4229,11 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                     // __matCx2 struct.
                     if let Some(MatrixType {
                         rows: crate::VectorSize::Bi,
-                        width: 4,
                         ..
                     }) = get_inner_matrix_of_struct_array_member(module, base, func_ctx, true)
-                        .or_else(|| get_global_uniform_matrix(module, base, func_ctx))
+                        .or_else(|| {
+                            get_inner_matrix_of_global_uniform(module, base, func_ctx, true)
+                        })
                     {
                         self.write_expr(module, base, func_ctx)?;
                         write!(self.out, "._{index}")?;
@@ -3245,7 +4321,7 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                             write!(
                                 self.out,
                                 ".{}",
-                                &self.names[&NameKey::StructMember(ty, index)]
+                                self.names[&NameKey::StructMember(ty, index)]
                             )?
                         }
                         ref other => return Err(Error::Custom(format!("Cannot index {other:?}"))),
@@ -3264,11 +4340,7 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                 // also know that external textures can only ever be used as an argument to another
                 // function. Therefore we can simply emit each of the expanded arguments in a
                 // consecutive comma-separated list.
-                if let TypeInner::Image {
-                    class: crate::ImageClass::External,
-                    ..
-                } = *ty
-                {
+                if ty.is_external_image() {
                     let plane_names = [0, 1, 2].map(|i| {
                         &self.names[&func_ctx
                             .external_texture_argument_key(pos, ExternalTextureNameKey::Plane(i))]
@@ -3379,7 +4451,17 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
 
                 if let Some(offset) = offset {
                     write!(self.out, ", ")?;
-                    write!(self.out, "int2(")?; // work around https://github.com/microsoft/DirectXShaderCompiler/issues/5082#issuecomment-1540147807
+                    // Work around https://github.com/microsoft/DirectXShaderCompiler/issues/5082#issuecomment-1540147807
+                    let (size, scalar) = func_ctx
+                        .resolve_type(offset, &module.types)
+                        .vector_size_and_scalar()
+                        .unwrap();
+                    assert_eq!(scalar.kind, ScalarKind::Sint);
+                    write!(self.out, "{}", scalar.to_hlsl_str()?)?;
+                    if let Some(size) = size {
+                        write!(self.out, "{}", common::vector_size_str(size))?;
+                    }
+                    write!(self.out, "(")?;
                     self.write_const_expression(module, offset, func_ctx.expressions)?;
                     write!(self.out, ")")?;
                 }
@@ -3454,11 +4536,7 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                 // will have been expanded to separate consecutive arguments for each
                 // plane and the parameters buffer. Therefore we can simply emit each of
                 // the expanded global variables in a consecutive comma-separated list.
-                if let TypeInner::Image {
-                    class: crate::ImageClass::External,
-                    ..
-                } = *ty
-                {
+                if ty.is_external_image() {
                     let plane_names = [0, 1, 2].map(|i| {
                         &self.names[&NameKey::ExternalTextureGlobalVariable(
                             handle,
@@ -3501,13 +4579,13 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                         //  - a (possibly nested) array of __matCx2's
                         if let Some(MatrixType {
                             rows: crate::VectorSize::Bi,
-                            width: 4,
                             ..
                         }) = get_inner_matrix_of_struct_array_member(
                             module, pointer, func_ctx, false,
                         )
-                        .or_else(|| get_inner_matrix_of_global_uniform(module, pointer, func_ctx))
-                        {
+                        .or_else(|| {
+                            get_inner_matrix_of_global_uniform(module, pointer, func_ctx, false)
+                        }) {
                             let mut resolved = func_ctx.resolve_type(pointer, &module.types);
                             let ptr_tr = resolved.pointer_base_type();
                             if let Some(ptr_ty) =
@@ -3551,78 +4629,97 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                 self.write_expr(module, expr, func_ctx)?;
                 write!(self.out, ")")?;
             }
-            Expression::As {
-                expr,
-                kind,
-                convert,
-            } => {
+            Expression::As { expr, target } => {
                 let inner = func_ctx.resolve_type(expr, &module.types);
                 if inner.scalar_kind() == Some(ScalarKind::Float)
-                    && (kind == ScalarKind::Sint || kind == ScalarKind::Uint)
-                    && convert.is_some()
+                    && (target.kind == ScalarKind::Sint || target.kind == ScalarKind::Uint)
+                    && matches!(target.width, 4 | 8)
                 {
                     // Use helper functions for float to int casts in order to
                     // avoid undefined behaviour when value is out of range for
                     // the target type.
-                    let fun_name = match (kind, convert) {
-                        (ScalarKind::Sint, Some(4)) => F2I32_FUNCTION,
-                        (ScalarKind::Uint, Some(4)) => F2U32_FUNCTION,
-                        (ScalarKind::Sint, Some(8)) => F2I64_FUNCTION,
-                        (ScalarKind::Uint, Some(8)) => F2U64_FUNCTION,
+                    let fun_name = match (target.kind, target.width) {
+                        (ScalarKind::Sint, 4) => F2I32_FUNCTION,
+                        (ScalarKind::Uint, 4) => F2U32_FUNCTION,
+                        (ScalarKind::Sint, 8) => F2I64_FUNCTION,
+                        (ScalarKind::Uint, 8) => F2U64_FUNCTION,
                         _ => unreachable!(),
                     };
                     write!(self.out, "{fun_name}(")?;
                     self.write_expr(module, expr, func_ctx)?;
                     write!(self.out, ")")?;
                 } else {
-                    let close_paren = match convert {
-                        Some(dst_width) => {
-                            let scalar = Scalar {
-                                kind,
-                                width: dst_width,
-                            };
-                            match *inner {
-                                TypeInner::Vector { size, .. } => {
-                                    write!(
-                                        self.out,
-                                        "{}{}(",
-                                        scalar.to_hlsl_str()?,
-                                        common::vector_size_str(size)
-                                    )?;
-                                }
-                                TypeInner::Scalar(_) => {
-                                    write!(self.out, "{}(", scalar.to_hlsl_str()?,)?;
-                                }
-                                TypeInner::Matrix { columns, rows, .. } => {
-                                    write!(
-                                        self.out,
-                                        "{}{}x{}(",
-                                        scalar.to_hlsl_str()?,
-                                        common::vector_size_str(columns),
-                                        common::vector_size_str(rows)
-                                    )?;
-                                }
-                                _ => {
-                                    return Err(Error::Unimplemented(format!(
-                                        "write_expr expression::as {inner:?}"
-                                    )));
-                                }
-                            };
-                            true
+                    match *inner {
+                        TypeInner::Vector { size, .. } => {
+                            write!(
+                                self.out,
+                                "{}{}(",
+                                target.to_hlsl_str()?,
+                                common::vector_size_str(size)
+                            )?;
                         }
-                        None => {
-                            if inner.scalar_width() == Some(8) {
-                                false
-                            } else {
-                                write!(self.out, "{}(", kind.to_hlsl_cast(),)?;
-                                true
-                            }
+                        TypeInner::Scalar(_) => {
+                            write!(self.out, "{}(", target.to_hlsl_str()?,)?;
+                        }
+                        TypeInner::Matrix { columns, rows, .. } => {
+                            write!(
+                                self.out,
+                                "{}{}x{}(",
+                                target.to_hlsl_str()?,
+                                common::vector_size_str(columns),
+                                common::vector_size_str(rows)
+                            )?;
+                        }
+                        _ => {
+                            return Err(Error::Unimplemented(format!(
+                                "write_expr expression::as {inner:?}"
+                            )));
                         }
                     };
                     self.write_expr(module, expr, func_ctx)?;
-                    if close_paren {
-                        write!(self.out, ")")?;
-                    }
+                    write!(self.out, ")")?;
+                }
+            }
+            Expression::Bitcast { expr, ty } => {
+                let src_ty = func_ctx.resolve_type(expr, &module.types);
+                let dst_ty = &module.types[ty].inner;
+                let unsupported =
+                    || Error::Unimplemented(format!("bitcast from {src_ty:?} to {dst_ty:?}"));
+                let (Some((src_size, src)), Some((dst_size, dst))) = (
+                    src_ty.vector_size_and_scalar(),
+                    dst_ty.vector_size_and_scalar(),
+                ) else {
+                    return Err(unsupported());
+                };
+
+                if let Some(wrapped) = help::WrappedBitcast::new(src_ty, dst_ty) {
+                    write!(self.out, "{}(", wrapped.function_name()?)?;
+                    self.write_expr(module, expr, func_ctx)?;
+                    write!(self.out, ")")?;
+                } else if src == dst {
+                    self.write_expr(module, expr, func_ctx)?;
+                } else {
+                    debug_assert_eq!(src_size, dst_size);
+                    let is_int =
+                        |scalar: Scalar| matches!(scalar.kind, ScalarKind::Sint | ScalarKind::Uint);
+                    // HLSL's `asint()`, `asuint()` and `asfloat()` only work on
+                    // 32-bit types, and 16-bit types have `asint16()` and so
+                    // on. For other widths of integers, use a constructor
+                    // instead.
+                    match (src.width, is_int(src) && is_int(dst)) {
+                        (2 | 8, true) => {
+                            write!(self.out, "{}", dst.to_hlsl_str()?)?;
+                            if let Some(size) = dst_size {
+                                write!(self.out, "{}", common::vector_size_str(size))?;
+                            }
+                            write!(self.out, "(")?;
+                        }
+                        (2, false) => write!(self.out, "{}(", dst.kind.to_hlsl_cast_16bit())?,
+                        (4, _) => write!(self.out, "{}(", dst.kind.to_hlsl_cast())?,
+                        _ => return Err(unsupported()),
+                    };
+                    self.write_expr(module, expr, func_ctx)?;
+                    write!(self.out, ")")?;
                 }
             }
             Expression::Math {
@@ -3632,531 +4729,7 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                 arg2,
                 arg3,
             } => {
-                use crate::MathFunction as Mf;
-
-                enum Function {
-                    Asincosh { is_sin: bool },
-                    Atanh,
-                    Pack2x16float,
-                    Pack2x16snorm,
-                    Pack2x16unorm,
-                    Pack4x8snorm,
-                    Pack4x8unorm,
-                    Pack4xI8,
-                    Pack4xU8,
-                    Pack4xI8Clamp,
-                    Pack4xU8Clamp,
-                    Unpack2x16float,
-                    Unpack2x16snorm,
-                    Unpack2x16unorm,
-                    Unpack4x8snorm,
-                    Unpack4x8unorm,
-                    Unpack4xI8,
-                    Unpack4xU8,
-                    Dot4I8Packed,
-                    Dot4U8Packed,
-                    QuantizeToF16,
-                    Regular(&'static str),
-                    MissingIntOverload(&'static str),
-                    MissingIntReturnType(&'static str),
-                    CountTrailingZeros,
-                    CountLeadingZeros,
-                }
-
-                let fun = match fun {
-                    // comparison
-                    Mf::Abs => match func_ctx.resolve_type(arg, &module.types).scalar() {
-                        Some(Scalar::I32) => Function::Regular(ABS_FUNCTION),
-                        _ => Function::Regular("abs"),
-                    },
-                    Mf::Min => Function::Regular("min"),
-                    Mf::Max => Function::Regular("max"),
-                    Mf::Clamp => Function::Regular("clamp"),
-                    Mf::Saturate => Function::Regular("saturate"),
-                    // trigonometry
-                    Mf::Cos => Function::Regular("cos"),
-                    Mf::Cosh => Function::Regular("cosh"),
-                    Mf::Sin => Function::Regular("sin"),
-                    Mf::Sinh => Function::Regular("sinh"),
-                    Mf::Tan => Function::Regular("tan"),
-                    Mf::Tanh => Function::Regular("tanh"),
-                    Mf::Acos => Function::Regular("acos"),
-                    Mf::Asin => Function::Regular("asin"),
-                    Mf::Atan => Function::Regular("atan"),
-                    Mf::Atan2 => Function::Regular("atan2"),
-                    Mf::Asinh => Function::Asincosh { is_sin: true },
-                    Mf::Acosh => Function::Asincosh { is_sin: false },
-                    Mf::Atanh => Function::Atanh,
-                    Mf::Radians => Function::Regular("radians"),
-                    Mf::Degrees => Function::Regular("degrees"),
-                    // decomposition
-                    Mf::Ceil => Function::Regular("ceil"),
-                    Mf::Floor => Function::Regular("floor"),
-                    Mf::Round => Function::Regular("round"),
-                    Mf::Fract => Function::Regular("frac"),
-                    Mf::Trunc => Function::Regular("trunc"),
-                    Mf::Modf => Function::Regular(MODF_FUNCTION),
-                    Mf::Frexp => Function::Regular(FREXP_FUNCTION),
-                    Mf::Ldexp => Function::Regular("ldexp"),
-                    // exponent
-                    Mf::Exp => Function::Regular("exp"),
-                    Mf::Exp2 => Function::Regular("exp2"),
-                    Mf::Log => Function::Regular("log"),
-                    Mf::Log2 => Function::Regular("log2"),
-                    Mf::Pow => Function::Regular("pow"),
-                    // geometry
-                    Mf::Dot => Function::Regular("dot"),
-                    Mf::Dot4I8Packed => Function::Dot4I8Packed,
-                    Mf::Dot4U8Packed => Function::Dot4U8Packed,
-                    //Mf::Outer => ,
-                    Mf::Cross => Function::Regular("cross"),
-                    Mf::Distance => Function::Regular("distance"),
-                    Mf::Length => Function::Regular("length"),
-                    Mf::Normalize => Function::Regular("normalize"),
-                    Mf::FaceForward => Function::Regular("faceforward"),
-                    Mf::Reflect => Function::Regular("reflect"),
-                    Mf::Refract => Function::Regular("refract"),
-                    // computational
-                    Mf::Sign => Function::Regular("sign"),
-                    Mf::Fma => Function::Regular("mad"),
-                    Mf::Mix => Function::Regular("lerp"),
-                    Mf::Step => Function::Regular("step"),
-                    Mf::SmoothStep => Function::Regular("smoothstep"),
-                    Mf::Sqrt => Function::Regular("sqrt"),
-                    Mf::InverseSqrt => Function::Regular("rsqrt"),
-                    //Mf::Inverse =>,
-                    Mf::Transpose => Function::Regular("transpose"),
-                    Mf::Determinant => Function::Regular("determinant"),
-                    Mf::QuantizeToF16 => Function::QuantizeToF16,
-                    // bits
-                    Mf::CountTrailingZeros => Function::CountTrailingZeros,
-                    Mf::CountLeadingZeros => Function::CountLeadingZeros,
-                    Mf::CountOneBits => Function::MissingIntOverload("countbits"),
-                    Mf::ReverseBits => Function::MissingIntOverload("reversebits"),
-                    Mf::FirstTrailingBit => Function::MissingIntReturnType("firstbitlow"),
-                    Mf::FirstLeadingBit => Function::MissingIntReturnType("firstbithigh"),
-                    Mf::ExtractBits => Function::Regular(EXTRACT_BITS_FUNCTION),
-                    Mf::InsertBits => Function::Regular(INSERT_BITS_FUNCTION),
-                    // Data Packing
-                    Mf::Pack2x16float => Function::Pack2x16float,
-                    Mf::Pack2x16snorm => Function::Pack2x16snorm,
-                    Mf::Pack2x16unorm => Function::Pack2x16unorm,
-                    Mf::Pack4x8snorm => Function::Pack4x8snorm,
-                    Mf::Pack4x8unorm => Function::Pack4x8unorm,
-                    Mf::Pack4xI8 => Function::Pack4xI8,
-                    Mf::Pack4xU8 => Function::Pack4xU8,
-                    Mf::Pack4xI8Clamp => Function::Pack4xI8Clamp,
-                    Mf::Pack4xU8Clamp => Function::Pack4xU8Clamp,
-                    // Data Unpacking
-                    Mf::Unpack2x16float => Function::Unpack2x16float,
-                    Mf::Unpack2x16snorm => Function::Unpack2x16snorm,
-                    Mf::Unpack2x16unorm => Function::Unpack2x16unorm,
-                    Mf::Unpack4x8snorm => Function::Unpack4x8snorm,
-                    Mf::Unpack4x8unorm => Function::Unpack4x8unorm,
-                    Mf::Unpack4xI8 => Function::Unpack4xI8,
-                    Mf::Unpack4xU8 => Function::Unpack4xU8,
-                    _ => return Err(Error::Unimplemented(format!("write_expr_math {fun:?}"))),
-                };
-
-                match fun {
-                    Function::Asincosh { is_sin } => {
-                        write!(self.out, "log(")?;
-                        self.write_expr(module, arg, func_ctx)?;
-                        write!(self.out, " + sqrt(")?;
-                        self.write_expr(module, arg, func_ctx)?;
-                        write!(self.out, " * ")?;
-                        self.write_expr(module, arg, func_ctx)?;
-                        match is_sin {
-                            true => write!(self.out, " + 1.0))")?,
-                            false => write!(self.out, " - 1.0))")?,
-                        }
-                    }
-                    Function::Atanh => {
-                        write!(self.out, "0.5 * log((1.0 + ")?;
-                        self.write_expr(module, arg, func_ctx)?;
-                        write!(self.out, ") / (1.0 - ")?;
-                        self.write_expr(module, arg, func_ctx)?;
-                        write!(self.out, "))")?;
-                    }
-                    Function::Pack2x16float => {
-                        write!(self.out, "(f32tof16(")?;
-                        self.write_expr(module, arg, func_ctx)?;
-                        write!(self.out, "[0]) | f32tof16(")?;
-                        self.write_expr(module, arg, func_ctx)?;
-                        write!(self.out, "[1]) << 16)")?;
-                    }
-                    Function::Pack2x16snorm => {
-                        let scale = 32767;
-
-                        write!(self.out, "uint((int(round(clamp(")?;
-                        self.write_expr(module, arg, func_ctx)?;
-                        write!(
-                            self.out,
-                            "[0], -1.0, 1.0) * {scale}.0)) & 0xFFFF) | ((int(round(clamp("
-                        )?;
-                        self.write_expr(module, arg, func_ctx)?;
-                        write!(self.out, "[1], -1.0, 1.0) * {scale}.0)) & 0xFFFF) << 16))",)?;
-                    }
-                    Function::Pack2x16unorm => {
-                        let scale = 65535;
-
-                        write!(self.out, "(uint(round(clamp(")?;
-                        self.write_expr(module, arg, func_ctx)?;
-                        write!(self.out, "[0], 0.0, 1.0) * {scale}.0)) | uint(round(clamp(")?;
-                        self.write_expr(module, arg, func_ctx)?;
-                        write!(self.out, "[1], 0.0, 1.0) * {scale}.0)) << 16)")?;
-                    }
-                    Function::Pack4x8snorm => {
-                        let scale = 127;
-
-                        write!(self.out, "uint((int(round(clamp(")?;
-                        self.write_expr(module, arg, func_ctx)?;
-                        write!(
-                            self.out,
-                            "[0], -1.0, 1.0) * {scale}.0)) & 0xFF) | ((int(round(clamp("
-                        )?;
-                        self.write_expr(module, arg, func_ctx)?;
-                        write!(
-                            self.out,
-                            "[1], -1.0, 1.0) * {scale}.0)) & 0xFF) << 8) | ((int(round(clamp("
-                        )?;
-                        self.write_expr(module, arg, func_ctx)?;
-                        write!(
-                            self.out,
-                            "[2], -1.0, 1.0) * {scale}.0)) & 0xFF) << 16) | ((int(round(clamp("
-                        )?;
-                        self.write_expr(module, arg, func_ctx)?;
-                        write!(self.out, "[3], -1.0, 1.0) * {scale}.0)) & 0xFF) << 24))",)?;
-                    }
-                    Function::Pack4x8unorm => {
-                        let scale = 255;
-
-                        write!(self.out, "(uint(round(clamp(")?;
-                        self.write_expr(module, arg, func_ctx)?;
-                        write!(self.out, "[0], 0.0, 1.0) * {scale}.0)) | uint(round(clamp(")?;
-                        self.write_expr(module, arg, func_ctx)?;
-                        write!(
-                            self.out,
-                            "[1], 0.0, 1.0) * {scale}.0)) << 8 | uint(round(clamp("
-                        )?;
-                        self.write_expr(module, arg, func_ctx)?;
-                        write!(
-                            self.out,
-                            "[2], 0.0, 1.0) * {scale}.0)) << 16 | uint(round(clamp("
-                        )?;
-                        self.write_expr(module, arg, func_ctx)?;
-                        write!(self.out, "[3], 0.0, 1.0) * {scale}.0)) << 24)")?;
-                    }
-                    fun @ (Function::Pack4xI8
-                    | Function::Pack4xU8
-                    | Function::Pack4xI8Clamp
-                    | Function::Pack4xU8Clamp) => {
-                        let was_signed =
-                            matches!(fun, Function::Pack4xI8 | Function::Pack4xI8Clamp);
-                        let clamp_bounds = match fun {
-                            Function::Pack4xI8Clamp => Some(("-128", "127")),
-                            Function::Pack4xU8Clamp => Some(("0", "255")),
-                            _ => None,
-                        };
-                        if was_signed {
-                            write!(self.out, "uint(")?;
-                        }
-                        let write_arg = |this: &mut Self| -> BackendResult {
-                            if let Some((min, max)) = clamp_bounds {
-                                write!(this.out, "clamp(")?;
-                                this.write_expr(module, arg, func_ctx)?;
-                                write!(this.out, ", {min}, {max})")?;
-                            } else {
-                                this.write_expr(module, arg, func_ctx)?;
-                            }
-                            Ok(())
-                        };
-                        write!(self.out, "(")?;
-                        write_arg(self)?;
-                        write!(self.out, "[0] & 0xFF) | ((")?;
-                        write_arg(self)?;
-                        write!(self.out, "[1] & 0xFF) << 8) | ((")?;
-                        write_arg(self)?;
-                        write!(self.out, "[2] & 0xFF) << 16) | ((")?;
-                        write_arg(self)?;
-                        write!(self.out, "[3] & 0xFF) << 24)")?;
-                        if was_signed {
-                            write!(self.out, ")")?;
-                        }
-                    }
-
-                    Function::Unpack2x16float => {
-                        write!(self.out, "float2(f16tof32(")?;
-                        self.write_expr(module, arg, func_ctx)?;
-                        write!(self.out, "), f16tof32((")?;
-                        self.write_expr(module, arg, func_ctx)?;
-                        write!(self.out, ") >> 16))")?;
-                    }
-                    Function::Unpack2x16snorm => {
-                        let scale = 32767;
-
-                        write!(self.out, "(float2(int2(")?;
-                        self.write_expr(module, arg, func_ctx)?;
-                        write!(self.out, " << 16, ")?;
-                        self.write_expr(module, arg, func_ctx)?;
-                        write!(self.out, ") >> 16) / {scale}.0)")?;
-                    }
-                    Function::Unpack2x16unorm => {
-                        let scale = 65535;
-
-                        write!(self.out, "(float2(")?;
-                        self.write_expr(module, arg, func_ctx)?;
-                        write!(self.out, " & 0xFFFF, ")?;
-                        self.write_expr(module, arg, func_ctx)?;
-                        write!(self.out, " >> 16) / {scale}.0)")?;
-                    }
-                    Function::Unpack4x8snorm => {
-                        let scale = 127;
-
-                        write!(self.out, "(float4(int4(")?;
-                        self.write_expr(module, arg, func_ctx)?;
-                        write!(self.out, " << 24, ")?;
-                        self.write_expr(module, arg, func_ctx)?;
-                        write!(self.out, " << 16, ")?;
-                        self.write_expr(module, arg, func_ctx)?;
-                        write!(self.out, " << 8, ")?;
-                        self.write_expr(module, arg, func_ctx)?;
-                        write!(self.out, ") >> 24) / {scale}.0)")?;
-                    }
-                    Function::Unpack4x8unorm => {
-                        let scale = 255;
-
-                        write!(self.out, "(float4(")?;
-                        self.write_expr(module, arg, func_ctx)?;
-                        write!(self.out, " & 0xFF, ")?;
-                        self.write_expr(module, arg, func_ctx)?;
-                        write!(self.out, " >> 8 & 0xFF, ")?;
-                        self.write_expr(module, arg, func_ctx)?;
-                        write!(self.out, " >> 16 & 0xFF, ")?;
-                        self.write_expr(module, arg, func_ctx)?;
-                        write!(self.out, " >> 24) / {scale}.0)")?;
-                    }
-                    fun @ (Function::Unpack4xI8 | Function::Unpack4xU8) => {
-                        write!(self.out, "(")?;
-                        if matches!(fun, Function::Unpack4xU8) {
-                            write!(self.out, "u")?;
-                        }
-                        write!(self.out, "int4(")?;
-                        self.write_expr(module, arg, func_ctx)?;
-                        write!(self.out, ", ")?;
-                        self.write_expr(module, arg, func_ctx)?;
-                        write!(self.out, " >> 8, ")?;
-                        self.write_expr(module, arg, func_ctx)?;
-                        write!(self.out, " >> 16, ")?;
-                        self.write_expr(module, arg, func_ctx)?;
-                        write!(self.out, " >> 24) << 24 >> 24)")?;
-                    }
-                    fun @ (Function::Dot4I8Packed | Function::Dot4U8Packed) => {
-                        let arg1 = arg1.unwrap();
-
-                        if self.options.shader_model >= ShaderModel::V6_4 {
-                            // Intrinsics `dot4add_{i, u}8packed` are available in SM 6.4 and later.
-                            let function_name = match fun {
-                                Function::Dot4I8Packed => "dot4add_i8packed",
-                                Function::Dot4U8Packed => "dot4add_u8packed",
-                                _ => unreachable!(),
-                            };
-                            write!(self.out, "{function_name}(")?;
-                            self.write_expr(module, arg, func_ctx)?;
-                            write!(self.out, ", ")?;
-                            self.write_expr(module, arg1, func_ctx)?;
-                            write!(self.out, ", 0)")?;
-                        } else {
-                            // Fall back to a polyfill as `dot4add_u8packed` is not available.
-                            write!(self.out, "dot(")?;
-
-                            if matches!(fun, Function::Dot4U8Packed) {
-                                write!(self.out, "u")?;
-                            }
-                            write!(self.out, "int4(")?;
-                            self.write_expr(module, arg, func_ctx)?;
-                            write!(self.out, ", ")?;
-                            self.write_expr(module, arg, func_ctx)?;
-                            write!(self.out, " >> 8, ")?;
-                            self.write_expr(module, arg, func_ctx)?;
-                            write!(self.out, " >> 16, ")?;
-                            self.write_expr(module, arg, func_ctx)?;
-                            write!(self.out, " >> 24) << 24 >> 24, ")?;
-
-                            if matches!(fun, Function::Dot4U8Packed) {
-                                write!(self.out, "u")?;
-                            }
-                            write!(self.out, "int4(")?;
-                            self.write_expr(module, arg1, func_ctx)?;
-                            write!(self.out, ", ")?;
-                            self.write_expr(module, arg1, func_ctx)?;
-                            write!(self.out, " >> 8, ")?;
-                            self.write_expr(module, arg1, func_ctx)?;
-                            write!(self.out, " >> 16, ")?;
-                            self.write_expr(module, arg1, func_ctx)?;
-                            write!(self.out, " >> 24) << 24 >> 24)")?;
-                        }
-                    }
-                    Function::QuantizeToF16 => {
-                        write!(self.out, "f16tof32(f32tof16(")?;
-                        self.write_expr(module, arg, func_ctx)?;
-                        write!(self.out, "))")?;
-                    }
-                    Function::Regular(fun_name) => {
-                        write!(self.out, "{fun_name}(")?;
-                        self.write_expr(module, arg, func_ctx)?;
-                        if let Some(arg) = arg1 {
-                            write!(self.out, ", ")?;
-                            self.write_expr(module, arg, func_ctx)?;
-                        }
-                        if let Some(arg) = arg2 {
-                            write!(self.out, ", ")?;
-                            self.write_expr(module, arg, func_ctx)?;
-                        }
-                        if let Some(arg) = arg3 {
-                            write!(self.out, ", ")?;
-                            self.write_expr(module, arg, func_ctx)?;
-                        }
-                        write!(self.out, ")")?
-                    }
-                    // These overloads are only missing on FXC, so this is only needed for 32bit types,
-                    // as non-32bit types are DXC only.
-                    Function::MissingIntOverload(fun_name) => {
-                        let scalar_kind = func_ctx.resolve_type(arg, &module.types).scalar();
-                        if let Some(Scalar::I32) = scalar_kind {
-                            write!(self.out, "asint({fun_name}(asuint(")?;
-                            self.write_expr(module, arg, func_ctx)?;
-                            write!(self.out, ")))")?;
-                        } else {
-                            write!(self.out, "{fun_name}(")?;
-                            self.write_expr(module, arg, func_ctx)?;
-                            write!(self.out, ")")?;
-                        }
-                    }
-                    // These overloads are only missing on FXC, so this is only needed for 32bit types,
-                    // as non-32bit types are DXC only.
-                    Function::MissingIntReturnType(fun_name) => {
-                        let scalar_kind = func_ctx.resolve_type(arg, &module.types).scalar();
-                        if let Some(Scalar::I32) = scalar_kind {
-                            write!(self.out, "asint({fun_name}(")?;
-                            self.write_expr(module, arg, func_ctx)?;
-                            write!(self.out, "))")?;
-                        } else {
-                            write!(self.out, "{fun_name}(")?;
-                            self.write_expr(module, arg, func_ctx)?;
-                            write!(self.out, ")")?;
-                        }
-                    }
-                    Function::CountTrailingZeros => {
-                        match *func_ctx.resolve_type(arg, &module.types) {
-                            TypeInner::Vector { size, scalar } => {
-                                let s = match size {
-                                    crate::VectorSize::Bi => ".xx",
-                                    crate::VectorSize::Tri => ".xxx",
-                                    crate::VectorSize::Quad => ".xxxx",
-                                };
-
-                                let scalar_width_bits = scalar.width * 8;
-
-                                if scalar.kind == ScalarKind::Uint || scalar.width != 4 {
-                                    write!(
-                                        self.out,
-                                        "min(({scalar_width_bits}u){s}, firstbitlow("
-                                    )?;
-                                    self.write_expr(module, arg, func_ctx)?;
-                                    write!(self.out, "))")?;
-                                } else {
-                                    // This is only needed for the FXC path, on 32bit signed integers.
-                                    write!(
-                                        self.out,
-                                        "asint(min(({scalar_width_bits}u){s}, firstbitlow("
-                                    )?;
-                                    self.write_expr(module, arg, func_ctx)?;
-                                    write!(self.out, ")))")?;
-                                }
-                            }
-                            TypeInner::Scalar(scalar) => {
-                                let scalar_width_bits = scalar.width * 8;
-
-                                if scalar.kind == ScalarKind::Uint || scalar.width != 4 {
-                                    write!(self.out, "min({scalar_width_bits}u, firstbitlow(")?;
-                                    self.write_expr(module, arg, func_ctx)?;
-                                    write!(self.out, "))")?;
-                                } else {
-                                    // This is only needed for the FXC path, on 32bit signed integers.
-                                    write!(
-                                        self.out,
-                                        "asint(min({scalar_width_bits}u, firstbitlow("
-                                    )?;
-                                    self.write_expr(module, arg, func_ctx)?;
-                                    write!(self.out, ")))")?;
-                                }
-                            }
-                            _ => unreachable!(),
-                        }
-
-                        return Ok(());
-                    }
-                    Function::CountLeadingZeros => {
-                        match *func_ctx.resolve_type(arg, &module.types) {
-                            TypeInner::Vector { size, scalar } => {
-                                let s = match size {
-                                    crate::VectorSize::Bi => ".xx",
-                                    crate::VectorSize::Tri => ".xxx",
-                                    crate::VectorSize::Quad => ".xxxx",
-                                };
-
-                                // scalar width - 1
-                                let constant = scalar.width * 8 - 1;
-
-                                if scalar.kind == ScalarKind::Uint {
-                                    write!(self.out, "(({constant}u){s} - firstbithigh(")?;
-                                    self.write_expr(module, arg, func_ctx)?;
-                                    write!(self.out, "))")?;
-                                } else {
-                                    let conversion_func = match scalar.width {
-                                        4 => "asint",
-                                        _ => "",
-                                    };
-                                    write!(self.out, "(")?;
-                                    self.write_expr(module, arg, func_ctx)?;
-                                    write!(
-                                        self.out,
-                                        " < (0){s} ? (0){s} : ({constant}){s} - {conversion_func}(firstbithigh("
-                                    )?;
-                                    self.write_expr(module, arg, func_ctx)?;
-                                    write!(self.out, ")))")?;
-                                }
-                            }
-                            TypeInner::Scalar(scalar) => {
-                                // scalar width - 1
-                                let constant = scalar.width * 8 - 1;
-
-                                if let ScalarKind::Uint = scalar.kind {
-                                    write!(self.out, "({constant}u - firstbithigh(")?;
-                                    self.write_expr(module, arg, func_ctx)?;
-                                    write!(self.out, "))")?;
-                                } else {
-                                    let conversion_func = match scalar.width {
-                                        4 => "asint",
-                                        _ => "",
-                                    };
-                                    write!(self.out, "(")?;
-                                    self.write_expr(module, arg, func_ctx)?;
-                                    write!(
-                                        self.out,
-                                        " < 0 ? 0 : {constant} - {conversion_func}(firstbithigh("
-                                    )?;
-                                    self.write_expr(module, arg, func_ctx)?;
-                                    write!(self.out, ")))")?;
-                                }
-                            }
-                            _ => unreachable!(),
-                        }
-
-                        return Ok(());
-                    }
-                }
+                return self.write_math_expression(module, fun, arg, arg1, arg2, arg3, func_ctx);
             }
             Expression::Swizzle {
                 size,
@@ -4264,18 +4837,33 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                 write!(self.out, ")")?
             }
             Expression::RayQueryGetIntersection { query, committed } => {
+                // For reasoning, see write_stmt
+                let Expression::LocalVariable(query_var) = func_ctx.expressions[query] else {
+                    unreachable!()
+                };
+
+                let tracker_expr_name = format!(
+                    "{RAY_QUERY_TRACKER_VARIABLE_PREFIX}{}",
+                    self.names[&func_ctx.name_key(query_var)]
+                );
+
                 if committed {
                     write!(self.out, "GetCommittedIntersection(")?;
                     self.write_expr(module, query, func_ctx)?;
-                    write!(self.out, ")")?;
+                    write!(self.out, ", {tracker_expr_name})")?;
                 } else {
                     write!(self.out, "GetCandidateIntersection(")?;
                     self.write_expr(module, query, func_ctx)?;
-                    write!(self.out, ")")?;
+                    write!(self.out, ", {tracker_expr_name})")?;
                 }
             }
             // Not supported yet
-            Expression::RayQueryVertexPositions { .. } => unreachable!(),
+            Expression::RayQueryVertexPositions { .. }
+            | Expression::HitObjectQuery { .. }
+            | Expression::CooperativeLoad { .. }
+            | Expression::CooperativeMultiplyAdd { .. } => {
+                unreachable!()
+            }
             // Nothing to do here, since call expression already cached
             Expression::CallResult(_)
             | Expression::AtomicResult { .. }
@@ -4319,10 +4907,8 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
             TypeInner::Image {
                 class: crate::ImageClass::Storage { format, .. },
                 ..
-            } => {
-                if format.single_component() {
-                    wrapping_type = Some(Scalar::from(format));
-                }
+            } if format.single_component() => {
+                wrapping_type = Some(Scalar::from(format));
             }
             _ => {}
         }
@@ -4412,10 +4998,36 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
         name: String,
         // The expression which is being named.
         // Generally, this is the same as handle, except in WorkGroupUniformLoad
-        named: Handle<crate::Expression>,
-        ctx: &back::FunctionCtx,
+        expr: Handle<crate::Expression>,
+        func_ctx: &back::FunctionCtx,
     ) -> BackendResult {
-        match ctx.info[named].ty {
+        if let crate::Expression::Load { pointer } = func_ctx.expressions[expr] {
+            let ty_inner = func_ctx.resolve_type(pointer, &module.types);
+            if ty_inner.is_atomic_pointer(&module.types) {
+                let pointer_space = ty_inner.pointer_space().unwrap();
+                self.write_value_type(module, func_ctx.info[handle].ty.inner_with(&module.types))?;
+                write!(self.out, " {name}; ")?;
+                match pointer_space {
+                    crate::AddressSpace::WorkGroup => {
+                        write!(self.out, "InterlockedOr(")?;
+                        self.write_expr(module, pointer, func_ctx)?;
+                    }
+                    crate::AddressSpace::Storage { .. } => {
+                        let var_handle = self.fill_access_chain(module, pointer, func_ctx)?;
+                        let var_name = &self.names[&NameKey::GlobalVariable(var_handle)];
+                        write!(self.out, "{var_name}.InterlockedOr(")?;
+                        let chain = mem::take(&mut self.temp_access_chain);
+                        self.write_storage_address(module, &chain, func_ctx)?;
+                        self.temp_access_chain = chain;
+                    }
+                    _ => unreachable!(),
+                }
+                writeln!(self.out, ", 0, {name});")?;
+                self.named_expressions.insert(expr, name);
+                return Ok(());
+            }
+        }
+        match func_ctx.info[expr].ty {
             proc::TypeResolution::Handle(ty_handle) => match module.types[ty_handle].inner {
                 TypeInner::Struct { .. } => {
                     let ty_name = &self.names[&NameKey::Type(ty_handle)];
@@ -4430,7 +5042,7 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
             }
         }
 
-        let resolved = ctx.resolve_type(named, &module.types);
+        let resolved = func_ctx.resolve_type(expr, &module.types);
 
         write!(self.out, " {name}")?;
         // If rhs is a array type, we should write array size
@@ -4438,9 +5050,9 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
             self.write_array_size(module, base, size)?;
         }
         write!(self.out, " = ")?;
-        self.write_expr(module, handle, ctx)?;
+        self.write_expr(module, handle, func_ctx)?;
         writeln!(self.out, ";")?;
-        self.named_expressions.insert(named, name);
+        self.named_expressions.insert(expr, name);
 
         Ok(())
     }
@@ -4460,7 +5072,7 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
         Ok(())
     }
 
-    fn write_control_barrier(
+    pub(super) fn write_control_barrier(
         &mut self,
         barrier: crate::Barrier,
         level: back::Level,
@@ -4555,6 +5167,74 @@ pub(super) fn get_inner_matrix_data(
         }),
         TypeInner::Array { base, .. } => get_inner_matrix_data(module, base),
         _ => None,
+    }
+}
+
+/// Returns `true` if `binding` is the depth that a fragment shader writes.
+const fn is_frag_depth(binding: Option<&crate::Binding>) -> bool {
+    matches!(
+        binding,
+        Some(crate::Binding::BuiltIn(crate::BuiltIn::FragDepth))
+    )
+}
+
+/// Returns `true` if the depth that `entry_point` writes must be discarded.
+///
+/// HLSL has no way to specify that depth is unchanged. Discarding the depth has the same effect,
+/// and keeps early depth tests enabled.
+fn discards_frag_depth(entry_point: &crate::EntryPoint) -> bool {
+    entry_point.stage == ShaderStage::Fragment
+        && entry_point.early_depth_test
+            == Some(crate::EarlyDepthTest::Allow {
+                conservative: crate::ConservativeDepth::Unchanged,
+            })
+}
+
+/// Returns `true` if `entry_point` has nothing to return once its depth is discarded.
+fn only_writes_discarded_depth(module: &Module, entry_point: &crate::EntryPoint) -> bool {
+    discards_frag_depth(entry_point)
+        && entry_point.function.result.as_ref().is_some_and(|result| {
+            match module.types[result.ty].inner {
+                TypeInner::Struct { ref members, .. } if result.binding.is_none() => members
+                    .iter()
+                    .all(|member| is_frag_depth(member.binding.as_ref())),
+                _ => is_frag_depth(result.binding.as_ref()),
+            }
+        })
+}
+
+/// Returns `true` if the function described by `func_ctx` is an entry point that returns nothing,
+/// because the only thing it would return is a depth that is discarded.
+fn returns_nothing(module: &Module, func_ctx: &back::FunctionCtx<'_>) -> bool {
+    match func_ctx.ty {
+        back::FunctionType::EntryPoint(index) => {
+            only_writes_discarded_depth(module, &module.entry_points[index as usize])
+        }
+        back::FunctionType::Function(_) => false,
+    }
+}
+
+/// Gets the early depth test of the fragment entry points in `entry_points` that return `ty`.
+///
+/// Returns `None` if there are no such entry points or if they disagree. The semantic of a
+/// depth output is part of the definition of the struct that contains it, so a struct that is
+/// shared by entry points with different settings cannot use a conservative semantic.
+fn shared_early_depth_test(
+    module: &Module,
+    entry_points: core::ops::Range<usize>,
+    ty: Handle<crate::Type>,
+) -> Option<crate::EarlyDepthTest> {
+    let mut users = entry_points
+        .map(|index| &module.entry_points[index])
+        .filter(|ep| {
+            ep.stage == ShaderStage::Fragment
+                && ep.function.result.as_ref().is_some_and(|r| r.ty == ty)
+        });
+    let first = users.next()?.early_depth_test;
+    if users.all(|ep| ep.early_depth_test == first) {
+        first
+    } else {
+        None
     }
 }
 
@@ -4654,44 +5334,15 @@ pub(super) fn get_inner_matrix_of_struct_array_member(
     None
 }
 
-/// Simpler version of get_inner_matrix_of_global_uniform that only looks at the
-/// immediate expression, rather than traversing an access chain.
-fn get_global_uniform_matrix(
-    module: &Module,
-    base: Handle<crate::Expression>,
-    func_ctx: &back::FunctionCtx<'_>,
-) -> Option<MatrixType> {
-    let base_tr = func_ctx
-        .resolve_type(base, &module.types)
-        .pointer_base_type();
-    let base_ty = base_tr.as_ref().map(|tr| tr.inner_with(&module.types));
-    match (&func_ctx.expressions[base], base_ty) {
-        (
-            &crate::Expression::GlobalVariable(handle),
-            Some(&TypeInner::Matrix {
-                columns,
-                rows,
-                scalar,
-            }),
-        ) if module.global_variables[handle].space == crate::AddressSpace::Uniform => {
-            Some(MatrixType {
-                columns,
-                rows,
-                width: scalar.width,
-            })
-        }
-        _ => None,
-    }
-}
-
 /// Returns the matrix data if the access chain starting at `base`:
-/// - starts with an expression with resolved type of [`TypeInner::Matrix`]
-/// - contains zero or more expressions with resolved type of [`TypeInner::Array`] of [`TypeInner::Matrix`]
-/// - ends with an [`Expression::GlobalVariable`](crate::Expression::GlobalVariable) in [`AddressSpace::Uniform`](crate::AddressSpace::Uniform)
+/// - starts with an expression with resolved type of [`TypeInner::Matrix`], or
+/// - contains zero or more expressions with resolved type of [`TypeInner::Array`] of [`TypeInner::Matrix`] if `direct = false`
+/// - and ends with an [`Expression::GlobalVariable`](crate::Expression::GlobalVariable) in [`AddressSpace::Uniform`](crate::AddressSpace::Uniform)
 fn get_inner_matrix_of_global_uniform(
     module: &Module,
     base: Handle<crate::Expression>,
     func_ctx: &back::FunctionCtx<'_>,
+    direct: bool,
 ) -> Option<MatrixType> {
     let mut mat_data = None;
     let mut array_base = None;
@@ -4716,7 +5367,9 @@ fn get_inner_matrix_of_global_uniform(
                 })
             }
             TypeInner::Array { base, .. } => {
-                array_base = Some(base);
+                if !direct {
+                    array_base = Some(base);
+                }
             }
             _ => break,
         }

@@ -1,6 +1,4 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*-
- * vim: set ts=8 sts=2 et sw=2 tw=80:
- * This Source Code Form is subject to the terms of the Mozilla Public
+/* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
@@ -11,7 +9,8 @@
 #include "mozilla/ThreadLocal.h"
 
 #include "jspubtd.h"
-#include "jstypes.h"                  // JS_PUBLIC_API
+#include "jstypes.h"  // JS_PUBLIC_API
+
 #include "gc/GCEnum.h"                // js::MemoryUse
 #include "jit/ExecutableAllocator.h"  // jit::JitPoisonRangeVector
 #include "js/Utility.h"               // js_free
@@ -27,6 +26,7 @@ namespace gc {
 class AutoSetThreadGCUse;
 class AutoSetThreadIsSweeping;
 class AutoDisallowPreWriteBarrier;
+class GCRuntime;
 
 enum class GCUse {
   // This thread is not running in the garbage collector.
@@ -34,6 +34,9 @@ enum class GCUse {
 
   // This thread is currently collecting. Used when no finer detail is known.
   Unspecified,
+
+  // This thread is preparing for GC but hasn't started marking yet.
+  Preparing,
 
   // This thread is currently marking GC things. This thread could be the main
   // thread or a helper thread doing sweep-marking.
@@ -69,7 +72,7 @@ class GCContext {
   using Cell = js::gc::Cell;
   using MemoryUse = js::MemoryUse;
 
-  JSRuntime* const runtime_;
+  js::gc::GCRuntime* const gc_;
 
   js::jit::JitPoisonRangeVector jitPoisonRanges;
 
@@ -92,26 +95,29 @@ class GCContext {
 #endif
 
  public:
-  explicit GCContext(JSRuntime* maybeRuntime);
+  explicit GCContext(js::gc::GCRuntime* maybeGc);
   ~GCContext();
 
-  JSRuntime* runtime() const {
+  js::gc::GCRuntime* gcRuntime() const {
     MOZ_ASSERT(onMainThread());
-    return runtimeFromAnyThread();
+    return gcRuntimeFromAnyThread();
   }
-  JSRuntime* runtimeFromAnyThread() const {
-    MOZ_ASSERT(runtime_);
-    return runtime_;
+  js::gc::GCRuntime* gcRuntimeFromAnyThread() const {
+    MOZ_ASSERT(gc_);
+    return gc_;
   }
+  JSRuntime* runtime() const;
+  JSRuntime* runtimeFromAnyThread() const;
 
   js::gc::GCUse gcUse() const { return gcUse_; }
   bool isCollecting() const { return gcUse() != js::gc::GCUse::None; }
+  bool isPreparing() const { return gcUse_ == js::gc::GCUse::Preparing; }
+  bool isMarking() const { return gcUse_ == js::gc::GCUse::Marking; }
+  bool isSweeping() const { return gcUse_ == js::gc::GCUse::Sweeping; }
   bool isFinalizing() const { return gcUse_ == js::gc::GCUse::Finalizing; }
 
 #ifdef DEBUG
-  bool onMainThread() const {
-    return js::CurrentThreadCanAccessRuntime(runtime_);
-  }
+  bool onMainThread() const;
 
   Zone* gcSweepZone() const { return gcSweepZone_; }
   bool isTouchingGrayThings() const { return isTouchingGrayThings_; }

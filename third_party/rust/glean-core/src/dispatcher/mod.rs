@@ -10,7 +10,7 @@
 //!
 //! ```rust,ignore
 //! // Ensure the dispatcher queue is being worked on.
-//! dispatcher::flush_init();
+//! dispatcher::flush_init(|_| {});
 //!
 //! dispatcher::launch(|| {
 //!     println!("Executing expensive task");
@@ -24,11 +24,12 @@
 
 use std::{
     mem,
+    ops::Deref,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
-    thread::{self, JoinHandle},
+    thread::JoinHandle,
     time::Duration,
 };
 
@@ -92,11 +93,23 @@ impl<T> From<SendError<T>> for DispatchError {
 /// A clonable guard for a dispatch queue.
 #[derive(Clone)]
 struct DispatchGuard {
+    inner: Arc<DispatchGuardInner>,
+}
+
+impl Deref for DispatchGuard {
+    type Target = DispatchGuardInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+struct DispatchGuardInner {
     /// Whether to queue on the preinit buffer or on the unbounded queue
-    queue_preinit: Arc<AtomicBool>,
+    queue_preinit: AtomicBool,
 
     /// The number of items that were added to the queue after it filled up.
-    overflow_count: Arc<AtomicUsize>,
+    overflow_count: AtomicUsize,
 
     /// The maximum pre-init queue size
     max_queue_size: usize,
@@ -120,7 +133,7 @@ impl DispatchGuard {
     pub fn shutdown(&mut self) -> Result<(), DispatchError> {
         // Need to flush in order for the thread to actually process anything,
         // including the shutdown command.
-        self.flush_init().ok();
+        self.flush_init(|_| {}).ok();
         self.send(Command::Shutdown)
     }
 
@@ -196,13 +209,19 @@ impl DispatchGuard {
         Ok(())
     }
 
-    /// Flushes the pre-init buffer.
+    /// Flushes the pre-init buffer, running `final_task` as the last pre-init task.
     ///
     /// This function blocks until tasks queued prior to this call are finished.
     /// Once the initial queue is empty the dispatcher will wait for new tasks to be launched.
     ///
+    /// `final_task` is passed the number of tasks that overflowed the pre-init buffer.
+    /// It is queued regardless of the maximum queue size, so it runs even if the buffer is full.
+    ///
     /// Returns an error if called multiple times.
-    fn flush_init(&mut self) -> Result<usize, DispatchError> {
+    fn flush_init(
+        &mut self,
+        final_task: impl FnOnce(usize) + Send + 'static,
+    ) -> Result<usize, DispatchError> {
         // We immediately stop queueing in the pre-init buffer.
         let old_val = self.queue_preinit.swap(false, Ordering::SeqCst);
         if !old_val {
@@ -211,6 +230,13 @@ impl DispatchGuard {
 
         // Unblock the worker thread exactly once.
         self.block_sender.send(Blocked::Continue)?;
+
+        // Queue the final task behind all other pre-init tasks.
+        // We explicitly don't use `self.launch` here, which would discard it if the buffer is full.
+        let overflow_count = self.overflow_count.load(Ordering::SeqCst);
+        self.preinit_sender
+            .send(Command::Task(Box::new(move || final_task(overflow_count))))
+            .map_err(|_| DispatchError::SendError)?;
 
         // Single-use channel to communicate with the worker thread.
         let (swap_sender, swap_receiver) = bounded(0);
@@ -262,78 +288,75 @@ impl Dispatcher {
         let (preinit_sender, preinit_receiver) = unbounded();
         let (sender, mut unbounded_receiver) = unbounded();
 
-        let queue_preinit = Arc::new(AtomicBool::new(true));
-        let overflow_count = Arc::new(AtomicUsize::new(0));
+        let queue_preinit = AtomicBool::new(true);
+        let overflow_count = AtomicUsize::new(0);
 
-        let worker = thread::Builder::new()
-            .name("glean.dispatcher".into())
-            .spawn(move || {
-                match block_receiver.recv() {
+        let worker = crate::thread::spawn("glean.dispatcher", move || {
+            match block_receiver.recv() {
+                Err(_) => {
+                    // The other side was disconnected.
+                    // There's nothing the worker thread can do.
+                    log::error!("The task producer was disconnected. Worker thread will exit.");
+                    return;
+                }
+                Ok(Blocked::Shutdown) => {
+                    // The other side wants us to stop immediately
+                    return;
+                }
+                Ok(Blocked::Continue) => {
+                    // Queue is unblocked, processing continues as normal.
+                }
+            }
+
+            let mut receiver = preinit_receiver;
+            loop {
+                use Command::*;
+
+                match receiver.recv() {
+                    Ok(Shutdown) => {
+                        break;
+                    }
+
+                    Ok(Task(f)) => {
+                        (f)();
+                    }
+
+                    Ok(Swap(swap_done)) => {
+                        // A swap should only occur exactly once.
+                        // This is upheld by `flush_init`, which errors out if the preinit buffer
+                        // was already flushed.
+
+                        // We swap the channels we listen on for new tasks.
+                        // The next iteration will continue with the unbounded queue.
+                        mem::swap(&mut receiver, &mut unbounded_receiver);
+
+                        // The swap command MUST be the last one received on the preinit buffer,
+                        // so by the time we run this we know all preinit tasks were processed.
+                        // We can notify the other side.
+                        swap_done
+                            .send(())
+                            .expect("The caller of `flush_init` has gone missing");
+                    }
+
+                    // Other side was disconnected.
                     Err(_) => {
-                        // The other side was disconnected.
-                        // There's nothing the worker thread can do.
                         log::error!("The task producer was disconnected. Worker thread will exit.");
                         return;
                     }
-                    Ok(Blocked::Shutdown) => {
-                        // The other side wants us to stop immediately
-                        return;
-                    }
-                    Ok(Blocked::Continue) => {
-                        // Queue is unblocked, processing continues as normal.
-                    }
                 }
+            }
+        })
+        .expect("Failed to spawn Glean's dispatcher thread");
 
-                let mut receiver = preinit_receiver;
-                loop {
-                    use Command::*;
-
-                    match receiver.recv() {
-                        Ok(Shutdown) => {
-                            break;
-                        }
-
-                        Ok(Task(f)) => {
-                            (f)();
-                        }
-
-                        Ok(Swap(swap_done)) => {
-                            // A swap should only occur exactly once.
-                            // This is upheld by `flush_init`, which errors out if the preinit buffer
-                            // was already flushed.
-
-                            // We swap the channels we listen on for new tasks.
-                            // The next iteration will continue with the unbounded queue.
-                            mem::swap(&mut receiver, &mut unbounded_receiver);
-
-                            // The swap command MUST be the last one received on the preinit buffer,
-                            // so by the time we run this we know all preinit tasks were processed.
-                            // We can notify the other side.
-                            swap_done
-                                .send(())
-                                .expect("The caller of `flush_init` has gone missing");
-                        }
-
-                        // Other side was disconnected.
-                        Err(_) => {
-                            log::error!(
-                                "The task producer was disconnected. Worker thread will exit."
-                            );
-                            return;
-                        }
-                    }
-                }
-            })
-            .expect("Failed to spawn Glean's dispatcher thread");
-
-        let guard = DispatchGuard {
+        let inner = Arc::new(DispatchGuardInner {
             queue_preinit,
             overflow_count,
             max_queue_size,
             block_sender,
             preinit_sender,
             sender,
-        };
+        });
+        let guard = DispatchGuard { inner };
 
         Dispatcher {
             guard,
@@ -362,6 +385,7 @@ mod test {
     use super::*;
     use std::sync::atomic::AtomicU8;
     use std::sync::Mutex;
+    use std::thread;
 
     fn enable_test_logging() {
         // When testing we want all logs to go to stdout/stderr by default,
@@ -381,7 +405,7 @@ mod test {
         // Force the Dispatcher out of the pre-init queue mode.
         dispatcher
             .guard()
-            .flush_init()
+            .flush_init(|_| {})
             .expect("Failed to get out of preinit queue mode");
 
         let canary_clone = thread_canary.clone();
@@ -430,7 +454,7 @@ mod test {
         // Flush the queue and wait for the tasks to complete.
         dispatcher
             .guard()
-            .flush_init()
+            .flush_init(|_| {})
             .expect("Failed to get out of preinit queue mode");
         // Validate that we have the expected canary value.
         assert_eq!(3, thread_canary.load(Ordering::SeqCst));
@@ -454,7 +478,7 @@ mod test {
         }
 
         result.lock().unwrap().push(0);
-        dispatcher.guard().flush_init().unwrap();
+        dispatcher.guard().flush_init(|_| {}).unwrap();
         for i in 6..=10 {
             let result = Arc::clone(&result);
             dispatcher
@@ -482,7 +506,7 @@ mod test {
 
         let result = Arc::new(Mutex::new(vec![]));
 
-        dispatcher.guard().flush_init().unwrap();
+        dispatcher.guard().flush_init(|_| {}).unwrap();
 
         dispatcher.guard().shutdown().unwrap();
         {
@@ -526,7 +550,7 @@ mod test {
             assert_eq!(Err(DispatchError::QueueFull), err);
         }
 
-        dispatcher.guard().flush_init().unwrap();
+        dispatcher.guard().flush_init(|_| {}).unwrap();
 
         {
             let result = Arc::clone(&result);
@@ -541,6 +565,60 @@ mod test {
         dispatcher.guard().block_on_queue();
 
         assert_eq!(&*result.lock().unwrap(), &[1, 2, 3, 4, 5, 20]);
+    }
+
+    #[test]
+    fn flush_init_runs_final_task_after_full_preinit_buffer() {
+        enable_test_logging();
+
+        let dispatcher = Dispatcher::new(5);
+
+        let result = Arc::new(Mutex::new(vec![]));
+
+        for i in 1..=5 {
+            let result = Arc::clone(&result);
+            dispatcher
+                .guard()
+                .launch(move || {
+                    result.lock().unwrap().push(i);
+                })
+                .unwrap();
+        }
+
+        {
+            let result = Arc::clone(&result);
+            let err = dispatcher.guard().launch(move || {
+                result.lock().unwrap().push(10);
+            });
+            assert_eq!(Err(DispatchError::QueueFull), err);
+        }
+
+        {
+            let result = Arc::clone(&result);
+            let overflow_count = dispatcher
+                .guard()
+                .flush_init(move |overflow_count| {
+                    assert_eq!(1, overflow_count);
+                    result.lock().unwrap().push(100);
+                })
+                .unwrap();
+            assert_eq!(1, overflow_count);
+        }
+
+        {
+            let result = Arc::clone(&result);
+            dispatcher
+                .guard()
+                .launch(move || {
+                    result.lock().unwrap().push(20);
+                })
+                .unwrap();
+        }
+
+        dispatcher.guard().block_on_queue();
+
+        // The final task runs despite the full buffer, after all preinit tasks and before any later ones.
+        assert_eq!(&*result.lock().unwrap(), &[1, 2, 3, 4, 5, 100, 20]);
     }
 
     #[test]
@@ -565,7 +643,7 @@ mod test {
                 .unwrap();
         }
 
-        dispatcher.guard().flush_init().unwrap();
+        dispatcher.guard().flush_init(|_| {}).unwrap();
 
         // Queue more than 5 tasks,
         // Each one is slow to process, so we should be faster in queueing

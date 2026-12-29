@@ -10,10 +10,7 @@
 add_setup(async () => {
   CustomizableUI.addWidgetToArea("home-button", "nav-bar");
   await SpecialPowers.pushPrefEnv({
-    set: [
-      ["test.wait300msAfterTabSwitch", true],
-      ["browser.tabs.searchclipboardfor.middleclick", false],
-    ],
+    set: [["browser.tabs.searchclipboardfor.middleclick", false]],
   });
 
   registerCleanupFunction(() => {
@@ -21,7 +18,7 @@ add_setup(async () => {
     Services.prefs.clearUserPref("middlemouse.openNewWindow");
     Services.prefs.clearUserPref("browser.tabs.opentabfor.middleclick");
     Services.prefs.clearUserPref("browser.startup.homepage");
-    Services.prefs.clearUserPref("browser.tabs.loadBookmarksInBackground");
+    Services.prefs.clearUserPref("browser.tabs.loadUILinkInBackground");
     SpecialPowers.clipboardCopyString("");
 
     CustomizableUI.removeWidgetFromArea("home-button");
@@ -136,7 +133,7 @@ add_task(async function test_middleClickOnComponentNotHandlingPasteEvent() {
     allTabsButton.addEventListener("auxclick", r, { once: true })
   );
   let pastedOnURLBar = false;
-  gURLBar.addEventListener("paste", () => {
+  gURLBar.inputField.addEventListener("paste", () => {
     pastedOnURLBar = true;
   });
   EventUtils.synthesizeMouseAtCenter(allTabsButton, { button: 1 });
@@ -196,18 +193,31 @@ async function testMiddleClickOnURLBar(isMiddleMousePastePrefOn) {
   info(`Set middlemouse.paste [${isMiddleMousePastePrefOn}]`);
   Services.prefs.setBoolPref("middlemouse.paste", isMiddleMousePastePrefOn);
 
-  info("Set initial value");
-  SpecialPowers.clipboardCopyString("test\nsample");
-  gURLBar.value = "";
+  info("Test with focused urlbar");
+  // Use a short value so clicking in the center pastes after the value.
+  gURLBar.value = "a";
   gURLBar.focus();
 
   info("Middle click on the urlbar");
   EventUtils.synthesizeMouseAtCenter(gURLBar.inputField, { button: 1 });
 
   if (isMiddleMousePastePrefOn) {
-    Assert.equal(gURLBar.value, "test sample", "URLBar has pasted value");
+    Assert.equal(gURLBar.value, "atest sample", "Pasted behind initial value");
   } else {
-    Assert.equal(gURLBar.value, "", "URLBar has no pasted value");
+    Assert.equal(gURLBar.value, "a", "Wasn't pasted");
+  }
+
+  info("Test with blured urlbar");
+  gURLBar.value = "initial value";
+  gURLBar.blur();
+
+  info("Middle click on the urlbar");
+  EventUtils.synthesizeMouseAtCenter(gURLBar.inputField, { button: 1 });
+
+  if (isMiddleMousePastePrefOn) {
+    Assert.equal(gURLBar.value, "test sample", "Replaced initial value");
+  } else {
+    Assert.equal(gURLBar.value, "initial value", "Wasn't pasted");
   }
 }
 
@@ -220,12 +230,12 @@ async function testMiddleClickOnHomeButton({
 }) {
   info(`middlemouse.paste [${isMiddleMousePastePrefOn}]`);
   info(`browser.startup.homepage [${startPagePref}]`);
-  info(`browser.tabs.loadBookmarksInBackground [${isLoadInBackground}]`);
+  info(`browser.tabs.loadUILinkInBackground [${isLoadInBackground}]`);
 
   info("Set initial value");
   Services.prefs.setCharPref("browser.startup.homepage", startPagePref);
   Services.prefs.setBoolPref(
-    "browser.tabs.loadBookmarksInBackground",
+    "browser.tabs.loadUILinkInBackground",
     isLoadInBackground
   );
   Services.prefs.setBoolPref("middlemouse.paste", isMiddleMousePastePrefOn);

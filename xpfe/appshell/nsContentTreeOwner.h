@@ -1,11 +1,10 @@
-/* -*- Mode: IDL; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 2 -*-
- *
+/*
  * This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#ifndef nsContentTreeOwner_h__
-#define nsContentTreeOwner_h__
+#ifndef nsContentTreeOwner_h_
+#define nsContentTreeOwner_h_
 
 // Helper Classes
 #include "nsCOMPtr.h"
@@ -18,6 +17,7 @@
 #include "nsIInterfaceRequestorUtils.h"
 #include "nsIWebBrowserChrome.h"
 #include "nsIWindowProvider.h"
+#include "nsWeakReference.h"
 
 namespace mozilla {
 class AppWindow;
@@ -27,7 +27,8 @@ class nsContentTreeOwner final : public nsIDocShellTreeOwner,
                                  public nsIBaseWindow,
                                  public nsIInterfaceRequestor,
                                  public nsIWebBrowserChrome,
-                                 public nsIWindowProvider {
+                                 public nsIWindowProvider,
+                                 public nsSupportsWeakReference {
   friend class mozilla::AppWindow;
 
  public:
@@ -38,16 +39,17 @@ class nsContentTreeOwner final : public nsIDocShellTreeOwner,
   NS_DECL_NSIINTERFACEREQUESTOR
   NS_DECL_NSIWINDOWPROVIDER
 
-  /* nsIWebBrowserChrome (Get/SetDimensions overlap with nsIBaseWindow) */
+  /* nsIWebBrowserChrome (SetDimensions overlaps with nsIBaseWindow) */
   NS_IMETHOD SetLinkStatus(const nsAString& status) override;
   NS_IMETHOD GetChromeFlags(uint32_t* aChromeFlags) override;
-  NS_IMETHOD SetChromeFlags(uint32_t aChromeFlags) override;
   NS_IMETHOD ShowAsModal() override;
   NS_IMETHOD IsWindowModal(bool* _retval) override;
+  NS_IMETHOD GetDimensions(int32_t* aX, int32_t* aY, int32_t* aCX,
+                           int32_t* aCY) override;
   NS_IMETHOD Blur() override;
 
  protected:
-  explicit nsContentTreeOwner(bool fPrimary);
+  nsContentTreeOwner();
   virtual ~nsContentTreeOwner() = default;
 
   void AppWindow(mozilla::AppWindow* aAppWindow);
@@ -55,7 +57,6 @@ class nsContentTreeOwner final : public nsIDocShellTreeOwner,
 
  protected:
   mozilla::AppWindow* mAppWindow;
-  bool mPrimary;
 };
 
-#endif /* nsContentTreeOwner_h__ */
+#endif /* nsContentTreeOwner_h_ */

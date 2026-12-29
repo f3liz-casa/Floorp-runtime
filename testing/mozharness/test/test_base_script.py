@@ -1,8 +1,12 @@
 import gc
+import json
 import os
 import re
 import shutil
+import signal
+import sys
 import tempfile
+import threading
 import types
 import unittest
 from unittest import mock
@@ -19,9 +23,7 @@ if os.name == "nt":
         pass
 
 
-import mozharness.base.errors as errors
-import mozharness.base.log as log
-import mozharness.base.script as script
+from mozharness.base import errors, log, script
 from mozharness.base.config import parse_config_file
 from mozharness.base.log import CRITICAL, DEBUG, ERROR, FATAL, IGNORE, INFO, WARNING
 
@@ -34,7 +36,7 @@ baz"""
 
 class CleanupObj(script.ScriptMixin, log.LogMixin):
     def __init__(self):
-        super(CleanupObj, self).__init__()
+        super().__init__()
         self.log_obj = None
         self.config = {"log_level": ERROR}
 
@@ -197,9 +199,53 @@ class TestScript(unittest.TestCase):
     def test_chdir(self):
         self.s = script.BaseScript(initial_config_file="test/test.json")
         cwd = os.getcwd()
-        self.s.chdir("test_logs")
-        self.assertEqual(os.path.join(cwd, "test_logs"), os.getcwd(), msg="chdir error")
+        self.s.chdir(self.tmpdir)
+        self.assertEqual(self.tmpdir, os.getcwd(), msg="chdir error")
         self.s.chdir(cwd)
+
+    def test_run_perfherder_extra_options(self):
+        class Script(script.BaseScript):
+            def ran(self):
+                pass
+
+            def skipped(self):
+                pass
+
+        self.s = Script(
+            config={"log_type": "multi"},
+            initial_config_file="test/test.json",
+            all_actions=["ran", "skipped"],
+            default_actions=["ran"],
+        )
+        upload_dir = os.path.join(self.tmpdir, "upload")
+        env = {
+            "MOZ_AUTOMATION": "1",
+            "UPLOAD_DIR": upload_dir,
+            "PERFHERDER_EXTRA_OPTIONS": "mochitest-plain xorig",
+        }
+        with mock.patch.dict(os.environ, env):
+            self.s.run()
+        with open(
+            os.path.join(upload_dir, "perfherder-data-mozharness-actions.json")
+        ) as fh:
+            data = json.load(fh)
+        self.assertEqual(data["framework"], {"name": "mozharness"})
+        self.assertEqual([suite["name"] for suite in data["suites"]], ["ran"])
+        self.assertEqual(
+            data["suites"][0]["extraOptions"], ["mochitest-plain", "xorig"]
+        )
+
+    def test_chdir_relative(self):
+        subdir = os.path.join(self.tmpdir, "subdir")
+        os.mkdir(subdir)
+        self.s = script.BaseScript(initial_config_file="test/test.json")
+        cwd = os.getcwd()
+        os.chdir(self.tmpdir)
+        try:
+            self.s.chdir("subdir")
+            self.assertEqual(subdir, os.getcwd(), msg="chdir relative error")
+        finally:
+            os.chdir(cwd)
 
     def _test_log_helper(self, obj):
         obj.debug("Testing DEBUG")
@@ -240,6 +286,26 @@ class TestScript(unittest.TestCase):
         )
         error_logsize = os.path.getsize("test_logs/test_error.log")
         self.assertTrue(error_logsize > 0, msg="bad dir error not hit")
+
+    @unittest.skipIf(os.name != "posix", "SIGTERM can't be handled on Windows")
+    def test_run_command_sigterm(self):
+        self.s = get_debug_script_obj()
+        done = os.path.join(self.tmpdir, "done")
+        command = [
+            sys.executable,
+            "-c",
+            "import pathlib, time; time.sleep(2); pathlib.Path(%r).touch()" % done,
+        ]
+        previous_handler = signal.getsignal(signal.SIGTERM)
+        sigterm = threading.Timer(0.5, os.kill, (os.getpid(), signal.SIGTERM))
+        sigterm.start()
+        self.assertEqual(self.s.run_command(command), 0)
+        sigterm.join()
+        self.assertTrue(os.path.exists(done), msg="command was interrupted")
+        self.assertEqual(signal.getsignal(signal.SIGTERM), previous_handler)
+        self.assertEqual(self.s.run_command([sys.executable, "-c", "pass"]), -1)
+        error_logsize = os.path.getsize("test_logs/test_error.log")
+        self.assertTrue(error_logsize > 0, msg="SIGTERM error not hit")
 
     def test_get_output_from_command_in_bad_dir(self):
         self.s = get_debug_script_obj()
@@ -317,11 +383,12 @@ class TestScript(unittest.TestCase):
 
         # Test for invalid filenames (Windows only)
         if PYWIN32:
-            with self.assertRaises(IOError):
-                self.s.download_unpack(
-                    url=os.path.join(archives_path, "archive_invalid_filename.zip"),
-                    extract_to=self.tmpdir,
-                )
+            self.s.download_unpack(
+                url=os.path.join(archives_path, "archive_invalid_filename.zip"),
+                extract_to=self.tmpdir,
+            )
+            self.assertTrue(os.path.exists(os.path.join(self.tmpdir, "_^_$.txt")))
+            shutil.rmtree(self.tmpdir)
 
         for archive in (
             "archive-setuid.tar",
@@ -420,9 +487,11 @@ class TestHelperFunctions(unittest.TestCase):
     def test_get_output_from_command(self):
         self._create_temp_file()
         self.s = script.BaseScript(initial_config_file="test/test.json")
-        contents = self.s.get_output_from_command(
-            ["bash", "-c", "cat %s" % self.temp_file]
-        )
+        contents = self.s.get_output_from_command([
+            "bash",
+            "-c",
+            "cat %s" % self.temp_file,
+        ])
         self.assertEqual(
             test_string,
             contents,
@@ -791,7 +860,12 @@ class TestRetry(unittest.TestCase):
 
 class BaseScriptWithDecorators(script.BaseScript):
     def __init__(self, *args, **kwargs):
-        super(BaseScriptWithDecorators, self).__init__(*args, **kwargs)
+        self._tmpdir = tempfile.mkdtemp(suffix=".mozharness")
+        option_args = kwargs.get("option_args", [])
+        option_args.extend(["--base-work-dir", self._tmpdir])
+        kwargs["option_args"] = option_args
+
+        super().__init__(*args, **kwargs)
 
         self.pre_run_1_args = []
         self.raise_during_pre_run_1 = False
@@ -867,6 +941,9 @@ class TestScriptDecorators(unittest.TestCase):
         self.s = None
 
     def tearDown(self):
+        if isinstance(getattr(self, "s", None), BaseScriptWithDecorators):
+            cleanup([self.s._tmpdir])
+
         if hasattr(self, "s") and isinstance(self.s, object):
             del self.s
 

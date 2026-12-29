@@ -1,12 +1,11 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*-
- * vim: set ts=8 sw=2 et tw=80:
- *
+/*
  * This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this file,
  * You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "gc/Pretenuring.h"
 
+#include "mozilla/glue/Debug.h"
 #include "mozilla/Sprintf.h"
 
 #include "gc/GCInternals.h"
@@ -14,6 +13,7 @@
 #include "jit/BaselineJIT.h"
 #include "jit/Invalidation.h"
 #include "js/Prefs.h"
+#include "vm/Realm.h"
 
 #include "gc/Marking-inl.h"
 #include "gc/PrivateIterators-inl.h"
@@ -27,8 +27,8 @@ using namespace js::gc;
 // prevents unbounded time traversing the list during minor GC.
 static constexpr size_t MaxAllocSitesPerMinorGC = 600;
 
-// The maximum number of times to invalidate JIT code for a site. After this we
-// leave the site's state as Unknown and don't pretenure allocations.
+// The maximum number of times to reset a site or invalidate its JIT code. After
+// this we leave the site's state as Unknown and don't pretenure allocations.
 // Note we use 4 bits to store the invalidation count.
 static constexpr size_t MaxInvalidationCount = 5;
 
@@ -131,7 +131,6 @@ size_t PretenuringNursery::doPretenuring(GCRuntime* gc, JS::GCReason reason,
       }
     } else if (site->isMissing()) {
       sitesActive++;
-      updateTotalAllocCounts(site);
       site->processMissingSite(reportFilter);
     }
 
@@ -164,8 +163,8 @@ size_t PretenuringNursery::doPretenuring(GCRuntime* gc, JS::GCReason reason,
     AllocSite::printInfoFooter(allocSitesCreated, sitesActive, sitesPretenured,
                                sitesInvalidated);
     if (zonesWithHighNurserySurvival) {
-      fprintf(stderr, "  %zu zones with high nursery survival rate\n",
-              zonesWithHighNurserySurvival);
+      printf_stderr("  %zu zones with high nursery survival rate\n",
+                    zonesWithHighNurserySurvival);
     }
   }
 
@@ -222,7 +221,10 @@ void AllocSite::processMissingSite(const AllocSiteFilter& reportFilter) {
   MOZ_ASSERT(isMissing());
   MOZ_ASSERT(nurseryAllocCount >= nurseryPromotedCount);
 
-  // Forward counts from missing sites to the relevant unknown site.
+  // Forward counts from missing sites to the relevant unknown site, where they
+  // would show up if missing alloc sites were disabled. The counts from unknown
+  // alloc sites are themselves added to the zone totals so we don't need to
+  // call updateTotalAllocCounts for missing sites.
   AllocSite* unknownSite = zone()->unknownAllocSite(traceKind());
   unknownSite->nurseryAllocCount += nurseryAllocCount;
   unknownSite->nurseryPromotedCount += nurseryPromotedCount;
@@ -297,10 +299,13 @@ bool AllocSite::invalidationLimitReached() const {
 
 void PretenuringNursery::maybeStopPretenuring(GCRuntime* gc) {
   for (GCZonesIter zone(gc); !zone.done(); zone.next()) {
-    double rate;
-    if (zone->pretenuring.calculateYoungTenuredSurvivalRate(&rate)) {
-      bool lowYoungSurvivalRate = rate < LowYoungSurvivalThreshold;
-      zone->pretenuring.noteLowYoungTenuredSurvivalRate(lowYoungSurvivalRate);
+    for (size_t kind = 0; kind < NurseryTraceKinds; kind++) {
+      double rate;
+      if (zone->pretenuring.calculateYoungTenuredSurvivalRate(kind, &rate)) {
+        bool lowYoungSurvivalRate = rate < LowYoungSurvivalThreshold;
+        zone->pretenuring.noteLowYoungTenuredSurvivalRate(kind,
+                                                          lowYoungSurvivalRate);
+      }
     }
   }
 }
@@ -386,33 +391,27 @@ bool AllocSite::traceWeak(JSTracer* trc) {
   return true;
 }
 
-bool AllocSite::needsSweep(JSTracer* trc) const {
-  if (hasScript()) {
-    JSScript* s = script();
-    return IsAboutToBeFinalizedUnbarriered(s);
-  }
+bool PretenuringZone::calculateYoungTenuredSurvivalRate(size_t kind,
+                                                        double* rateOut) const {
+  MOZ_ASSERT(kind < NurseryTraceKinds);
+  const auto& counts = cellCountsInNewlyCreatedArenas[kind];
 
-  return false;
-}
-
-bool PretenuringZone::calculateYoungTenuredSurvivalRate(double* rateOut) {
-  MOZ_ASSERT(allocCountInNewlyCreatedArenas >=
-             survivorCountInNewlyCreatedArenas);
-  if (allocCountInNewlyCreatedArenas < MinCellsRequiredForSurvivalRate) {
+  MOZ_ASSERT(counts.allocCount >= counts.survivorCount);
+  if (counts.allocCount < MinCellsRequiredForSurvivalRate) {
     return false;
   }
 
-  *rateOut = double(survivorCountInNewlyCreatedArenas) /
-             double(allocCountInNewlyCreatedArenas);
+  *rateOut = double(counts.survivorCount) / double(counts.allocCount);
   return true;
 }
 
 void PretenuringZone::noteLowYoungTenuredSurvivalRate(
-    bool lowYoungSurvivalRate) {
+    size_t kind, bool lowYoungSurvivalRate) {
+  MOZ_ASSERT(kind < NurseryTraceKinds);
   if (lowYoungSurvivalRate) {
-    lowYoungTenuredSurvivalCount++;
+    lowYoungTenuredSurvivalCount[kind]++;
   } else {
-    lowYoungTenuredSurvivalCount = 0;
+    lowYoungTenuredSurvivalCount[kind] = 0;
   }
 }
 
@@ -434,12 +433,16 @@ bool PretenuringZone::shouldResetNurseryAllocSites() {
   return shouldReset;
 }
 
-bool PretenuringZone::shouldResetPretenuredAllocSites() {
-  bool shouldReset =
-      lowYoungTenuredSurvivalCount >= LowYoungSurvivalCountBeforeRecovery;
+bool PretenuringZone::shouldResetPretenuredAllocSites(JS::TraceKind kind) {
+  size_t index = size_t(kind);
+  MOZ_ASSERT(index < NurseryTraceKinds);
+
+  bool shouldReset = lowYoungTenuredSurvivalCount[index] >=
+                     LowYoungSurvivalCountBeforeRecovery;
   if (shouldReset) {
-    lowYoungTenuredSurvivalCount = 0;
+    lowYoungTenuredSurvivalCount[index] = 0;
   }
+
   return shouldReset;
 }
 
@@ -453,6 +456,8 @@ static const char* AllocSiteKindName(AllocSite::Kind kind) {
       return "optimized";
     case AllocSite::Kind::Missing:
       return "missing";
+    case AllocSite::Kind::Tenuring:
+      return "tenuring";
     default:
       MOZ_CRASH("Bad AllocSite kind");
   }
@@ -461,14 +466,14 @@ static const char* AllocSiteKindName(AllocSite::Kind kind) {
 /* static */
 void AllocSite::printInfoHeader(GCRuntime* gc, JS::GCReason reason,
                                 double promotionRate) {
-  fprintf(stderr,
-          "Pretenuring info after minor GC %zu for %s reason with promotion "
-          "rate %4.1f%%:\n",
-          size_t(gc->minorGCCount()), ExplainGCReason(reason),
-          promotionRate * 100.0);
-  fprintf(stderr, "  %-16s %-16s %-20s %-12s %-9s %-9s %-8s %-8s %-6s %-10s\n",
-          "Site", "Zone", "Location", "BytecodeOp", "SiteKind", "TraceKind",
-          "NAllocs", "Promotes", "PRate", "State");
+  printf_stderr(
+      "Pretenuring info after minor GC %zu for %s reason with promotion "
+      "rate %4.1f%%:\n",
+      size_t(gc->minorGCCount()), ExplainGCReason(reason),
+      promotionRate * 100.0);
+  printf_stderr("  %-16s %-16s %-20s %-12s %-9s %-9s %-8s %-8s %-6s %-10s\n",
+                "Site", "Zone", "Location", "BytecodeOp", "SiteKind",
+                "TraceKind", "NAllocs", "Promotes", "PRate", "State");
 }
 
 static const char* FindBaseName(const char* filename) {
@@ -488,71 +493,59 @@ static const char* FindBaseName(const char* filename) {
 
 void AllocSite::printInfo(bool hasPromotionRate, double promotionRate,
                           bool wasInvalidated) const {
-  // Zone.
-  fprintf(stderr, "  %16p %16p", this, zone());
-
   // Location and bytecode op (not present for catch-all sites).
   char location[21] = {'\0'};
   char opName[13] = {'\0'};
-  if (hasScript()) {
+  if (hasScript() && pcOffset() != EnvSitePCOffset) {
     uint32_t line = PCToLineNumber(script(), script()->offsetToPC(pcOffset()));
     const char* scriptName = FindBaseName(script()->filename());
     SprintfLiteral(location, "%s:%u", scriptName, line);
     BytecodeLocation location = script()->offsetToLocation(pcOffset());
     SprintfLiteral(opName, "%s", CodeName(location.getOp()));
   }
-  fprintf(stderr, " %-20s %-12s", location, opName);
 
   // Which kind of site this is.
-  fprintf(stderr, " %-9s", AllocSiteKindName(kind()));
+  const char* siteKind = AllocSiteKindName(kind());
 
   // Trace kind, except for optimized sites.
   const char* traceKindName = "";
   if (!isOptimized()) {
     traceKindName = JS::GCTraceKindToAscii(traceKind());
   }
-  fprintf(stderr, " %-9s", traceKindName);
 
   // Nursery allocation count, missing for optimized sites.
-  char buffer[16] = {'\0'};
+  char allocCountBuffer[16] = {'\0'};
   if (!isOptimized()) {
-    SprintfLiteral(buffer, "%8" PRIu32, nurseryAllocCount);
+    SprintfLiteral(allocCountBuffer, "%8" PRIu32, nurseryAllocCount);
   }
-  fprintf(stderr, " %8s", buffer);
-
-  // Nursery promotion count.
-  fprintf(stderr, " %8" PRIu32, nurseryPromotedCount);
 
   // Promotion rate, if there were enough allocations.
-  buffer[0] = '\0';
+  char rateBuffer[16] = {'\0'};
   if (hasPromotionRate) {
-    SprintfLiteral(buffer, "%5.1f%%", std::min(1.0, promotionRate) * 100);
+    SprintfLiteral(rateBuffer, "%5.1f%%", std::min(1.0, promotionRate) * 100);
   }
-  fprintf(stderr, " %6s", buffer);
 
   // Current state where applicable.
   const char* state = "";
   if (!isOptimized()) {
     state = stateName();
   }
-  fprintf(stderr, " %-10s", state);
 
-  // Whether the associated script was invalidated.
-  if (wasInvalidated) {
-    fprintf(stderr, " invalidated");
-  }
-
-  fprintf(stderr, "\n");
+  printf_stderr("  %16p %16p %-20s %-12s %-9s %-9s %8s %8" PRIu32
+                " %6s %-10s%s\n",
+                this, zone(), location, opName, siteKind, traceKindName,
+                allocCountBuffer, nurseryPromotedCount, rateBuffer, state,
+                wasInvalidated ? " invalidated" : "");
 }
 
 /* static */
 void AllocSite::printInfoFooter(size_t sitesCreated, size_t sitesActive,
                                 size_t sitesPretenured,
                                 size_t sitesInvalidated) {
-  fprintf(stderr,
-          "  %zu alloc sites created, %zu active, %zu pretenured, %zu "
-          "invalidated\n",
-          sitesCreated, sitesActive, sitesPretenured, sitesInvalidated);
+  printf_stderr(
+      "  %zu alloc sites created, %zu active, %zu pretenured, %zu "
+      "invalidated\n",
+      sitesCreated, sitesActive, sitesPretenured, sitesInvalidated);
 }
 
 const char* AllocSite::stateName() const {

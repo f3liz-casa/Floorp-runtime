@@ -2,39 +2,42 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#include <limits>
-#include "CacheLog.h"
 #include "CacheFileIOManager.h"
 
-#include "CacheHashUtils.h"
-#include "CacheStorageService.h"
-#include "CacheIndex.h"
-#include "CacheFileUtils.h"
-#include "nsError.h"
-#include "nsThreadUtils.h"
+#include <limits>
+
 #include "CacheFile.h"
-#include "CacheObserver.h"
-#include "nsIFile.h"
 #include "CacheFileContextEvictor.h"
-#include "nsITimer.h"
-#include "nsIDirectoryEnumerator.h"
-#include "nsEffectiveTLDService.h"
-#include "nsIObserverService.h"
-#include "nsISizeOf.h"
-#include "mozilla/net/MozURL.h"
-#include "mozilla/glean/NetwerkCache2Metrics.h"
+#include "CacheFileUtils.h"
+#include "CacheHashUtils.h"
+#include "CacheIndex.h"
+#include "CacheLog.h"
+#include "CacheObserver.h"
+#include "CacheStorageService.h"
 #include "mozilla/DebugOnly.h"
+#include "mozilla/FileUtils.h"
+#include "mozilla/IOUtils.h"
+#include "mozilla/IntegerPrintfMacros.h"
+#include "mozilla/Preferences.h"
 #include "mozilla/Services.h"
 #include "mozilla/SpinEventLoopUntil.h"
 #include "mozilla/StaticPrefs_network.h"
 #include "mozilla/StoragePrincipalHelper.h"
-#include "nsDirectoryServiceUtils.h"
-#include "nsAppDirectoryServiceDefs.h"
-#include "private/pprio.h"
-#include "mozilla/IntegerPrintfMacros.h"
-#include "mozilla/Preferences.h"
-#include "nsNetUtil.h"
+#include "mozilla/UniquePtrExtensions.h"
+#include "mozilla/glean/NetwerkCache2Metrics.h"
 #include "mozilla/glean/NetwerkMetrics.h"
+#include "mozilla/net/MozURL.h"
+#include "nsAppDirectoryServiceDefs.h"
+#include "nsDirectoryServiceUtils.h"
+#include "nsEffectiveTLDService.h"
+#include "nsError.h"
+#include "nsIDirectoryEnumerator.h"
+#include "nsIFile.h"
+#include "nsIObserverService.h"
+#include "nsITimer.h"
+#include "nsNetUtil.h"
+#include "nsThreadUtils.h"
+#include "private/pprio.h"
 
 #ifdef MOZ_BACKGROUNDTASKS
 #  include "mozilla/BackgroundTasksRunner.h"
@@ -68,11 +71,12 @@ const uint32_t kMaxClearOnShutdownCacheSizeKB = 150 * 1024;  // 150 MB
 const auto kPurgeExtension = ".purge.bg_rm"_ns;
 
 bool CacheFileHandle::DispatchRelease() {
-  if (CacheFileIOManager::IsOnIOThreadOrCeased()) {
+  RefPtr<CacheFileIOManager> ioMan = CacheFileIOManager::GetInstance();
+  if (!ioMan || !ioMan->mIOThread || ioMan->mIOThread->IsCurrentThread()) {
     return false;
   }
 
-  nsCOMPtr<nsIEventTarget> ioTarget = CacheFileIOManager::IOTarget();
+  nsCOMPtr<nsIEventTarget> ioTarget = ioMan->mIOThread->Target();
   if (!ioTarget) {
     return false;
   }
@@ -83,6 +87,56 @@ bool CacheFileHandle::DispatchRelease() {
       nsIEventTarget::DISPATCH_NORMAL);
   return NS_SUCCEEDED(rv);
 }
+
+#if defined(MOZ_CACHE_ASYNC_IO)
+void CacheFileHandle::StartAsyncOperation() {
+  mAsyncRunning++;
+  CacheFileIOManager::gInstance->mAsyncRunning++;
+}
+
+bool CacheFileHandle::WaitForAsyncCompletion(nsIRunnable* aEvent,
+                                             uint32_t aLevel) {
+  if (mAsyncRunning) {
+    mPendingEvents.AppendElement(PendingItem(aEvent, aLevel));
+    return true;
+  }
+  return false;
+}
+
+#  define GUARD_ASYNC_WRITE()                                           \
+    if (mHandle->WaitForAsyncCompletion(                                \
+            this, mHandle->IsPriority() ? CacheIOThread::WRITE_PRIORITY \
+                                        : CacheIOThread::WRITE)) {      \
+      return NS_OK;                                                     \
+    }
+
+class PendingItemComparator {
+ public:
+  using PendingItem = CacheFileHandle::PendingItem;
+  bool LessThan(const PendingItem& a, const PendingItem& b) const {
+    return a.second < b.second;
+  }
+};
+
+void CacheFileHandle::EndAsyncOperation() {
+  MOZ_ASSERT(mAsyncRunning, "EndAsyncOperation called without async operation");
+  MOZ_ASSERT(CacheFileIOManager::gInstance->mIOThread->IsCurrentThread());
+
+  if (--mAsyncRunning == 0) {
+    // Notify all pending events
+    auto pendingEvents = std::move(mPendingEvents);
+    pendingEvents.StableSort(PendingItemComparator());
+    for (auto& event : pendingEvents) {
+      event.first->Run();
+    }
+  }
+  if (--CacheFileIOManager::gInstance->mAsyncRunning == 0) {
+    CacheFileIOManager::gInstance->DispatchPendingEvents();
+  }
+}
+#else
+#  define GUARD_ASYNC_WRITE()
+#endif
 
 NS_IMPL_ADDREF(CacheFileHandle)
 NS_IMETHODIMP_(MozExternalRefCountType)
@@ -166,13 +220,17 @@ CacheFileHandle::~CacheFileHandle() {
 
   MOZ_ASSERT(CacheFileIOManager::IsOnIOThreadOrCeased());
 
-  RefPtr<CacheFileIOManager> ioMan = CacheFileIOManager::gInstance;
+  RefPtr<CacheFileIOManager> ioMan = CacheFileIOManager::GetInstance();
   if (!IsClosed() && ioMan) {
     ioMan->CloseHandleInternal(this);
   }
 }
 
 void CacheFileHandle::Log() {
+  if (!LOG_ENABLED()) {
+    return;
+  }
+
   nsAutoCString leafName;
   if (mFile) {
     mFile->GetNativeLeafName(leafName);
@@ -246,13 +304,6 @@ bool CacheFileHandle::SetPinned(bool aPinned) {
 size_t CacheFileHandle::SizeOfExcludingThis(
     mozilla::MallocSizeOf mallocSizeOf) const {
   size_t n = 0;
-  nsCOMPtr<nsISizeOf> sizeOf;
-
-  sizeOf = do_QueryInterface(mFile);
-  if (sizeOf) {
-    n += sizeOf->SizeOfIncludingThis(mallocSizeOf);
-  }
-
   n += mallocSizeOf(mFD);
   n += mKey.SizeOfExcludingThisIfUnshared(mallocSizeOf);
   return n;
@@ -536,6 +587,16 @@ class ShutdownEvent : public Runnable, nsITimerCallback {
 
  public:
   NS_IMETHOD Run() override {
+#if defined(MOZ_CACHE_ASYNC_IO)
+    if (CacheFileIOManager::gInstance->mAsyncRunning > 0) {
+      // If there are any async operations running, we will wait for them to
+      // finish before shutting down the IO thread.
+      LOG(("CacheFileIOManager::ShutdownEvent - waiting for async operations"));
+      CacheFileIOManager::gInstance->mPendingEvents.AppendElement(
+          CacheFileIOManager::PendingItem(this, CacheIOThread::WRITE));
+      return NS_OK;
+    }
+#endif
     CacheFileIOManager::gInstance->ShutdownInternal();
 
     mNotified = true;
@@ -602,54 +663,15 @@ class ShutdownEvent : public Runnable, nsITimerCallback {
 
 NS_IMPL_ISUPPORTS_INHERITED(ShutdownEvent, Runnable, nsITimerCallback)
 
-// Class responsible for reporting IO performance stats
-class IOPerfReportEvent {
- public:
-  explicit IOPerfReportEvent(CacheFileUtils::CachePerfStats::EDataType aType)
-      : mType(aType), mEventCounter(0) {}
-
-  void Start(CacheIOThread* aIOThread) {
-    mStartTime = TimeStamp::Now();
-    mEventCounter = aIOThread->EventCounter();
-  }
-
-  void Report(CacheIOThread* aIOThread) {
-    if (mStartTime.IsNull()) {
-      return;
-    }
-
-    // Single IO operations can take less than 1ms. So we use microseconds to
-    // keep a good resolution of data.
-    uint32_t duration = (TimeStamp::Now() - mStartTime).ToMicroseconds();
-
-    // This is a simple prefiltering of values that might differ a lot from the
-    // average value. Do not add the value to the filtered stats when the event
-    // had to wait in a long queue.
-    uint32_t eventCounter = aIOThread->EventCounter();
-    bool shortOnly = eventCounter - mEventCounter >= 5;
-
-    CacheFileUtils::CachePerfStats::AddValue(mType, duration, shortOnly);
-  }
-
- protected:
-  CacheFileUtils::CachePerfStats::EDataType mType;
-  TimeStamp mStartTime;
-  uint32_t mEventCounter;
-};
-
-class OpenFileEvent : public Runnable, public IOPerfReportEvent {
+class OpenFileEvent : public Runnable {
  public:
   OpenFileEvent(const nsACString& aKey, uint32_t aFlags,
                 CacheFileIOListener* aCallback)
       : Runnable("net::OpenFileEvent"),
-        IOPerfReportEvent(CacheFileUtils::CachePerfStats::IO_OPEN),
         mFlags(aFlags),
         mCallback(aCallback),
         mKey(aKey) {
-    mIOMan = CacheFileIOManager::gInstance;
-    if (!(mFlags & CacheFileIOManager::SPECIAL_FILE)) {
-      Start(mIOMan->mIOThread);
-    }
+    mIOMan = CacheFileIOManager::GetInstance();
   }
 
  protected:
@@ -674,9 +696,6 @@ class OpenFileEvent : public Runnable, public IOPerfReportEvent {
       } else {
         rv = mIOMan->OpenFileInternal(&mHash, mKey, mFlags,
                                       getter_AddRefs(mHandle));
-        if (NS_SUCCEEDED(rv)) {
-          Report(mIOMan->mIOThread);
-        }
       }
       mIOMan = nullptr;
       if (mHandle) {
@@ -699,42 +718,71 @@ class OpenFileEvent : public Runnable, public IOPerfReportEvent {
   nsCString mKey;
 };
 
-class ReadEvent : public Runnable, public IOPerfReportEvent {
+class ReadEvent : public Runnable {
  public:
   ReadEvent(CacheFileHandle* aHandle, int64_t aOffset, char* aBuf,
             int32_t aCount, CacheFileIOListener* aCallback)
       : Runnable("net::ReadEvent"),
-        IOPerfReportEvent(CacheFileUtils::CachePerfStats::IO_READ),
         mHandle(aHandle),
         mOffset(aOffset),
         mBuf(aBuf),
         mCount(aCount),
-        mCallback(aCallback) {
-    if (!mHandle->IsSpecialFile()) {
-      Start(CacheFileIOManager::gInstance->mIOThread);
-    }
-  }
+        mCallback(aCallback) {}
 
  protected:
   ~ReadEvent() = default;
 
  public:
-  NS_IMETHOD Run() override {
+  nsresult InlineRun(bool aAsyncDataRead) {
     nsresult rv;
+
+    MOZ_ASSERT(CacheFileIOManager::IsOnIOThread());
 
     if (mHandle->IsClosed() || (mCallback && mCallback->IsKilled())) {
       rv = NS_ERROR_NOT_INITIALIZED;
     } else {
       rv = CacheFileIOManager::gInstance->ReadInternal(mHandle, mOffset, mBuf,
-                                                       mCount);
+                                                       mCount, this);
+#if defined(MOZ_CACHE_ASYNC_IO)
       if (NS_SUCCEEDED(rv)) {
-        Report(CacheFileIOManager::gInstance->mIOThread);
+        /* The request has been performed asynchronously. It should
+         * complete later.
+         */
+        return NS_OK;
       }
+#endif
     }
 
-    mCallback->OnDataRead(mHandle, mBuf, rv);
+#if defined(MOZ_CACHE_ASYNC_IO)
+    if (aAsyncDataRead) {
+      nsCOMPtr<nsIEventTarget> ioTarget = CacheFileIOManager::IOTarget();
+      ioTarget->Dispatch(NS_NewRunnableFunction(
+          "net::ReadEvent::Callback", [self = RefPtr(this), rv]() {
+            // Prevent calling back twice
+            nsCOMPtr<CacheFileIOListener> cb = std::move(self->mCallback);
+            cb->OnDataRead(self->mHandle, self->mBuf, rv);
+          }));
+      return NS_OK;
+    }
+#endif
+
+    // Prevent calling back twice
+    nsCOMPtr<CacheFileIOListener> cb = std::move(mCallback);
+    cb->OnDataRead(mHandle, mBuf, rv);
     return NS_OK;
   }
+
+  NS_IMETHOD Run() override { return InlineRun(false); }
+
+#if defined(MOZ_CACHE_ASYNC_IO)
+  nsresult OnComplete(nsresult aStatus) {
+    // Prevent calling back twice
+    nsCOMPtr<CacheFileIOListener> cb = std::move(mCallback);
+    cb->OnDataRead(mHandle, mBuf, aStatus);
+    mHandle->EndAsyncOperation();
+    return NS_OK;
+  }
+#endif
 
  protected:
   RefPtr<CacheFileHandle> mHandle;
@@ -744,24 +792,19 @@ class ReadEvent : public Runnable, public IOPerfReportEvent {
   nsCOMPtr<CacheFileIOListener> mCallback;
 };
 
-class WriteEvent : public Runnable, public IOPerfReportEvent {
+class WriteEvent : public Runnable {
  public:
   WriteEvent(CacheFileHandle* aHandle, int64_t aOffset, const char* aBuf,
              int32_t aCount, bool aValidate, bool aTruncate,
              CacheFileIOListener* aCallback)
       : Runnable("net::WriteEvent"),
-        IOPerfReportEvent(CacheFileUtils::CachePerfStats::IO_WRITE),
         mHandle(aHandle),
         mOffset(aOffset),
         mBuf(aBuf),
         mCount(aCount),
         mValidate(aValidate),
         mTruncate(aTruncate),
-        mCallback(aCallback) {
-    if (!mHandle->IsSpecialFile()) {
-      Start(CacheFileIOManager::gInstance->mIOThread);
-    }
-  }
+        mCallback(aCallback) {}
 
  protected:
   ~WriteEvent() {
@@ -772,6 +815,7 @@ class WriteEvent : public Runnable, public IOPerfReportEvent {
 
  public:
   NS_IMETHOD Run() override {
+    GUARD_ASYNC_WRITE();
     nsresult rv;
 
     if (mHandle->IsClosed() || (mCallback && mCallback->IsKilled())) {
@@ -785,9 +829,6 @@ class WriteEvent : public Runnable, public IOPerfReportEvent {
     } else {
       rv = CacheFileIOManager::gInstance->WriteInternal(
           mHandle, mOffset, mBuf, mCount, mValidate, mTruncate);
-      if (NS_SUCCEEDED(rv)) {
-        Report(CacheFileIOManager::gInstance->mIOThread);
-      }
       if (NS_FAILED(rv) && !mCallback) {
         // No listener is going to handle the error, doom the file
         CacheFileIOManager::gInstance->DoomFileInternal(mHandle);
@@ -854,7 +895,7 @@ class DoomFileByKeyEvent : public Runnable {
     sum.update(aKey.BeginReading(), aKey.Length());
     sum.finish(mHash);
 
-    mIOMan = CacheFileIOManager::gInstance;
+    mIOMan = CacheFileIOManager::GetInstance();
   }
 
  protected:
@@ -920,6 +961,7 @@ class TruncateSeekSetEOFEvent : public Runnable {
 
  public:
   NS_IMETHOD Run() override {
+    GUARD_ASYNC_WRITE();
     nsresult rv;
 
     if (mHandle->IsClosed() || (mCallback && mCallback->IsKilled())) {
@@ -957,6 +999,7 @@ class RenameFileEvent : public Runnable {
 
  public:
   NS_IMETHOD Run() override {
+    GUARD_ASYNC_WRITE();
     nsresult rv;
 
     if (mHandle->IsClosed()) {
@@ -1022,20 +1065,20 @@ class InitIndexEntryEvent : public Runnable {
 class UpdateIndexEntryEvent : public Runnable {
  public:
   UpdateIndexEntryEvent(CacheFileHandle* aHandle, const uint32_t* aFrecency,
-                        const bool* aHasAltData, const uint16_t* aOnStartTime,
-                        const uint16_t* aOnStopTime,
+                        const bool* aHasAltData, const uint32_t* aLastFetched,
+                        const uint32_t* aFetchCount,
                         const uint8_t* aContentType)
       : Runnable("net::UpdateIndexEntryEvent"),
         mHandle(aHandle),
         mHasFrecency(false),
         mHasHasAltData(false),
-        mHasOnStartTime(false),
-        mHasOnStopTime(false),
+        mHasLastFetched(false),
+        mHasFetchCount(false),
         mHasContentType(false),
         mFrecency(0),
         mHasAltData(false),
-        mOnStartTime(0),
-        mOnStopTime(0),
+        mLastFetched(0),
+        mFetchCount(0),
         mContentType(nsICacheEntry::CONTENT_TYPE_UNKNOWN) {
     if (aFrecency) {
       mHasFrecency = true;
@@ -1045,13 +1088,13 @@ class UpdateIndexEntryEvent : public Runnable {
       mHasHasAltData = true;
       mHasAltData = *aHasAltData;
     }
-    if (aOnStartTime) {
-      mHasOnStartTime = true;
-      mOnStartTime = *aOnStartTime;
+    if (aLastFetched) {
+      mHasLastFetched = true;
+      mLastFetched = *aLastFetched;
     }
-    if (aOnStopTime) {
-      mHasOnStopTime = true;
-      mOnStopTime = *aOnStopTime;
+    if (aFetchCount) {
+      mHasFetchCount = true;
+      mFetchCount = *aFetchCount;
     }
     if (aContentType) {
       mHasContentType = true;
@@ -1071,8 +1114,8 @@ class UpdateIndexEntryEvent : public Runnable {
     CacheIndex::UpdateEntry(mHandle->Hash(),
                             mHasFrecency ? &mFrecency : nullptr,
                             mHasHasAltData ? &mHasAltData : nullptr,
-                            mHasOnStartTime ? &mOnStartTime : nullptr,
-                            mHasOnStopTime ? &mOnStopTime : nullptr,
+                            mHasLastFetched ? &mLastFetched : nullptr,
+                            mHasFetchCount ? &mFetchCount : nullptr,
                             mHasContentType ? &mContentType : nullptr, nullptr);
     return NS_OK;
   }
@@ -1082,14 +1125,14 @@ class UpdateIndexEntryEvent : public Runnable {
 
   bool mHasFrecency;
   bool mHasHasAltData;
-  bool mHasOnStartTime;
-  bool mHasOnStopTime;
+  bool mHasLastFetched;
+  bool mHasFetchCount;
   bool mHasContentType;
 
   uint32_t mFrecency;
   bool mHasAltData;
-  uint16_t mOnStartTime;
-  uint16_t mOnStopTime;
+  uint32_t mLastFetched;
+  uint32_t mFetchCount;
   uint8_t mContentType;
 };
 
@@ -1110,23 +1153,15 @@ class MetadataWriteScheduleEvent : public Runnable {
   virtual ~MetadataWriteScheduleEvent() = default;
 
   NS_IMETHOD Run() override {
-    RefPtr<CacheFileIOManager> ioMan = CacheFileIOManager::gInstance;
-    if (!ioMan) {
-      NS_WARNING(
-          "CacheFileIOManager already gone in "
-          "MetadataWriteScheduleEvent::Run()");
-      return NS_OK;
-    }
-
     switch (mMode) {
       case SCHEDULE:
-        ioMan->ScheduleMetadataWriteInternal(mFile);
+        mIOMan->ScheduleMetadataWriteInternal(mFile);
         break;
       case UNSCHEDULE:
-        ioMan->UnscheduleMetadataWriteInternal(mFile);
+        mIOMan->UnscheduleMetadataWriteInternal(mFile);
         break;
       case SHUTDOWN:
-        ioMan->ShutdownMetadataWriteSchedulingInternal();
+        mIOMan->ShutdownMetadataWriteSchedulingInternal();
         break;
     }
     return NS_OK;
@@ -1134,6 +1169,13 @@ class MetadataWriteScheduleEvent : public Runnable {
 };
 
 StaticRefPtr<CacheFileIOManager> CacheFileIOManager::gInstance;
+StaticMutex CacheFileIOManager::sInstanceLock;
+
+// static
+already_AddRefed<CacheFileIOManager> CacheFileIOManager::GetInstance() {
+  StaticMutexAutoLock lock(sInstanceLock);
+  return do_AddRef(gInstance);
+}
 
 NS_IMPL_ISUPPORTS(CacheFileIOManager, nsITimerCallback, nsINamed)
 
@@ -1163,7 +1205,16 @@ nsresult CacheFileIOManager::Init() {
   nsresult rv = ioMan->InitInternal();
   NS_ENSURE_SUCCESS(rv, rv);
 
-  gInstance = std::move(ioMan);
+  {
+    StaticMutexAutoLock lock(sInstanceLock);
+    gInstance = std::move(ioMan);
+  }
+
+  // Ensure that transport service is initialized on the main thread.
+  nsCOMPtr<nsIEventTarget> target =
+      do_GetService(NS_STREAMTRANSPORTSERVICE_CONTRACTID, &rv);
+  (void)target;
+
   return NS_OK;
 }
 
@@ -1191,8 +1242,6 @@ nsresult CacheFileIOManager::Shutdown() {
     return NS_ERROR_NOT_INITIALIZED;
   }
 
-  auto shutdownTimer = glean::network::disk_cache_shutdown_v2.Measure();
-
   CacheIndex::PreShutdown();
 
   ShutdownMetadataWriteScheduling();
@@ -1208,6 +1257,7 @@ nsresult CacheFileIOManager::Shutdown() {
   }
 
   CacheIndex::Shutdown();
+  DictionaryCache::Shutdown();
 
   if (CacheObserver::ClearCacheOnShutdown()) {
     auto totalTimer =
@@ -1215,7 +1265,11 @@ nsresult CacheFileIOManager::Shutdown() {
     gInstance->SyncRemoveAllCacheFiles();
   }
 
-  gInstance = nullptr;
+  RefPtr<CacheFileIOManager> ioMan;
+  {
+    StaticMutexAutoLock lock(sInstanceLock);
+    ioMan = gInstance.forget();
+  }
 
   return NS_OK;
 }
@@ -1250,11 +1304,15 @@ void CacheFileIOManager::ShutdownInternal() {
     // shutdown perfomrance.
     // Doomed files are already in the doomed directory from which
     // we never reuse files and delete the dir on next session startup.
-    // Invalid files don't have metadata and thus won't load anyway
-    // (hashes won't match).
+    // Invalid files end with an invalid trailer instead of metadata and thus
+    // won't load anyway (see WriteInvalidTrailer).
 
-    if (!h->IsSpecialFile() && !h->mIsDoomed && !h->mFileExists) {
-      CacheIndex::RemoveEntry(h->Hash());
+    // Past the shutdown I/O lag the index is no longer written to disk, so
+    // this bookkeeping would be thrown away. The next startup rescans the
+    // entries directory and drops the stale entries anyway.
+    if (!h->IsSpecialFile() && !h->mIsDoomed && !h->mFileExists &&
+        !CacheObserver::IsPastShutdownIOLag()) {
+      CacheIndex::RemoveEntry(h->Hash(), h->Key());
     }
 
     // Remove the handle from mHandles/mSpecialHandles
@@ -1294,7 +1352,7 @@ void CacheFileIOManager::ShutdownInternal() {
 nsresult CacheFileIOManager::OnProfile() {
   LOG(("CacheFileIOManager::OnProfile() [gInstance=%p]", gInstance.get()));
 
-  RefPtr<CacheFileIOManager> ioMan = gInstance;
+  RefPtr<CacheFileIOManager> ioMan = GetInstance();
   if (!ioMan) {
     // CacheFileIOManager::Init() failed, probably could not create the IO
     // thread, just go with it...
@@ -1406,7 +1464,7 @@ nsresult CacheFileIOManager::OnDelayedStartupFinished() {
     return NS_OK;
   }
 
-  RefPtr<CacheFileIOManager> ioMan = gInstance;
+  RefPtr<CacheFileIOManager> ioMan = GetInstance();
   nsCOMPtr<nsIEventTarget> target = IOTarget();
   if (NS_WARN_IF(!ioMan || !target)) {
     return NS_ERROR_NOT_AVAILABLE;
@@ -1432,7 +1490,7 @@ nsresult CacheFileIOManager::OnIdleDaily() {
     return NS_OK;
   }
 
-  RefPtr<CacheFileIOManager> ioMan = gInstance;
+  RefPtr<CacheFileIOManager> ioMan = GetInstance();
   nsCOMPtr<nsIFile> parentDir;
   nsresult rv = ioMan->mCacheDirectory->GetParent(getter_AddRefs(parentDir));
   if (NS_FAILED(rv) || !parentDir) {
@@ -1464,8 +1522,14 @@ nsresult CacheFileIOManager::OnIdleDaily() {
               }
               if (leafName.Find(kPurgeExtension) != kNotFound) {
                 mozilla::glean::networking::residual_cache_folder_count.Add(1);
-                rv = subdir->Remove(true);
-                if (NS_SUCCEEDED(rv)) {
+                // A read-only entry anywhere in the folder makes both
+                // DeleteFileW and RemoveDirectoryW fail with ACCESS_DENIED, so
+                // clear the attribute and retry rather than leaving the folder
+                // behind forever (bug 1882163).
+                if (IOUtils::RemoveSync(subdir, /* aIgnoreAbsent */ true,
+                                        /* aRecursive */ true,
+                                        /* aRetryReadonly */ true)
+                        .isOk()) {
                   mozilla::glean::networking::residual_cache_folder_removal
                       .Get("success"_ns)
                       .Add(1);
@@ -1487,8 +1551,9 @@ nsresult CacheFileIOManager::OnIdleDaily() {
 // static
 already_AddRefed<nsIEventTarget> CacheFileIOManager::IOTarget() {
   nsCOMPtr<nsIEventTarget> target;
-  if (gInstance && gInstance->mIOThread) {
-    target = gInstance->mIOThread->Target();
+  RefPtr<CacheFileIOManager> ioMan = GetInstance();
+  if (ioMan && ioMan->mIOThread) {
+    target = ioMan->mIOThread->Target();
   }
 
   return target.forget();
@@ -1497,8 +1562,9 @@ already_AddRefed<nsIEventTarget> CacheFileIOManager::IOTarget() {
 // static
 already_AddRefed<CacheIOThread> CacheFileIOManager::IOThread() {
   RefPtr<CacheIOThread> thread;
-  if (gInstance) {
-    thread = gInstance->mIOThread;
+  RefPtr<CacheFileIOManager> ioMan = GetInstance();
+  if (ioMan) {
+    thread = ioMan->mIOThread;
   }
 
   return thread.forget();
@@ -1506,7 +1572,7 @@ already_AddRefed<CacheIOThread> CacheFileIOManager::IOThread() {
 
 // static
 bool CacheFileIOManager::IsOnIOThread() {
-  RefPtr<CacheFileIOManager> ioMan = gInstance;
+  RefPtr<CacheFileIOManager> ioMan = GetInstance();
   if (ioMan && ioMan->mIOThread) {
     return ioMan->mIOThread->IsCurrentThread();
   }
@@ -1516,7 +1582,7 @@ bool CacheFileIOManager::IsOnIOThread() {
 
 // static
 bool CacheFileIOManager::IsOnIOThreadOrCeased() {
-  RefPtr<CacheFileIOManager> ioMan = gInstance;
+  RefPtr<CacheFileIOManager> ioMan = GetInstance();
   if (ioMan && ioMan->mIOThread) {
     return ioMan->mIOThread->IsCurrentThread();
   }
@@ -1527,15 +1593,16 @@ bool CacheFileIOManager::IsOnIOThreadOrCeased() {
 
 // static
 bool CacheFileIOManager::IsShutdown() {
-  if (!gInstance) {
+  RefPtr<CacheFileIOManager> ioMan = GetInstance();
+  if (!ioMan) {
     return true;
   }
-  return gInstance->mShuttingDown;
+  return ioMan->mShuttingDown;
 }
 
 // static
 nsresult CacheFileIOManager::ScheduleMetadataWrite(CacheFile* aFile) {
-  RefPtr<CacheFileIOManager> ioMan = gInstance;
+  RefPtr<CacheFileIOManager> ioMan = GetInstance();
   NS_ENSURE_TRUE(ioMan, NS_ERROR_NOT_INITIALIZED);
 
   NS_ENSURE_TRUE(!ioMan->mShuttingDown, NS_ERROR_NOT_INITIALIZED);
@@ -1551,6 +1618,16 @@ nsresult CacheFileIOManager::ScheduleMetadataWriteInternal(CacheFile* aFile) {
   MOZ_ASSERT(IsOnIOThreadOrCeased());
 
   nsresult rv;
+
+  // This may have been requested before ShutdownMetadataWriteScheduling()
+  // was called. Don't re-arm the timer after it ran, since nothing would
+  // cancel it; write the metadata now instead, unless handles are closed.
+  if (mMetadataWritesShutdown) {
+    if (!mShuttingDown) {
+      aFile->WriteMetadataIfNeeded();
+    }
+    return NS_OK;
+  }
 
   if (!mMetadataWritesTimer) {
     rv = NS_NewTimerWithCallback(getter_AddRefs(mMetadataWritesTimer), this,
@@ -1570,7 +1647,7 @@ nsresult CacheFileIOManager::ScheduleMetadataWriteInternal(CacheFile* aFile) {
 
 // static
 nsresult CacheFileIOManager::UnscheduleMetadataWrite(CacheFile* aFile) {
-  RefPtr<CacheFileIOManager> ioMan = gInstance;
+  RefPtr<CacheFileIOManager> ioMan = GetInstance();
   NS_ENSURE_TRUE(ioMan, NS_ERROR_NOT_INITIALIZED);
 
   NS_ENSURE_TRUE(!ioMan->mShuttingDown, NS_ERROR_NOT_INITIALIZED);
@@ -1595,7 +1672,7 @@ void CacheFileIOManager::UnscheduleMetadataWriteInternal(CacheFile* aFile) {
 
 // static
 nsresult CacheFileIOManager::ShutdownMetadataWriteScheduling() {
-  RefPtr<CacheFileIOManager> ioMan = gInstance;
+  RefPtr<CacheFileIOManager> ioMan = GetInstance();
   NS_ENSURE_TRUE(ioMan, NS_ERROR_NOT_INITIALIZED);
 
   RefPtr<MetadataWriteScheduleEvent> event = new MetadataWriteScheduleEvent(
@@ -1607,6 +1684,8 @@ nsresult CacheFileIOManager::ShutdownMetadataWriteScheduling() {
 
 void CacheFileIOManager::ShutdownMetadataWriteSchedulingInternal() {
   MOZ_ASSERT(IsOnIOThreadOrCeased());
+
+  mMetadataWritesShutdown = true;
 
   nsTArray<RefPtr<CacheFile>> files = std::move(mScheduledMetadataWrites);
   for (uint32_t i = 0; i < files.Length(); ++i) {
@@ -1649,7 +1728,7 @@ nsresult CacheFileIOManager::OpenFile(const nsACString& aKey, uint32_t aFlags,
        PromiseFlatCString(aKey).get(), aFlags, aCallback));
 
   nsresult rv;
-  RefPtr<CacheFileIOManager> ioMan = gInstance;
+  RefPtr<CacheFileIOManager> ioMan = GetInstance();
 
   if (!ioMan) {
     return NS_ERROR_NOT_INITIALIZED;
@@ -1714,7 +1793,7 @@ nsresult CacheFileIOManager::OpenFileInternal(const SHA1Sum::Hash* aHash,
     NS_ENSURE_SUCCESS(rv, rv);
 
     if (exists) {
-      CacheIndex::RemoveEntry(aHash);
+      CacheIndex::RemoveEntry(aHash, handle->Key());
 
       LOG(
           ("CacheFileIOManager::OpenFileInternal() - Removing old file from "
@@ -1766,7 +1845,7 @@ nsresult CacheFileIOManager::OpenFileInternal(const SHA1Sum::Hash* aHash,
   if (exists) {
     // If this file has been found evicted through the context file evictor
     // above for any of pinned or non-pinned state, these calls ensure we doom
-    // the handle ASAP we know the real pinning state after metadta has been
+    // the handle ASAP we know the real pinning state after metadata has been
     // parsed.  DoomFileInternal on the |handle| doesn't doom right now, since
     // the pinning state is unknown and we pass down a pinning restriction.
     if (evictedAsPinned) {
@@ -1927,7 +2006,7 @@ void CacheFileIOManager::CloseHandleInternal(CacheFileHandle* aHandle) {
 
   if (!aHandle->IsSpecialFile() && !aHandle->mIsDoomed &&
       (aHandle->mInvalid || !aHandle->mFileExists)) {
-    CacheIndex::RemoveEntry(aHandle->Hash());
+    CacheIndex::RemoveEntry(aHandle->Hash(), aHandle->Key());
   }
 
   // Don't remove handles after shutdown
@@ -1957,15 +2036,29 @@ nsresult CacheFileIOManager::Read(CacheFileHandle* aHandle, int64_t aOffset,
     return NS_ERROR_NULL_POINTER;
   }
 
-  nsresult rv;
-  RefPtr<CacheFileIOManager> ioMan = gInstance;
+  if (aHandle->IsClosed()) {
+    return NS_ERROR_NOT_INITIALIZED;
+  }
 
-  if (aHandle->IsClosed() || !ioMan) {
+  nsresult rv;
+  RefPtr<CacheFileIOManager> ioMan = GetInstance();
+  if (!ioMan) {
     return NS_ERROR_NOT_INITIALIZED;
   }
 
   RefPtr<ReadEvent> ev =
       new ReadEvent(aHandle, aOffset, aBuf, aCount, aCallback);
+#if defined(MOZ_CACHE_ASYNC_IO)
+  if (ioMan->mIOThread->IsCurrentThread()) {
+    // If we are already on the IO thread, we can run the event
+    // inline. However, preserve the behavior that OnDataRead will be
+    // called async when read operation is unsucessful in case the
+    // caller relies this assumption.
+    ev->InlineRun(true);
+    return NS_OK;
+  }
+#endif
+
   rv = ioMan->mIOThread->Dispatch(ev, aHandle->IsPriority()
                                           ? CacheIOThread::READ_PRIORITY
                                           : CacheIOThread::READ);
@@ -1976,7 +2069,8 @@ nsresult CacheFileIOManager::Read(CacheFileHandle* aHandle, int64_t aOffset,
 
 nsresult CacheFileIOManager::ReadInternal(CacheFileHandle* aHandle,
                                           int64_t aOffset, char* aBuf,
-                                          int32_t aCount) {
+                                          int32_t aCount,
+                                          ReadEvent* aReadEvent) {
   LOG(("CacheFileIOManager::ReadInternal() [handle=%p, offset=%" PRId64
        ", count=%d]",
        aHandle, aOffset, aCount));
@@ -2008,6 +2102,9 @@ nsresult CacheFileIOManager::ReadInternal(CacheFileHandle* aHandle,
     return NS_ERROR_NOT_AVAILABLE;
   }
 
+  MOZ_ASSERT(aOffset + aCount <= aHandle->mFileSize);
+
+#if !defined(MOZ_CACHE_ASYNC_IO)
   int64_t offset = PR_Seek64(aHandle->mFD, aOffset, PR_SEEK_SET);
   if (offset == -1) {
     return NS_ERROR_FAILURE;
@@ -2017,6 +2114,73 @@ nsresult CacheFileIOManager::ReadInternal(CacheFileHandle* aHandle,
   if (bytesRead != aCount) {
     return NS_ERROR_FAILURE;
   }
+#else
+  PRFileDesc* fd;
+  AutoFDClose autoFd;
+
+  if (!aHandle->IsAsyncOperationRunning()) {
+    // If the handle is not running an async operation, we can use the
+    // file descriptor directly without extra file open operation.
+    fd = aHandle->mFD;
+  } else {
+    PRFileDesc* rawFd = nullptr;
+    rv = aHandle->mFile->OpenNSPRFileDesc(PR_RDONLY, 0600, &rawFd);
+    if (NS_FAILED(rv)) {
+      return NS_ERROR_FAILURE;
+    }
+
+    // Assign the raw pointer to AutoFDClose
+    autoFd.reset(rawFd);
+    fd = autoFd.get();
+  }
+
+  nsCOMPtr<nsIEventTarget> target =
+      do_GetService(NS_STREAMTRANSPORTSERVICE_CONTRACTID, &rv);
+  MOZ_ASSERT(target);
+  const bool isPriority = aHandle->IsPriority();
+  rv = target->Dispatch(
+      NS_NewRunnableFunction(
+          "CacheFileIOManager::ReadInternal",
+          [fd, autoFd = std::move(autoFd), aBuf, aCount, aOffset,
+           readevent = RefPtr(aReadEvent), isPriority,
+           ioThread = RefPtr(mIOThread)]() mutable {
+            nsresult rv = NS_OK;
+            int64_t offset = PR_Seek64(fd, aOffset, PR_SEEK_SET);
+            if (offset == -1) {
+              LOG(
+                  ("CacheFileIOManager::ReadInternal() - PR_Seek64 failed "
+                   "[offset=%d]\n",
+                   static_cast<int32_t>(aOffset)));
+              rv = NS_ERROR_FAILURE;
+            }
+
+            if (NS_SUCCEEDED(rv)) {
+              int32_t bytesRead = PR_Read(fd, aBuf, aCount);
+              if (bytesRead != aCount) {
+                LOG(
+                    ("CacheFileIOManager::ReadInternal() - PR_Read failed "
+                     "[bytesRead=%d]\n",
+                     bytesRead));
+                rv = NS_ERROR_FAILURE;
+              }
+            }
+
+            // Post completion back to the cache IO thread at the READ level,
+            // so that test suspensions at READ properly block completion.
+            DebugOnly<nsresult> rv_dispatch = ioThread->Dispatch(
+                NewRunnableMethod<nsresult>(
+                    "CacheFileIOManager::ReadEvent::OnComplete", readevent,
+                    &ReadEvent::OnComplete, rv),
+                isPriority ? CacheIOThread::READ_PRIORITY
+                           : CacheIOThread::READ);
+
+            MOZ_ASSERT(NS_SUCCEEDED(rv_dispatch));
+          }),
+      NS_DISPATCH_NORMAL);
+  NS_ENSURE_SUCCESS(rv, rv);
+
+  aHandle->StartAsyncOperation();
+#endif
 
   return NS_OK;
 }
@@ -2032,9 +2196,12 @@ nsresult CacheFileIOManager::Write(CacheFileHandle* aHandle, int64_t aOffset,
 
   MOZ_ASSERT(aCallback);
 
-  RefPtr<CacheFileIOManager> ioMan = gInstance;
+  if (aHandle->IsClosed() || aCallback->IsKilled()) {
+    return NS_ERROR_NOT_INITIALIZED;
+  }
 
-  if (aHandle->IsClosed() || aCallback->IsKilled() || !ioMan) {
+  RefPtr<CacheFileIOManager> ioMan = GetInstance();
+  if (!ioMan) {
     return NS_ERROR_NOT_INITIALIZED;
   }
 
@@ -2056,9 +2223,8 @@ nsresult CacheFileIOManager::WriteWithoutCallback(CacheFileHandle* aHandle,
        "validate=%d, truncate=%d]",
        aHandle, aOffset, aCount, aValidate, aTruncate));
 
-  RefPtr<CacheFileIOManager> ioMan = gInstance;
-
-  if (aHandle->IsClosed() || !ioMan) {
+  RefPtr<CacheFileIOManager> ioMan;
+  if (aHandle->IsClosed() || !(ioMan = GetInstance())) {
     // When no callback is provided, CacheFileIOManager is responsible for
     // releasing the buffer. We must release it even in case of failure.
     free(aBuf);
@@ -2092,6 +2258,25 @@ static nsresult TruncFile(PRFileDesc* aFD, int64_t aEOF) {
   return NS_ERROR_NOT_IMPLEMENTED;
 #endif
 
+  return NS_OK;
+}
+
+// An entry file whose last write was data rather than metadata (it was still
+// being written at a crash or shutdown) would otherwise end with that data,
+// which is usually web content.  The metadata hash isn't keyed, so content
+// ending in a well-formed metadata block would be loaded as the entry's
+// metadata.  Data writes therefore keep this trailer at the end of the file
+// until the metadata is written; its offset word points past any file.
+static const uint32_t kInvalidTrailer[2] = {UINT32_MAX, UINT32_MAX};
+
+static nsresult WriteInvalidTrailer(PRFileDesc* aFD, int64_t aOffset) {
+  if (PR_Seek64(aFD, aOffset, PR_SEEK_SET) == -1) {
+    return NS_ERROR_FAILURE;
+  }
+  if (PR_Write(aFD, kInvalidTrailer, sizeof(kInvalidTrailer)) !=
+      int32_t(sizeof(kInvalidTrailer))) {
+    return NS_ERROR_FAILURE;
+  }
   return NS_OK;
 }
 
@@ -2164,7 +2349,8 @@ nsresult CacheFileIOManager::WriteInternal(CacheFileHandle* aHandle,
     } else {
       freeSpace >>= 10;  // bytes to kilobytes
       uint32_t limit = CacheObserver::DiskFreeSpaceHardLimit();
-      if (freeSpace - aOffset - aCount + aHandle->mFileSize < limit) {
+      // Convert to KiB for comparison
+      if (freeSpace - ((aOffset + aCount - aHandle->mFileSize) >> 10) < limit) {
         LOG(
             ("CacheFileIOManager::WriteInternal() - Low free space, refusing "
              "to write! [freeSpace=%" PRId64 "kB, limit=%ukB]",
@@ -2177,12 +2363,60 @@ nsresult CacheFileIOManager::WriteInternal(CacheFileHandle* aHandle,
   // Write invalidates the entry by default
   aHandle->mInvalid = true;
 
+  // The file must never end with the new data.  A write reaching the end of
+  // the file carries the trailer along in the same write; writing the trailer
+  // first would leave a hole before it, which Windows fills with an extra
+  // zeroing write of the same size as the data.
+  const char* buf = aBuf;
+  int32_t count = aCount;
+  UniquePtr<char[]> bufWithTrailer;
+  int64_t dataEnd = aOffset + aCount;
+  if (!aValidate && !aHandle->IsSpecialFile()) {
+    MOZ_ASSERT(!aTruncate);
+    if (dataEnd < aHandle->mFileSize) {
+      if (aHandle->mInvalidTrailerOffset < aHandle->mFileSize) {
+        rv = WriteInvalidTrailer(aHandle->mFD, aHandle->mFileSize);
+        NS_ENSURE_SUCCESS(rv, rv);
+        aHandle->mInvalidTrailerOffset = aHandle->mFileSize;
+      }
+    } else if (aHandle->mInvalidTrailerOffset < dataEnd) {
+      count += sizeof(kInvalidTrailer);
+      bufWithTrailer = MakeUniqueForOverwriteFallible<char[]>(count);
+      if (!bufWithTrailer) {
+        return NS_ERROR_OUT_OF_MEMORY;
+      }
+      memcpy(bufWithTrailer.get(), aBuf, aCount);
+      memcpy(bufWithTrailer.get() + aCount, kInvalidTrailer,
+             sizeof(kInvalidTrailer));
+      buf = bufWithTrailer.get();
+    }
+  }
+
   int64_t offset = PR_Seek64(aHandle->mFD, aOffset, PR_SEEK_SET);
   if (offset == -1) {
     return NS_ERROR_FAILURE;
   }
 
-  int32_t bytesWritten = PR_Write(aHandle->mFD, aBuf, aCount);
+  int32_t written = PR_Write(aHandle->mFD, buf, count);
+  if (bufWithTrailer) {
+    if (written != count) {
+      // Leave an empty file rather than one ending with partly written data.
+      // A failed write dooms the entry anyway.
+      uint32_t oldSizeInK = aHandle->FileSizeInK();
+      if (NS_SUCCEEDED(TruncFile(aHandle->mFD, 0))) {
+        aHandle->mFileSize = 0;
+        aHandle->mInvalidTrailerOffset = -1;
+        if (oldSizeInK && !aHandle->IsDoomed()) {
+          uint32_t sizeInK = 0;
+          CacheIndex::UpdateEntry(aHandle->Hash(), nullptr, nullptr, nullptr,
+                                  nullptr, nullptr, &sizeInK);
+        }
+      }
+      return NS_ERROR_FAILURE;
+    }
+    aHandle->mInvalidTrailerOffset = dataEnd;
+  }
+  int32_t bytesWritten = written == -1 ? -1 : std::min(written, aCount);
 
   if (bytesWritten != -1) {
     uint32_t oldSizeInK = aHandle->FileSizeInK();
@@ -2193,6 +2427,7 @@ nsresult CacheFileIOManager::WriteInternal(CacheFileHandle* aHandle,
       NS_ENSURE_SUCCESS(rv, rv);
 
       aHandle->mFileSize = writeEnd;
+      aHandle->mInvalidTrailerOffset = -1;
     } else {
       if (aHandle->mFileSize < writeEnd) {
         aHandle->mFileSize = writeEnd;
@@ -2214,7 +2449,7 @@ nsresult CacheFileIOManager::WriteInternal(CacheFileHandle* aHandle,
     CacheIndex::UpdateTotalBytesWritten(bytesWritten);
   }
 
-  if (bytesWritten != aCount) {
+  if (written != count) {
     return NS_ERROR_FAILURE;
   }
 
@@ -2232,24 +2467,28 @@ nsresult CacheFileIOManager::DoomFile(CacheFileHandle* aHandle,
   LOG(("CacheFileIOManager::DoomFile() [handle=%p, listener=%p]", aHandle,
        aCallback));
 
-  nsresult rv;
-  RefPtr<CacheFileIOManager> ioMan = gInstance;
-
-  if (aHandle->IsClosed() || !ioMan) {
+  if (aHandle->IsClosed()) {
     return NS_ERROR_NOT_INITIALIZED;
   }
 
+  nsresult rv;
+  RefPtr<CacheFileIOManager> ioMan = GetInstance();
+  if (!ioMan) {
+    return NS_ERROR_NOT_INITIALIZED;
+  }
+
+  // The doom must run before any open of the same file requested after this
+  // point, whatever that open's priority is.
   RefPtr<DoomFileEvent> ev = new DoomFileEvent(aHandle, aCallback);
-  rv = ioMan->mIOThread->Dispatch(ev, aHandle->IsPriority()
-                                          ? CacheIOThread::OPEN_PRIORITY
-                                          : CacheIOThread::OPEN);
+  rv = ioMan->mIOThread->Dispatch(ev, CacheIOThread::OPEN_PRIORITY);
   NS_ENSURE_SUCCESS(rv, rv);
 
   return NS_OK;
 }
 
 nsresult CacheFileIOManager::DoomFileInternal(
-    CacheFileHandle* aHandle, PinningDoomRestriction aPinningDoomRestriction) {
+    CacheFileHandle* aHandle, PinningDoomRestriction aPinningDoomRestriction,
+    bool aClearDictionary) {
   LOG(("CacheFileIOManager::DoomFileInternal() [handle=%p]", aHandle));
   aHandle->Log();
 
@@ -2325,7 +2564,9 @@ nsresult CacheFileIOManager::DoomFileInternal(
   }
 
   if (!aHandle->IsSpecialFile()) {
-    CacheIndex::RemoveEntry(aHandle->Hash());
+    // Ensure the string doesn't disappear with the handle
+    RefPtr<CacheFileHandle> handle(aHandle);
+    CacheIndex::RemoveEntry(aHandle->Hash(), aHandle->Key(), aClearDictionary);
   }
 
   aHandle->mIsDoomed = true;
@@ -2338,7 +2579,7 @@ nsresult CacheFileIOManager::DoomFileInternal(
           CacheFileUtils::ParseKey(aHandle->Key(), &idExtension, &url);
       MOZ_ASSERT(info);
       if (info) {
-        storageService->CacheFileDoomed(info, idExtension, url);
+        storageService->CacheFileDoomed(aHandle->mKey, info, idExtension, url);
       }
     }
   }
@@ -2353,7 +2594,7 @@ nsresult CacheFileIOManager::DoomFileByKey(const nsACString& aKey,
        PromiseFlatCString(aKey).get(), aCallback));
 
   nsresult rv;
-  RefPtr<CacheFileIOManager> ioMan = gInstance;
+  RefPtr<CacheFileIOManager> ioMan = GetInstance();
 
   if (!ioMan) {
     return NS_ERROR_NOT_INITIALIZED;
@@ -2420,7 +2661,15 @@ nsresult CacheFileIOManager::DoomFileByKeyInternal(const SHA1Sum::Hash* aHash) {
          static_cast<uint32_t>(rv)));
   }
 
-  CacheIndex::RemoveEntry(aHash);
+  // Find the key for the hash
+  // Read metadata from the file synchronously
+  RefPtr<CacheFileMetadata> metadata = new CacheFileMetadata();
+  rv = metadata->SyncReadMetadata(file);
+  if (NS_WARN_IF(NS_FAILED(rv))) {
+    CacheIndex::RemoveEntry(aHash, ""_ns);
+  } else {
+    CacheIndex::RemoveEntry(aHash, metadata->GetKey());
+  }
 
   return NS_OK;
 }
@@ -2429,10 +2678,13 @@ nsresult CacheFileIOManager::DoomFileByKeyInternal(const SHA1Sum::Hash* aHash) {
 nsresult CacheFileIOManager::ReleaseNSPRHandle(CacheFileHandle* aHandle) {
   LOG(("CacheFileIOManager::ReleaseNSPRHandle() [handle=%p]", aHandle));
 
-  nsresult rv;
-  RefPtr<CacheFileIOManager> ioMan = gInstance;
+  if (aHandle->IsClosed()) {
+    return NS_ERROR_NOT_INITIALIZED;
+  }
 
-  if (aHandle->IsClosed() || !ioMan) {
+  nsresult rv;
+  RefPtr<CacheFileIOManager> ioMan = GetInstance();
+  if (!ioMan) {
     return NS_ERROR_NOT_INITIALIZED;
   }
 
@@ -2488,7 +2740,26 @@ nsresult CacheFileIOManager::MaybeReleaseNSPRHandleInternal(
     return NS_OK;
   }
 
-  CacheIOThread::Cancelable cancelable(!aHandle->IsSpecialFile());
+  bool cancelable = !aHandle->IsSpecialFile();
+#if defined(MOZ_CACHE_ASYNC_IO)
+  if (aHandle->mAsyncRunning) {
+    // Need to wait for async operation to finish before closing the
+    // file descriptor.
+    RefPtr<nsIRunnable> closeFunc = NS_NewRunnableFunction(
+        "CacheFileIOManager::MaybeReleaseNSPRHandleInternal",
+        [fd, cancelable]() {
+          CacheIOThread::Cancelable _cancelable(cancelable);
+
+          PR_Close(fd);
+        });
+
+    if (aHandle->WaitForAsyncCompletion(closeFunc, CacheIOThread::OPEN)) {
+      return NS_OK;
+    }
+  }
+#endif
+
+  CacheIOThread::Cancelable _cancelable(cancelable);
 
   PRStatus status = PR_Close(fd);
   if (status != PR_SUCCESS) {
@@ -2514,10 +2785,13 @@ nsresult CacheFileIOManager::TruncateSeekSetEOF(
        "EOFPos=%" PRId64 ", listener=%p]",
        aHandle, aTruncatePos, aEOFPos, aCallback));
 
-  nsresult rv;
-  RefPtr<CacheFileIOManager> ioMan = gInstance;
+  if (aHandle->IsClosed() || (aCallback && aCallback->IsKilled())) {
+    return NS_ERROR_NOT_INITIALIZED;
+  }
 
-  if (aHandle->IsClosed() || (aCallback && aCallback->IsKilled()) || !ioMan) {
+  nsresult rv;
+  RefPtr<CacheFileIOManager> ioMan = GetInstance();
+  if (!ioMan) {
     return NS_ERROR_NOT_INITIALIZED;
   }
 
@@ -2535,7 +2809,7 @@ nsresult CacheFileIOManager::TruncateSeekSetEOF(
 void CacheFileIOManager::GetCacheDirectory(nsIFile** result) {
   *result = nullptr;
 
-  RefPtr<CacheFileIOManager> ioMan = gInstance;
+  RefPtr<CacheFileIOManager> ioMan = GetInstance();
   if (!ioMan || !ioMan->mCacheDirectory) {
     return;
   }
@@ -2549,7 +2823,7 @@ void CacheFileIOManager::GetCacheDirectory(nsIFile** result) {
 void CacheFileIOManager::GetProfilelessCacheDirectory(nsIFile** result) {
   *result = nullptr;
 
-  RefPtr<CacheFileIOManager> ioMan = gInstance;
+  RefPtr<CacheFileIOManager> ioMan = GetInstance();
   if (!ioMan || !ioMan->mCacheProfilelessDirectory) {
     return;
   }
@@ -2567,7 +2841,7 @@ nsresult CacheFileIOManager::GetEntryInfo(
 
   nsresult rv;
 
-  RefPtr<CacheFileIOManager> ioMan = gInstance;
+  RefPtr<CacheFileIOManager> ioMan = GetInstance();
   if (!ioMan) {
     return NS_ERROR_NOT_INITIALIZED;
   }
@@ -2709,7 +2983,8 @@ nsresult CacheFileIOManager::TruncateSeekSetEOFInternal(
     } else {
       freeSpace >>= 10;  // bytes to kilobytes
       uint32_t limit = CacheObserver::DiskFreeSpaceHardLimit();
-      if (freeSpace - aEOFPos + aHandle->mFileSize < limit) {
+      // Convert to KiB for comparison
+      if (freeSpace - ((aEOFPos - aHandle->mFileSize) >> 10) < limit) {
         LOG(
             ("CacheFileIOManager::TruncateSeekSetEOFInternal() - Low free space"
              ", refusing to write! [freeSpace=%" PRId64 "kB, limit=%ukB]",
@@ -2724,11 +2999,12 @@ nsresult CacheFileIOManager::TruncateSeekSetEOFInternal(
 
   rv = TruncFile(aHandle->mFD, aTruncatePos);
   NS_ENSURE_SUCCESS(rv, rv);
+  aHandle->mInvalidTrailerOffset = -1;
 
-  if (aTruncatePos != aEOFPos) {
-    rv = TruncFile(aHandle->mFD, aEOFPos);
-    NS_ENSURE_SUCCESS(rv, rv);
-  }
+  // Writing the trailer at aEOFPos also extends the file to it.
+  rv = WriteInvalidTrailer(aHandle->mFD, aEOFPos);
+  NS_ENSURE_SUCCESS(rv, rv);
+  aHandle->mInvalidTrailerOffset = aEOFPos;
 
   uint32_t oldSizeInK = aHandle->FileSizeInK();
   aHandle->mFileSize = aEOFPos;
@@ -2754,15 +3030,18 @@ nsresult CacheFileIOManager::RenameFile(CacheFileHandle* aHandle,
   LOG(("CacheFileIOManager::RenameFile() [handle=%p, newName=%s, listener=%p]",
        aHandle, PromiseFlatCString(aNewName).get(), aCallback));
 
-  nsresult rv;
-  RefPtr<CacheFileIOManager> ioMan = gInstance;
-
-  if (aHandle->IsClosed() || !ioMan) {
+  if (aHandle->IsClosed()) {
     return NS_ERROR_NOT_INITIALIZED;
   }
 
   if (!aHandle->IsSpecialFile()) {
     return NS_ERROR_UNEXPECTED;
+  }
+
+  nsresult rv;
+  RefPtr<CacheFileIOManager> ioMan = GetInstance();
+  if (!ioMan) {
+    return NS_ERROR_NOT_INITIALIZED;
   }
 
   RefPtr<RenameFileEvent> ev =
@@ -2841,7 +3120,7 @@ nsresult CacheFileIOManager::EvictIfOverLimit() {
   LOG(("CacheFileIOManager::EvictIfOverLimit()"));
 
   nsresult rv;
-  RefPtr<CacheFileIOManager> ioMan = gInstance;
+  RefPtr<CacheFileIOManager> ioMan = GetInstance();
 
   if (!ioMan) {
     return NS_ERROR_NOT_INITIALIZED;
@@ -3028,7 +3307,8 @@ nsresult CacheFileIOManager::OverLimitEvictionInternal() {
       // TODO index is outdated, start update
 
       // Make sure index won't return the same entry again
-      CacheIndex::RemoveEntry(&hash);
+      // XXX find the key for the hash
+      CacheIndex::RemoveEntry(&hash, ""_ns);
       consecutiveFailures = 0;
     } else {
       // This shouldn't normally happen, but the eviction must not fail
@@ -3061,7 +3341,7 @@ nsresult CacheFileIOManager::EvictAll() {
   LOG(("CacheFileIOManager::EvictAll()"));
 
   nsresult rv;
-  RefPtr<CacheFileIOManager> ioMan = gInstance;
+  RefPtr<CacheFileIOManager> ioMan = GetInstance();
 
   if (!ioMan) {
     return NS_ERROR_NOT_INITIALIZED;
@@ -3178,8 +3458,9 @@ nsresult CacheFileIOManager::EvictByContext(
   LOG(("CacheFileIOManager::EvictByContext() [loadContextInfo=%p]",
        aLoadContextInfo));
 
+  // XXX evict dictionary data from memory cache
   nsresult rv;
-  RefPtr<CacheFileIOManager> ioMan = gInstance;
+  RefPtr<CacheFileIOManager> ioMan = GetInstance();
 
   if (!ioMan) {
     return NS_ERROR_NOT_INITIALIZED;
@@ -3196,6 +3477,14 @@ nsresult CacheFileIOManager::EvictByContext(
   if (NS_WARN_IF(NS_FAILED(rv))) {
     return rv;
   }
+  // Clear the entries from the Index immediately, to comply with
+  // https://www.w3.org/TR/clear-site-data/#fetch-integration
+  // aBaseDomain isn't needed for Clear-Site-Data, but is for
+  // ClearBaseDomain.  This can also make CacheStorageService::Clear() and
+  // ClearBaseDomain() be synchronous.
+  // Note that we will effectively hide the entries until the actual evict
+  // happens.
+  CacheIndex::EvictByContext(aOrigin, aBaseDomain);
 
   return NS_OK;
 }
@@ -3229,6 +3518,9 @@ nsresult CacheFileIOManager::EvictByContextInternal(
     // This happens in xpcshell tests that use cache without profile. We need
     // to notify observers in this case since the tests are waiting for it.
     // Also notify for aPinned == true, those are interested as well.
+
+    // XXX This doesn't actually clear anything in this case (is there anything
+    // to clear?)
     if (!aLoadContextInfo) {
       RefPtr<EvictionNotifierRunnable> r = new EvictionNotifierRunnable();
       NS_DispatchToMainThread(r);
@@ -3251,6 +3543,9 @@ nsresult CacheFileIOManager::EvictByContextInternal(
   NS_ConvertUTF16toUTF8 baseDomain(aBaseDomain);
 
   // Doom all active handles that matches the load context
+  // NOTE: Dictionaries have already been cleared synchronously,
+  // so there's no need to re-clear them (which might cause
+  // problems if they were re-created in to interim).
   nsTArray<RefPtr<CacheFileHandle>> handles;
   mHandles.GetActiveHandles(&handles);
 
@@ -3308,7 +3603,8 @@ nsresult CacheFileIOManager::EvictByContextInternal(
       }
 
       // Filter by origin.
-      if (!origin.IsEmpty()) {
+      if (!origin.IsEmpty()) {  // XXX also look for dict:<origin>, or let that
+                                // be handled by Doom?  Probably Doom
         RefPtr<MozURL> url;
         rv = MozURL::Init(getter_AddRefs(url), uriSpec);
         if (NS_FAILED(rv)) {
@@ -3333,7 +3629,8 @@ nsresult CacheFileIOManager::EvictByContextInternal(
     // doom decision will be deferred until pinning status is determined.
     rv = DoomFileInternal(handle,
                           aPinned ? CacheFileIOManager::DOOM_WHEN_PINNED
-                                  : CacheFileIOManager::DOOM_WHEN_NON_PINNED);
+                                  : CacheFileIOManager::DOOM_WHEN_NON_PINNED,
+                          false);
     if (NS_WARN_IF(NS_FAILED(rv))) {
       LOG(
           ("CacheFileIOManager::EvictByContextInternal() - Cannot doom handle"
@@ -3367,7 +3664,7 @@ nsresult CacheFileIOManager::CacheIndexStateChanged() {
   // non-null here.
   MOZ_ASSERT(gInstance);
 
-  // We have to re-distatch even if we are on IO thread to prevent reentering
+  // We have to re-dispatch even if we are on IO thread to prevent reentering
   // the lock in CacheIndex
   nsCOMPtr<nsIRunnable> ev = NewRunnableMethod(
       "net::CacheFileIOManager::CacheIndexStateChangedInternal",
@@ -3484,7 +3781,7 @@ void CacheFileIOManager::OnTrashTimer(nsITimer* aTimer, void* aClosure) {
   LOG(("CacheFileIOManager::OnTrashTimer() [timer=%p, closure=%p]", aTimer,
        aClosure));
 
-  RefPtr<CacheFileIOManager> ioMan = gInstance;
+  RefPtr<CacheFileIOManager> ioMan = GetInstance();
 
   if (!ioMan) {
     return;
@@ -3529,7 +3826,7 @@ nsresult CacheFileIOManager::StartRemovingTrash() {
     return NS_NewTimerWithFuncCallback(
         getter_AddRefs(mTrashTimer), CacheFileIOManager::OnTrashTimer, nullptr,
         kRemoveTrashStartDelay - elapsed, nsITimer::TYPE_ONE_SHOT,
-        "net::CacheFileIOManager::StartRemovingTrash", ioTarget);
+        "net::CacheFileIOManager::StartRemovingTrash"_ns, ioTarget);
   }
 
   nsCOMPtr<nsIRunnable> ev;
@@ -3695,7 +3992,7 @@ nsresult CacheFileIOManager::FindTrashDirToRemove() {
     LOG(("CacheFileIOManager::FindTrashDirToRemove() - Returning directory %s",
          leafName.get()));
 
-    mTrashDir = file;
+    mTrashDir = std::move(file);
     return NS_OK;
   }
 
@@ -3716,15 +4013,18 @@ nsresult CacheFileIOManager::InitIndexEntry(CacheFileHandle* aHandle,
        "anonymous=%d, pinning=%d]",
        aHandle, aOriginAttrsHash, aAnonymous, aPinning));
 
-  nsresult rv;
-  RefPtr<CacheFileIOManager> ioMan = gInstance;
-
-  if (aHandle->IsClosed() || !ioMan) {
+  if (aHandle->IsClosed()) {
     return NS_ERROR_NOT_INITIALIZED;
   }
 
   if (aHandle->IsSpecialFile()) {
     return NS_ERROR_UNEXPECTED;
+  }
+
+  nsresult rv;
+  RefPtr<CacheFileIOManager> ioMan = GetInstance();
+  if (!ioMan) {
+    return NS_ERROR_NOT_INITIALIZED;
   }
 
   RefPtr<InitIndexEntryEvent> ev =
@@ -3741,22 +4041,19 @@ nsresult CacheFileIOManager::InitIndexEntry(CacheFileHandle* aHandle,
 nsresult CacheFileIOManager::UpdateIndexEntry(CacheFileHandle* aHandle,
                                               const uint32_t* aFrecency,
                                               const bool* aHasAltData,
-                                              const uint16_t* aOnStartTime,
-                                              const uint16_t* aOnStopTime,
+                                              const uint32_t* aLastFetched,
+                                              const uint32_t* aFetchCount,
                                               const uint8_t* aContentType) {
   LOG(
       ("CacheFileIOManager::UpdateIndexEntry() [handle=%p, frecency=%s, "
-       "hasAltData=%s, onStartTime=%s, onStopTime=%s, contentType=%s]",
+       "hasAltData=%s, lastFetched=%s, fetchCount=%s, contentType=%s]",
        aHandle, aFrecency ? nsPrintfCString("%u", *aFrecency).get() : "",
        aHasAltData ? (*aHasAltData ? "true" : "false") : "",
-       aOnStartTime ? nsPrintfCString("%u", *aOnStartTime).get() : "",
-       aOnStopTime ? nsPrintfCString("%u", *aOnStopTime).get() : "",
+       aLastFetched ? nsPrintfCString("%u", *aLastFetched).get() : "",
+       aFetchCount ? nsPrintfCString("%u", *aFetchCount).get() : "",
        aContentType ? nsPrintfCString("%u", *aContentType).get() : ""));
 
-  nsresult rv;
-  RefPtr<CacheFileIOManager> ioMan = gInstance;
-
-  if (aHandle->IsClosed() || !ioMan) {
+  if (aHandle->IsClosed()) {
     return NS_ERROR_NOT_INITIALIZED;
   }
 
@@ -3764,8 +4061,14 @@ nsresult CacheFileIOManager::UpdateIndexEntry(CacheFileHandle* aHandle,
     return NS_ERROR_UNEXPECTED;
   }
 
+  nsresult rv;
+  RefPtr<CacheFileIOManager> ioMan = GetInstance();
+  if (!ioMan) {
+    return NS_ERROR_NOT_INITIALIZED;
+  }
+
   RefPtr<UpdateIndexEntryEvent> ev = new UpdateIndexEntryEvent(
-      aHandle, aFrecency, aHasAltData, aOnStartTime, aOnStopTime, aContentType);
+      aHandle, aFrecency, aHasAltData, aLastFetched, aFetchCount, aContentType);
   rv = ioMan->mIOThread->Dispatch(ev, aHandle->mPriority
                                           ? CacheIOThread::WRITE_PRIORITY
                                           : CacheIOThread::WRITE);
@@ -3798,6 +4101,7 @@ nsresult CacheFileIOManager::CreateFile(CacheFileHandle* aHandle) {
   NS_ENSURE_SUCCESS(rv, rv);
 
   aHandle->mFileSize = 0;
+  aHandle->mInvalidTrailerOffset = -1;
   return NS_OK;
 }
 
@@ -4233,9 +4537,9 @@ void CacheFileIOManager::SyncRemoveAllCacheFiles() {
 
       PRExplodedTime now;
       PR_ExplodeTime(PR_Now(), PR_GMTParameters, &now);
-      leafName.Append(nsPrintfCString(
-          "%04d-%02d-%02d-%02d-%02d-%02d", now.tm_year, now.tm_month + 1,
-          now.tm_mday, now.tm_hour, now.tm_min, now.tm_sec));
+      leafName.AppendPrintf("%04d-%02d-%02d-%02d-%02d-%02d", now.tm_year,
+                            now.tm_month + 1, now.tm_mday, now.tm_hour,
+                            now.tm_min, now.tm_sec);
       leafName.Append(kPurgeExtension);
 
       nsAutoCString secondsToWait;
@@ -4399,15 +4703,13 @@ class SizeOfHandlesRunnable : public Runnable {
  public:
   SizeOfHandlesRunnable(mozilla::MallocSizeOf mallocSizeOf,
                         CacheFileHandles const& handles,
-                        nsTArray<CacheFileHandle*> const& specialHandles,
-                        nsCOMPtr<nsITimer> const& metadataWritesTimer)
+                        nsTArray<CacheFileHandle*> const& specialHandles)
       : Runnable("net::SizeOfHandlesRunnable"),
         mMonitor("SizeOfHandlesRunnable.mMonitor"),
         mMonitorNotified(false),
         mMallocSizeOf(mallocSizeOf),
         mHandles(handles),
         mSpecialHandles(specialHandles),
-        mMetadataWritesTimer(metadataWritesTimer),
         mSize(0) {}
 
   size_t Get(CacheIOThread* thread) {
@@ -4439,10 +4741,6 @@ class SizeOfHandlesRunnable : public Runnable {
     for (uint32_t i = 0; i < mSpecialHandles.Length(); ++i) {
       mSize += mSpecialHandles[i]->SizeOfIncludingThis(mMallocSizeOf);
     }
-    nsCOMPtr<nsISizeOf> sizeOf = do_QueryInterface(mMetadataWritesTimer);
-    if (sizeOf) {
-      mSize += sizeOf->SizeOfIncludingThis(mMallocSizeOf);
-    }
 
     mMonitorNotified = true;
     mon.Notify();
@@ -4455,7 +4753,6 @@ class SizeOfHandlesRunnable : public Runnable {
   mozilla::MallocSizeOf mMallocSizeOf;
   CacheFileHandles const& mHandles;
   nsTArray<CacheFileHandle*> const& mSpecialHandles;
-  nsCOMPtr<nsITimer> const& mMetadataWritesTimer;
   size_t mSize;
 };
 
@@ -4464,29 +4761,27 @@ class SizeOfHandlesRunnable : public Runnable {
 size_t CacheFileIOManager::SizeOfExcludingThisInternal(
     mozilla::MallocSizeOf mallocSizeOf) const {
   size_t n = 0;
-  nsCOMPtr<nsISizeOf> sizeOf;
 
   if (mIOThread) {
     n += mIOThread->SizeOfIncludingThis(mallocSizeOf);
 
-    // mHandles, mSpecialHandles and mMetadataWritesTimer must be accessed
-    // only on the I/O thread, must sync dispatch.
+    // mHandles and mSpecialHandles must be accessed only on the I/O thread,
+    // must sync dispatch.
     RefPtr<SizeOfHandlesRunnable> sizeOfHandlesRunnable =
-        new SizeOfHandlesRunnable(mallocSizeOf, mHandles, mSpecialHandles,
-                                  mMetadataWritesTimer);
+        new SizeOfHandlesRunnable(mallocSizeOf, mHandles, mSpecialHandles);
     n += sizeOfHandlesRunnable->Get(mIOThread);
   }
 
   // mHandlesByLastUsed just refers handles reported by mHandles.
 
-  sizeOf = do_QueryInterface(mCacheDirectory);
-  if (sizeOf) n += sizeOf->SizeOfIncludingThis(mallocSizeOf);
+  // mCacheDirectory is an nsIFile which we don't have reporting for.
 
-  sizeOf = do_QueryInterface(mTrashTimer);
-  if (sizeOf) n += sizeOf->SizeOfIncludingThis(mallocSizeOf);
+  // mMetadataWritesTimer is an nsITimer which we don't have reporting for.
+  // Note that it would need to be accessed on the I/O thread.
 
-  sizeOf = do_QueryInterface(mTrashDir);
-  if (sizeOf) n += sizeOf->SizeOfIncludingThis(mallocSizeOf);
+  // mTrashTimer is an nsITimer which we don't have reporting for.
+
+  // mTrashDir is an nsIFile which we don't have reporting for.
 
   for (uint32_t i = 0; i < mFailedTrashDirs.Length(); ++i) {
     n += mFailedTrashDirs[i].SizeOfExcludingThisIfUnshared(mallocSizeOf);
@@ -4508,5 +4803,14 @@ size_t CacheFileIOManager::SizeOfIncludingThis(
     mozilla::MallocSizeOf mallocSizeOf) {
   return mallocSizeOf(gInstance) + SizeOfExcludingThis(mallocSizeOf);
 }
+
+#if defined(MOZ_CACHE_ASYNC_IO)
+void CacheFileIOManager::DispatchPendingEvents() {
+  auto pendingEvents = std::move(mPendingEvents);
+  for (auto& event : pendingEvents) {
+    mIOThread->Dispatch(event.first, event.second);
+  }
+}
+#endif
 
 }  // namespace mozilla::net

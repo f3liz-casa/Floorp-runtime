@@ -1,22 +1,13 @@
-import asyncio
-
 import pytest
 
 URL = "https://www.centerparcs.co.uk/"
 
-UNSUPPORTED_CSS = "#unsupported-browser-message"
-
-
-@pytest.mark.asyncio
-@pytest.mark.with_interventions
-async def test_enabled(client):
-    await client.navigate(URL)
-    await asyncio.sleep(1)
-    assert client.find_css(UNSUPPORTED_CSS, is_displayed=False)
+UNSUPPORTED_TEXT = "not support the current browser"
 
 
 @pytest.mark.asyncio
 @pytest.mark.without_interventions
-async def test_disabled(client):
+async def test_regression(client):
     await client.navigate(URL)
-    assert client.await_css(UNSUPPORTED_CSS, is_displayed=True)
+    await client.stall(2)
+    assert not client.find_text(UNSUPPORTED_TEXT, is_displayed=True)

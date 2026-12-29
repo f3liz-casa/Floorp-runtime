@@ -1,4 +1,3 @@
-/* -*- Mode: C++; tab-width: 2; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -6,8 +5,9 @@
 #ifndef mozilla_net_CookieServiceParent_h
 #define mozilla_net_CookieServiceParent_h
 
-#include "mozilla/net/PCookieServiceParent.h"
+#include "mozilla/Maybe.h"
 #include "mozilla/net/CookieKey.h"
+#include "mozilla/net/PCookieServiceParent.h"
 
 class nsIArray;
 class nsICookie;
@@ -27,6 +27,13 @@ namespace net {
 class Cookie;
 class CookieService;
 
+// Which cookies for a given domain a content process may access.
+enum class ContentProcessCookieAccess {
+  eNone,
+  eNonSecureOnly,
+  eAll,
+};
+
 class CookieServiceParent : public PCookieServiceParent {
   friend class PCookieServiceParent;
 
@@ -41,25 +48,26 @@ class CookieServiceParent : public PCookieServiceParent {
     }
 
     void Initialize(CookieServiceParent* aActor) {
-      MOZ_ASSERT(!mActor && aActor);
+      MOZ_ASSERT(!mProxy && aActor);
 
-      mActor = aActor;
-
-      if (mActor) {
-        MOZ_ASSERT(!mActor->mProcessingCookie);
-        mActor->mProcessingCookie = true;
+      mProxy = aActor->GetLifecycleProxy();
+      if (mProxy && mProxy->Get()) {
+        auto* actor = static_cast<CookieServiceParent*>(mProxy->Get());
+        MOZ_ASSERT(!actor->mProcessingCookie);
+        actor->mProcessingCookie = true;
       }
     }
 
     ~CookieProcessingGuard() {
-      if (mActor) {
-        MOZ_ASSERT(mActor->mProcessingCookie);
-        mActor->mProcessingCookie = false;
+      if (mProxy && mProxy->Get()) {
+        auto* actor = static_cast<CookieServiceParent*>(mProxy->Get());
+        MOZ_ASSERT(actor->mProcessingCookie);
+        actor->mProcessingCookie = false;
       }
     }
 
    private:
-    CookieServiceParent* mActor = nullptr;
+    RefPtr<mozilla::ipc::ActorLifecycleProxy> mProxy;
   };
 
   explicit CookieServiceParent(dom::ContentParent* aContentParent);
@@ -71,9 +79,9 @@ class CookieServiceParent : public PCookieServiceParent {
 
   void RemoveAll();
 
-  void RemoveCookie(const Cookie& aCookie, const nsID* aOperationID);
+  void RemoveCookie(const Cookie& aCookie, const Maybe<nsID>& aOperationID);
 
-  void AddCookie(const Cookie& aCookie, const nsID* aOperationID);
+  void AddCookie(const Cookie& aCookie, const Maybe<nsID>& aOperationID);
 
   // This will return true if the CookieServiceParent is currently processing
   // an update from the content process. This is used in ContentParent to make
@@ -82,25 +90,25 @@ class CookieServiceParent : public PCookieServiceParent {
   bool ProcessingCookie() { return mProcessingCookie; }
 
   bool ContentProcessHasCookie(const Cookie& cookie);
-  bool ContentProcessHasCookie(const nsACString& aHost,
+  bool ContentProcessHasCookie(const nsACString& aBaseDomain,
                                const OriginAttributes& aOriginAttributes);
+  ContentProcessCookieAccess GetContentProcessCookieAccess(
+      const nsACString& aHost, const OriginAttributes& aOriginAttributes);
   bool InsecureCookieOrSecureOrigin(const Cookie& cookie);
   void UpdateCookieInContentList(nsIURI* aHostURI,
                                  const OriginAttributes& aOriginAttrs);
 
   mozilla::ipc::IPCResult SetCookies(
-      const nsCString& aBaseDomain, const OriginAttributes& aOriginAttributes,
-      nsIURI* aHost, bool aFromHttp, bool aIsThirdParty,
-      const nsTArray<CookieStruct>& aCookies,
+      const OriginAttributes& aOriginAttributes, nsIURI* aHost,
+      bool aIsThirdParty, const nsTArray<CookieStruct>& aCookies,
       dom::BrowsingContext* aBrowsingContext = nullptr);
 
  protected:
   virtual void ActorDestroy(ActorDestroyReason aWhy) override;
 
   mozilla::ipc::IPCResult RecvSetCookies(
-      const nsCString& aBaseDomain, const OriginAttributes& aOriginAttributes,
-      nsIURI* aHost, bool aFromHttp, bool aIsThirdParty,
-      const nsTArray<CookieStruct>& aCookies);
+      const OriginAttributes& aOriginAttributes, nsIURI* aHost,
+      bool aIsThirdParty, const nsTArray<CookieStruct>& aCookies);
 
   mozilla::ipc::IPCResult RecvGetCookieList(
       nsIURI* aHost, const bool& aIsForeign,

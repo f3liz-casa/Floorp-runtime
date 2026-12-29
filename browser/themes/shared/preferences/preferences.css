@@ -6,13 +6,25 @@
 
 /* Global rules */
 :root {
-  /**
-   * Headings are currently 1 level higher than they should be. Eventually
-   * "Settings" will become our h1 and everything will drop down a level so our
-   * h1s become h2s, h2s become h3s, etc.
-   */
-  --heading-font-size-xlarge: var(--font-size-xlarge);
-  --heading-font-size-large: var(--font-size-large);
+  @media not -moz-pref("browser.settings-redesign.enabled") {
+    /**
+     * Pre-SRD, headings are 1 level higher than they should be. These overrides
+     * size them as if they were one level lower. With SRD on, the widgets
+     * already render the correct level, so we don't need these.
+     */
+    --font-size-heading-xlarge: var(--font-size-xlarge);
+    --font-size-heading-large: var(--font-size-large);
+    --font-size-heading-medium: var(--font-size-medium);
+  }
+  --select-max-width: 20rem;
+
+  --card-padding-inline: var(--space-xlarge);
+  --card-padding-block: var(--card-padding-inline);
+
+  @media -moz-pref("browser.settings-redesign.enabled") {
+    --background-color-canvas: light-dark(var(--color-gray-0), var(--color-gray-90));
+  }
+
   user-select: text;
 }
 
@@ -51,32 +63,75 @@
   min-height: 0;
 }
 
+#categories {
+  width: calc(var(--size-sidebar) - 42px);
+
+  @media (max-width: 950px) {
+    width: auto;
+  }
+}
+
+#search-container {
+  position: sticky;
+  inset-block-start: 0;
+  /* Bug 2026689 Negative margin is used here to hide the borders of setting-controls on scroll
+     as well as the shadow to the left of the searchbar */
+  margin-inline-start: -4px;
+  /* 4px of additional width to account for the -4px of margin defined above */
+  width: calc(100% + 4px);
+  /* z-index = 2 so that the search-tooltips don't appear when the user scrolls
+     up after searching. */
+  z-index: 2;
+  background-color: var(--background-color-canvas);
+  padding-block: var(--page-space-block-start) var(--search-container-padding);
+  padding-inline: var(--focus-outline-offset);
+  /* Ensure focus indicators on elements below the search container
+     aren't obscured. */
+  margin-block-end: var(--search-container-margin);
+
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-small);
+}
+
+#searchInput {
+  width: 100%;
+}
+
 .main-content {
-  padding-top: 0;
-  /* the 32px min-height, plus 20+30px margin below, plus some leeway: */
-  scroll-padding-top: 90px;
+  --search-container-padding: var(--space-small);
+  --search-container-margin: calc(var(--focus-outline-width) + var(--focus-outline-offset));
+
   contain: inline-size;
+  padding-block-start: 0;
+  scroll-padding-top: calc(calc(2 * var(--page-space-block-start)) + var(--search-container-padding) + var(--search-container-margin));
+
+  @media (max-width: 950px) {
+    padding-inline: var(--space-medium);
+  }
 }
 
 .pane-container {
   /* A workaround to keep the container always float on the `top: 0` (Bug 1377009) */
   display: block;
-  width: min(100%, var(--page-main-content-width));
+  width: min(100%, 600px);
   min-width: min-content;
+  /* Used to prevent cutting off the borders of the setting-controls */
+  margin-inline-start: 1px;
 }
 
 #mainPrefPane {
   width: 100%;
-  padding: 0;
 }
 
 html|div[data-category],
-groupbox[data-category] {
-  margin: 0 0 32px;
+groupbox[data-category],
+setting-group[data-category] {
+  margin: 0 0 var(--space-xlarge);
 }
 
 html|h1 {
-  margin: 0 0 var(--space-small);
+  margin: 0 0 var(--space-large);
 }
 
 html|h2 {
@@ -88,7 +143,7 @@ description.indent,
   color: var(--text-color-deemphasized);
 
   /* Ensures margin on checkboxes, radios, and description don't create a big gap between the input and indented description */
-  margin-top: calc(var(--space-xsmall) * -1);
+  margin-block-start: calc(var(--space-xsmall) * -1);
 }
 
 button,
@@ -114,20 +169,19 @@ label {
 
 label {
   margin: var(--space-xxsmall) 0;
+}
 
-  &.tail-with-learn-more + a {
-    margin-block: var(--space-xxsmall);
-    margin-inline: var(--space-small) 0;
-  }
+#urlLabel {
+  margin-block-end: var(--space-small);
 }
 
 .description-deemphasized {
   color: var(--text-color-deemphasized);
 }
 
-.tip-caption {
-  font-size: 0.9em;
+.firefoxLabs-description {
   color: var(--text-color-deemphasized);
+  margin: 0;
 }
 
 menulist::part(label),
@@ -143,23 +197,6 @@ button > hbox > label {
 checkbox,
 radio {
   margin: var(--space-small) 0;
-
-  &.tail-with-learn-more + a {
-    margin-block: var(--space-small);
-    margin-inline: var(--space-small) 0;
-  }
-}
-
-/* Add a bit of space to the end of descriptions to
- * leave margin with e.g. additional buttons on the side. */
-.description-with-side-element {
-  margin-inline-end: 10px !important;
-}
-
-.learnMore {
-  margin-inline-start: 0;
-  font-weight: normal;
-  white-space: nowrap;
 }
 
 .accessory-button {
@@ -167,13 +204,36 @@ radio {
   margin: 4px 0;
 }
 
-.spotlight {
-  background-color: color-mix(in srgb, var(--color-accent-primary) 15%, transparent);
-  outline: var(--color-accent-primary) 1px dotted;
-  animation: fade-out 0.5s ease-out 2s forwards;
-  /* Show the border to spotlight the components in high-contrast mode. */
-  border: 1px solid transparent;
-  border-radius: 2px;
+@media not -moz-pref("browser.settings-redesign.enabled") {
+  .spotlight {
+    background-color: color-mix(in srgb, var(--color-accent-primary) 15%, transparent);
+    outline: var(--border-color-selected) 1px dotted;
+    animation: fade-out 0.5s ease-out 2s forwards;
+    /* Show the border to spotlight the components in high-contrast mode. */
+    border: 1px solid transparent;
+    border-radius: var(--border-radius-xsmall);
+  }
+
+  [data-subcategory] {
+    margin-inline: -4px;
+    padding-inline: 4px;
+  }
+}
+
+@media -moz-pref("browser.settings-redesign.enabled") {
+  .spotlight {
+    outline: 2px solid var(--border-color-selected);
+    animation: fade-out 0.5s ease-out 2s forwards;
+
+    setting-group& {
+      border-radius: var(--card-border-radius);
+    }
+
+    &:not(setting-group) {
+      border-radius: var(--border-radius-medium);
+      outline-offset: var(--space-small);
+    }
+  }
 }
 
 @keyframes fade-out {
@@ -183,98 +243,34 @@ radio {
   }
 }
 
-[data-subcategory] {
-  margin-inline: -4px;
-  padding-inline: 4px;
-}
-
 .ac-site-icon {
   display: flex;
 }
 
-/* Subcategory title */
+@media not -moz-pref("browser.settings-redesign.enabled") {
+  /* Subcategory title */
 
-/**
- * The first subcategory title for each category should not have margin-top.
- */
-
-.subcategory:not([hidden]) ~ .subcategory {
-  padding-top: var(--space-xxlarge);
-  border-top: 1px solid var(--in-content-border-color);
-}
-
-/* Category List */
-
-#categories {
-  overflow: visible;
-  min-height: auto;
-  padding: 1px; /* Adding padding around richlistitem in order to make entire keyboard focusing outline visible */
-}
-
-#category-general > .category-icon {
-  list-style-image: url("chrome://browser/skin/preferences/category-general.svg");
-}
-
-#category-home > .category-icon {
-  list-style-image: url("chrome://browser/skin/home.svg");
-}
-
-#category-search > .category-icon {
-  list-style-image: url("chrome://browser/skin/preferences/category-search.svg");
-}
-
-#category-privacy > .category-icon {
-  list-style-image: url("chrome://browser/skin/preferences/category-privacy-security.svg");
-}
-
-#category-sync > .category-icon {
-  list-style-image: url("chrome://browser/skin/preferences/category-sync.svg");
-}
-
-#category-experimental > .category-icon {
-  list-style-image: url("chrome://global/skin/icons/experiments.svg");
-}
-
-#category-more-from-mozilla > .category-icon {
-  list-style-image: url("chrome://browser/skin/preferences/mozilla-logo.svg");
-}
-
-/* All panes */
-
-.info-icon,
-.androidIcon,
-.iOSIcon {
-  -moz-context-properties: fill;
-  fill: currentColor;
+  /* The first subcategory title for each category should not have margin-top. */
+  .subcategory:not([hidden]) ~ .subcategory {
+    padding-block-start: var(--space-xxlarge);
+    border-block-start: 1px solid var(--border-color);
+  }
 }
 
 /* General Pane */
 
-.is-default > #isNotDefaultPane,
-:not(.is-default) > #isDefaultPane {
-  visibility: hidden;
+#isNotDefaultPane,
+#isDefaultPane {
+  /* 64px for the kit image + border. This may be slightly too large due to
+   * pixel-snapping. Defining it helps avoid layout changes once the kit
+   * image is loaded. */
+  min-height: calc(64px + 2 * var(--border-width));
 }
 
-#isDefaultLabel,
-#isNotDefaultLabel {
-  font-weight: var(--font-weight-bold);
-}
-
-/* stylelint-disable-next-line media-query-no-invalid */
 @media not -moz-pref("browser.migrate.preferences-entrypoint.enabled") {
   #dataMigrationGroup {
     display: none;
   }
-}
-
-#dataMigration {
-  /* This should really be using baseline, but that doesn't work properly with
-   * the <description> and XUL <button> markup. */
-  align-items: center;
-}
-
-#browserContainersExtensionContent {
-  padding-block: 5px;
 }
 
 .extension-controlled {
@@ -303,7 +299,7 @@ radio {
 .extension-controlled-icon.close-icon {
   height: 30px;
   width: 30px;
-  margin-inline-start: 5px;
+  margin-inline: 5px 8px;
 }
 
 #getStarted {
@@ -314,15 +310,6 @@ radio {
   margin-inline-start: 5px;
 }
 
-#FontsDialog menulist:empty {
-  /* When there's no menupopup, while the font builder is running,
-   * the height of the menulist would otherwise shrink. This throws
-   * off the height determination SubDialog.sys.mjs does, which then
-   * leads to content being cut off. Fix by enforcing a minimum height
-   * when there's no content: */
-  min-height: max(32px, calc(1.4em + 16px));
-}
-
 #useDocumentColors {
   margin: 4px 0;
 }
@@ -331,263 +318,48 @@ radio {
   padding: 0.3em;
 }
 
-#saveWhere {
-  align-items: center;
-}
+/** SRD applications section START **/
+#applicationsHandlersView {
+  --box-group-max-height: 500px;
+  container-type: inline-size;
 
-#saveTo {
-  margin-inline-end: 1em;
-}
+  moz-box-item.first label {
+    font-weight: var(--font-weight-semibold);
+  }
 
-#downloadFolder {
-  flex: 1;
-  margin-block: 4px;
-  margin-inline-start: 0;
-  padding-inline-start: 30px;
-  background-repeat: no-repeat;
-  background-size: 16px;
-  background-position: center left 8px;
-}
+  moz-box-item label[slot="actions"],
+  .actionsMenu {
+    width: clamp(140px, 50cqi, 270px);
+  }
 
-#downloadFolder:-moz-locale-dir(rtl) {
-  background-position-x: right 8px;
-}
-
-#updateBox {
-  margin-block: 4px 32px;
-}
-
-/* Work around bug 560067 - animated images in visibility: hidden
- * still eat CPU. */
-#updateDeck > *:not(.deck-selected) > .update-throbber {
-  display: none;
-}
-
-#updateDeck > hbox > button {
-  margin-block: 0;
-  margin-inline-end: 0;
-}
-
-#updateDeck > hbox > label {
-  flex: 1;
-  margin-inline-end: 5px !important;
-}
-
-.manualLink {
-  margin-inline-start: 6px !important;
-}
-
-#updateRadioGroup > radio {
-  min-height: 30px;
-  margin: 2px 0;
-}
-
-#filter {
-  flex: 1;
-  margin: 4px 0 8px;
-}
-
-#handlersView {
-  height: 25em;
-  margin-inline-end: 0;
-}
-
-#handlersView > richlistitem {
-  min-height: 30px;
-}
-
-#handlersView .actionsMenu {
-  margin: 0;
-  min-height: 0;
-  padding: 0;
-  border: none;
-  padding-inline-end: 8px;
-}
-
-#handlersView .actionsMenu::part(label) {
-  margin: 0;
-}
-
-.typeIcon,
-.actionIcon,
-.actionsMenu::part(icon) {
-  height: 16px;
-  width: 16px;
-}
-
-.typeIcon {
-  margin-inline: 10px 9px !important;
-  &:not([srcset]) {
-    visibility: hidden;
+  moz-box-item[hidden] {
+    display: none;
   }
 }
+/** SRD applications section END **/
 
-#handlersView .actionsMenu::part(icon),
-.actionIcon {
-  margin-inline: 11px 8px !important;
+/** SRD Search Pane START **/
+
+#defaultEngineNormal,
+#defaultPrivateEngine {
+  max-width: var(--search-engine-name-max-width);
 }
-
-.actionsMenu > menupopup > menuitem {
-  padding-inline-start: 10px !important;
-}
-
-.actionsMenu > menupopup > menuitem > .menu-icon {
-  margin-inline-end: 8px !important;
-}
-
-/* Increase the specifity to override common.inc.css */
-richlistitem[selected] .actionsMenu:focus-visible {
-  outline-offset: -3px;
-}
-
-/* Home Pane */
-
-#homepageGroup menulist,
-#homepageGroup html|input {
-  margin: var(--space-xsmall) 0;
-}
-
-#homepageGroup html|input {
-  text-align: match-parent;
-}
-
-#homepageGroup:-moz-locale-dir(rtl) html|input {
-  unicode-bidi: plaintext;
-}
-
-#homepageAndNewWindowsOption {
-  margin-top: 20px;
-}
-
-#homepageGroup:-moz-locale-dir(rtl) panel[type="autocomplete-richlistbox"] {
-  direction: rtl;
-}
-
-.homepage-buttons > .homepage-button {
-  flex: 1 auto;
-}
-
-.homepage-button:first-of-type {
-  margin-inline-start: 0;
-}
-
-.homepage-button:last-of-type {
-  margin-inline-end: 0;
-}
-
-#homeContentsGroup .checkbox-icon[src] {
-  -moz-context-properties: fill;
-  fill: currentColor;
-  margin-inline-end: var(--checkbox-margin-inline);
-  width: 16px;
-}
-
-#homeContentsGroup > [data-subcategory] {
-  margin-top: 14px;
-}
-
-#homeContentsGroup > [data-subcategory] .section-checkbox {
-  font-weight: var(--font-weight-bold);
-}
-
-#homeContentsGroup > [data-subcategory] > vbox menulist {
-  margin-block: 0;
-}
-
-/* Align fix for prefs that have a text link in the headline */
-#homeContentsGroup > [data-subcategory] > hbox {
-  align-items: last baseline;
-}
-
-#homeContentsGroup .checkbox-label {
-  margin-inline-end: var(--space-small);
-}
-
-a[is="moz-support-link"]:not(.sidebar-footer-link, [hidden]) {
-  display: inline-block;
-  white-space: initial;
-}
-
-/* Search Pane */
 
 #engineList {
-  margin: 2px 0 5px;
+  --box-group-max-height: 500px;
 }
 
-#engineList > treechildren::-moz-tree-image(engineShown, checked),
-#blocklistsTree > treechildren::-moz-tree-image(selectionCol, checked) {
-  list-style-image: url("chrome://global/skin/icons/check.svg");
-  -moz-context-properties: fill, stroke;
-  fill: var(--color-accent-primary);
-}
-
-#engineList > treechildren::-moz-tree-image(engineShown, checked, selected),
-#blocklistsTree > treechildren::-moz-tree-image(selectionCol, checked, selected) {
-  fill: var(--in-content-item-selected-text);
-  stroke: var(--in-content-item-selected);
-}
-
-@media (forced-colors) {
-  #engineList > treechildren::-moz-tree-image(hover),
-  #blocklistsTree > treechildren::-moz-tree-image(hover) {
-    fill: var(--in-content-item-hover-text);
-    stroke: var(--in-content-item-hover);
-  }
-}
-
-#engineList > treechildren::-moz-tree-row,
-#blocklistsTree > treechildren::-moz-tree-row {
-  min-height: 36px;
-}
-
-#selectionCol {
-  min-width: 26px;
-}
-
-#addEnginesBox {
-  margin: 4px 0 0;
-}
-
-/* Privacy Pane */
-
-#allowSmartSize {
-  margin-block: 0 4px;
-}
-
-#historyPane {
-  margin-top: 4px;
-}
-
-#historyButtons {
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-}
-
-#blockCookies,
-#keepRow {
-  margin-top: 1.5em;
-}
-
-/* Collapse the non-active vboxes in decks to use only the height the
-   active vbox needs */
-#historyPane:not([selectedIndex="1"]) > #historyDontRememberPane,
-#historyPane:not([selectedIndex="2"]) > #historyCustomPane,
-#weavePrefsDeck:not([selectedIndex="1"]) > #hasFxaAccount,
-#fxaLoginStatus:not([selectedIndex="1"]) > #fxaLoginUnverified,
-#fxaLoginStatus:not([selectedIndex="2"]) > #fxaLoginRejected {
-  visibility: collapse;
-}
+/** SRD Search Pane END **/
 
 #tabsElement {
   margin-inline-end: 4px; /* add the 4px end-margin of other elements */
 }
 
 .text-link {
-  margin-bottom: 0;
+  margin-block-end: 0;
 }
 
-.text-link[disabled="true"] {
+.text-link[disabled] {
   pointer-events: none;
 }
 
@@ -610,23 +382,25 @@ html|label[disabled] {
 }
 
 html|dialog {
-  padding: var(--space-xlarge);
+  padding: var(--dialog-padding);
 }
 
 html|dialog::backdrop,
 .dialogOverlay[topmost="true"] {
-  background-color: rgba(0, 0, 0, 0.5);
+  background-color: var(--background-color-overlay);
 }
 
 html|dialog,
 .dialogBox {
-  border: 1px solid transparent;
-  border-radius: 8px;
-  box-shadow: var(--box-shadow-popup);
+  border: var(--border-width) solid var(--dialog-border-color);
+  border-radius: var(--dialog-border-radius);
+  box-shadow: var(--dialog-box-shadow);
+  background-color: var(--dialog-background-color);
 }
 
 .dialogBox {
-  background-color: var(--background-color-canvas);
+  --dialog-resizer-inset: calc(0.3 * var(--dialog-border-radius));
+
   background-clip: content-box;
   color: var(--text-color);
   /* `transparent` will use the dialogText color in high-contrast themes and
@@ -635,15 +409,8 @@ html|dialog,
   margin: 0;
   padding: 0;
   overflow-x: auto;
-}
-
-@media (prefers-color-scheme: dark) {
-  @media not (forced-colors) {
-    html|dialog,
-    .dialogBox {
-      --background-color-canvas: #42414d;
-    }
-  }
+  -moz-scrollbar-inset-inline: 0 var(--dialog-resizer-inset);
+  -moz-scrollbar-inset-block: 0 var(--dialog-resizer-inset);
 }
 
 .dialogBox[resizable="true"] {
@@ -653,40 +420,28 @@ html|dialog,
   min-width: 66ch;
 }
 
+.dialogBox.vpnSiteRuleDialogBox {
+  min-width: 24em;
+
+  .dialogFrame {
+    width: 24em;
+    min-width: 24em;
+  }
+}
+
 .dialogTitleBar {
   padding: 0.4em 0.2em;
-  border-bottom: 1px solid var(--in-content-border-color);
+  border-block-end: 1px solid var(--border-color);
 }
 
 .dialogTitle {
-  font-weight: var(--font-weight-bold);
+  font-weight: var(--font-weight-heading);
   text-align: center;
   user-select: none;
 }
 
-.fxaPairDeviceIcon {
-  background-image: url("chrome://browser/content/logos/fxa-logo.svg");
-  background-position: center center;
-  background-repeat: no-repeat;
-  position: relative;
-  height: 80px;
-  padding-top: 42px;
-  margin-top: -40px;
-}
-
-.fxaPairDeviceIcon .close-icon {
-  margin-top: 10px;
-}
-
-.close-icon {
-  border: none;
-  background-color: transparent; /* override common.css, but keep hover/active states */
-  min-width: 0;
-  min-height: auto;
-  width: var(--icon-size-medium);
-  height: var(--icon-size-medium);
-  padding: 0;
-  margin-inline: 0 8px;
+.dialogClose {
+  margin-inline: 0 var(--space-xsmall);
 }
 
 .dialogFrame {
@@ -721,132 +476,45 @@ html|dialog,
   min-width: 30ch;
 }
 
-/**
- * Sync
- */
+/** SRD Sync Pane START **/
 
-.fxaProfileImage {
-  width: 80px;
-  height: 80px;
-  border-radius: 50%;
-  border: 1px solid transparent;
-  list-style-image: url(chrome://browser/skin/fxa/avatar-color.svg);
-  margin-inline-end: var(--space-xlarge);
-  -moz-user-focus: normal;
+#fxaAccountDisabled {
+  margin-block-end: calc(-1 * var(--space-large));
 }
 
-.fxaProfileImage.actionable {
-  cursor: pointer;
+#syncConfigured {
+  --box-icon-start-fill: var(--icon-color-success);
 }
 
-.fxaProfileImage.actionable:hover {
-  border-color: #0095dd;
-}
-
-.fxaProfileImage.actionable:hover:active {
-  border-color: #ff9500;
-}
-
-#useFirefoxSync {
-  font-size: 90%;
-  margin-inline-end: 8px !important;
-}
-
-#fxaNoLoginStatus {
-  margin-block: 46px 64px;
-}
-
-#fxaSyncComputerName {
-  flex: 1;
-  margin-block: 4px;
-  margin-inline-start: 0;
-}
-
-#fxaChangeDeviceName {
-  margin-block: 4px;
-  margin-inline-end: 0;
-}
-
-#noFxaAccount > label:first-child {
-  margin-bottom: 0.6em;
-}
-
-#noFxaCaption {
-  margin-block: 0 4px;
-}
-
+#syncNotConfigured,
 #noFxaSignIn {
-  margin-inline-start: 8px;
+  --box-icon-start-fill: var(--icon-color-warning);
 }
 
-.fxaSyncIllustration {
-  list-style-image: url(chrome://browser/skin/fxa/sync-devices.svg);
-  width: 312px;
-  height: 136px;
+#syncSetup {
+  white-space: nowrap;
 }
 
-#noFxaDescription {
-  padding-inline-end: 52px;
+#syncNow,
+#syncing {
+  min-width: 150px;
 }
 
-.separator {
-  border-bottom: 1px solid var(--in-content-box-border-color);
+#fxaLoginVerified {
+  --box-icon-size: calc(var(--icon-size-xlarge) * 2);
+  --box-icon-border-radius: var(--border-radius-circle);
+
+  &[description] {
+    --box-label-alignment: end;
+    --box-description-alignment: start;
+  }
 }
 
-#fxaGroup {
-  margin-bottom: 32px;
-}
+/** SRD Sync Pane END **/
 
-.openLink {
-  cursor: pointer;
-}
+/** SRD Choose What To Sync dialog START **/
 
-#fxaDisplayName {
-  margin-inline-end: 10px !important;
-}
-
-.fxaLoginRejectedWarning {
-  list-style-image: url(chrome://global/skin/icons/warning.svg);
-  -moz-context-properties: fill;
-  fill: #ffbf00;
-  margin-inline: 4px 8px;
-}
-
-#syncStatusContainer {
-  margin-top: 32px;
-}
-
-#syncChangeOptions {
-  margin-inline-start: 0;
-}
-
-.sync-group {
-  margin-block: var(--space-large);
-  border: 1px solid var(--in-content-border-color);
-}
-
-.sync-configured {
-  display: block;
-}
-
-.sync-info-box {
-  border-radius: var(--border-radius-medium);
-  padding: var(--space-large);
-}
-
-.sync-engines-list > div,
-.sync-engines-list + hbox {
-  margin-top: 0;
-  padding-top: var(--space-large);
-}
-
-dialog > .sync-engines-list > div,
-dialog > .sync-engines-list + hbox {
-  padding-top: 0;
-}
-
-.sync-engines-list checkbox .checkbox-icon,
-.sync-engine-image {
+.sync-engines-list checkbox .checkbox-icon {
   display: flex;
   margin-inline: 2px 8px;
   width: 16px;
@@ -871,161 +539,58 @@ dialog > .sync-engines-list + hbox {
   margin-block-end: 10px;
 }
 
-.sync-engines-list > div:not([hidden]) {
+.sync-engines-list > div {
   display: flex;
   break-inside: avoid;
 }
 
-.sync-engine-bookmarks .checkbox-icon,
-.sync-engine-bookmarks.sync-engine-image {
+.sync-engine-bookmarks .checkbox-icon {
   list-style-image: url("chrome://browser/skin/bookmark.svg");
 }
 
-.sync-engine-history .checkbox-icon,
-.sync-engine-history.sync-engine-image {
+.sync-engine-history .checkbox-icon {
   list-style-image: url("chrome://browser/skin/history.svg");
 }
 
-.sync-engine-tabs .checkbox-icon,
-.sync-engine-tabs.sync-engine-image {
+.sync-engine-tabs .checkbox-icon {
   list-style-image: url("chrome://browser/skin/synced-tabs.svg");
 }
 
-.sync-engine-passwords .checkbox-icon,
-.sync-engine-passwords.sync-engine-image {
+.sync-engine-passwords .checkbox-icon {
   list-style-image: url("chrome://browser/skin/login.svg");
 }
 
-.sync-engine-addons .checkbox-icon,
-.sync-engine-addons.sync-engine-image {
+.sync-engine-addons .checkbox-icon {
   list-style-image: url("chrome://mozapps/skin/extensions/extension.svg");
 }
 
-.sync-engine-prefs .checkbox-icon,
-.sync-engine-prefs.sync-engine-image {
+.sync-engine-prefs .checkbox-icon {
   list-style-image: url("chrome://global/skin/icons/settings.svg");
 }
 
-.sync-engine-addresses .checkbox-icon,
-.sync-engine-addresses.sync-engine-image {
+.sync-engine-addresses .checkbox-icon {
   list-style-image: url("chrome://formautofill/content/formfill-anchor.svg");
 }
 
-.sync-engine-creditcards .checkbox-icon,
-.sync-engine-creditcards.sync-engine-image {
+.sync-engine-creditcards .checkbox-icon {
   list-style-image: url("chrome://formautofill/content/icon-credit-card-generic.svg");
 }
 
-.fxaMobilePromo {
-  margin-top: 2px !important;
+/** SRD Choose What To Sync dialog END **/
+
+#search-results-back-button {
+  margin-block: var(--space-small) var(--space-xxsmall);
+  margin-inline: 0 var(--space-small);
 }
 
-.androidIcon,
-.iOSIcon {
-  margin-inline: 2px 4px;
-  width: var(--icon-size-medium);
-  height: var(--icon-size-medium);
-  vertical-align: text-bottom;
+#search-results-back-button:dir(rtl) {
+  /* RTL: flip the arrow icon */
+  transform: scaleX(-1);
 }
 
-.update-throbber {
-  width: 1.3em;
-  min-height: 1.3em;
-  margin-inline-end: 8px;
-  content: url("chrome://global/skin/icons/loading.svg");
-  -moz-context-properties: fill;
-  fill: var(--color-accent-primary);
-}
-
-.navigation {
-  overflow-x: hidden;
-  overflow-y: auto;
+#search-tooltip-container {
   position: relative;
-}
-
-@media (prefers-reduced-motion) {
-  /* Setting border-inline-end on .navigation makes it a focusable element */
-  .navigation::after {
-    content: "";
-    width: 1px;
-    height: 100%;
-    background-color: var(--in-content-border-color);
-    top: 0;
-    inset-inline-end: 0;
-    position: absolute;
-  }
-}
-
-.face-sad::before {
-  content: "\01F641";
-  font-size: 1.3em;
-  margin-inline-end: 8px;
-}
-
-.face-smile::before {
-  content: "\01F600";
-  font-size: 1.3em;
-  margin-inline-end: 8px;
-}
-
-#policies-container,
-#searchInput {
-  min-height: 32px;
-  margin: 20px 0 30px;
-}
-
-#policies-container {
-  margin-inline-end: var(--space-large);
-  /* Make sure the container is at least the same height as the searchbox.
-     This is needed in addition to the min-height above to make the info icon
-     the same height as the first line in the policies label.
-     Searchbox's height - line-height - border top and bottom */
-  padding-block: max(0px, calc((32px - 1.8em - 2px) / 2));
-}
-
-.info-box-container {
-  background-color: var(--in-content-box-info-background);
-  padding: 9px;
-  border: 1px solid transparent;
-  border-radius: 4px;
-}
-
-.info-box-container.smaller-font-size {
-  font-size: 85%;
-}
-
-.info-icon-container {
-  display: flex;
-}
-
-.info-icon {
-  content: url("chrome://global/skin/icons/info.svg");
-  width: 16px;
-  height: 16px;
-  margin-inline-end: 6px;
-  align-self: start;
-  margin-top: 0.4em;
-  flex-shrink: 0;
-}
-
-.info-box-container.smaller-font-size .info-icon {
-  margin-top: 0.3em;
-}
-
-.sticky-container {
-  position: sticky;
-  background-color: var(--background-color-canvas);
-  top: 0;
-  z-index: 1;
-  /* The sticky-container should have the capability to cover all spotlight area. */
-  width: calc(100% + 8px);
-  margin-inline: -4px;
-  padding-inline: 4px;
-}
-
-.sticky-inner-container {
-  flex: 1;
-  max-width: var(--page-main-content-width);
+  inset-block-start: 0;
 }
 
 .search-tooltip {
@@ -1036,8 +601,9 @@ dialog > .sync-engines-list + hbox {
   background-color: #ffe900;
   color: #000;
   border: 1px solid #d7b600;
-  margin-top: -18px;
+  margin-block-start: -18px;
   opacity: 0.85;
+  z-index: 1;
 }
 
 .search-tooltip:hover {
@@ -1048,8 +614,8 @@ dialog > .sync-engines-list + hbox {
   position: absolute;
   content: "";
   border: 7px solid transparent;
-  border-top-color: #d7b600;
-  top: 100%;
+  border-block-start-color: #d7b600;
+  inset-block-start: 100%;
   inset-inline-start: calc(50% - 7px);
   forced-color-adjust: none;
 }
@@ -1058,19 +624,19 @@ dialog > .sync-engines-list + hbox {
   position: absolute;
   content: "";
   border: 6px solid transparent;
-  border-top-color: #ffe900;
-  top: 100%;
+  border-block-start-color: #ffe900;
+  inset-block-start: 100%;
   inset-inline-start: calc(50% - 6px);
   forced-color-adjust: none;
 }
 
 @media (forced-colors: active) {
   .search-tooltip::before {
-    border-top-color: CanvasText;
+    border-block-start-color: CanvasText;
   }
 
   .search-tooltip::after {
-    border-top-color: Canvas;
+    border-block-start-color: Canvas;
   }
 }
 
@@ -1086,6 +652,7 @@ dialog > .sync-engines-list + hbox {
   text-overflow: ellipsis;
 }
 
+.setting-hidden,
 .visually-hidden {
   display: none !important;
 }
@@ -1148,12 +715,8 @@ menulist[indicator="true"] > menupopup menuitem[indicator="true"]:not([image]) >
   padding-inline-start: 13px;
 }
 
-#warning-message > .message-bar-description {
-  width: 32em;
-}
-
 #warning-message {
-  margin-top: 8px;
+  margin-block-start: 8px;
 }
 
 .action-button {
@@ -1172,15 +735,6 @@ menulist[indicator="true"] > menupopup menuitem[indicator="true"]:not([image]) >
   font-size: 0.8em;
 }
 
-.updateSettingCrossUserWarningContainer {
-  margin-block-end: 17px;
-}
-
-#updateSettingCrossUserWarningDesc {
-  padding-inline-start: calc(16px + 6px); /* radio-check's width + margin-inline-end */
-  margin-block-start: 20px;
-}
-
 richlistitem .text-link {
   color: inherit;
   text-decoration: underline;
@@ -1190,15 +744,13 @@ richlistitem .text-link:hover {
   color: inherit;
 }
 
-#proxy-grid,
-#dnsOverHttps-grid {
+#proxy-grid {
   display: grid;
   grid-template-columns: auto 1fr;
   align-items: center;
 }
 
-.proxy-grid-row:not([hidden]),
-.dnsOverHttps-grid-row:not([hidden]) {
+.proxy-grid-row {
   display: contents;
 }
 
@@ -1208,11 +760,15 @@ richlistitem .text-link:hover {
 }
 
 #pane-experimental-featureGates > .featureGate:not(.visually-hidden) ~ .featureGate:not(.visually-hidden) {
-  margin-top: var(--space-xlarge);
+  margin-block-start: var(--space-xlarge);
 }
 
 #pane-experimental-featureGates moz-fieldset::part(label) {
   font-size: var(--font-size-large);
+}
+
+#experimentalCategory-reset {
+  margin-block-start: var(--space-small);
 }
 
 .featureGateDescription {
@@ -1232,239 +788,184 @@ richlistitem .text-link:hover {
   margin-inline-start: 6px;
 }
 
-#moreFromMozillaCategory-header .subtitle {
-  margin-block-end: var(--space-xlarge);
+#webAppearanceGroup .description-deemphasized {
+  margin-block-end: var(--space-large);
 }
 
-#moreFromMozillaCategory:not([hidden]) {
-  display: flex;
-  flex-direction: column;
-}
+/** SRD setting-chooser control START **/
+.setting-chooser-item {
+  flex: 1;
 
-#moreFromMozillaCategory .mozilla-product-item {
-  margin-top: 30px;
-}
+  &::part(image) {
+    width: 54px;
+    box-shadow: var(--card-box-shadow);
+    margin-block-start: var(--space-medium);
+    border: var(--border-width) solid var(--border-color);
+    border-radius: var(--border-radius-small);
+  }
 
-#moreFromMozillaCategory .product-title {
-  margin: 4px 0 3px;
-  background-repeat: no-repeat;
-  background-size: contain;
-  padding-inline-start: 30px;
-  -moz-context-properties: fill;
-  fill: currentColor;
-}
-
-#moreFromMozillaCategory .product-title:-moz-locale-dir(rtl) {
-  background-position-x: right;
-}
-
-#moreFromMozillaCategory .product-description-box {
-  padding-inline-start: 30px;
-  margin: 2px 0;
-}
-
-#moreFromMozillaCategory .description {
-  display: inline;
-}
-
-#moreFromMozillaCategory .small-button {
-  margin-block: 14px 2px;
-  margin-inline: 30px 0;
-}
-
-#firefox-mobile {
-  background-image: url("chrome://browser/skin/device-phone.svg");
-}
-
-#mozilla-vpn {
-  background-image: url("chrome://browser/skin/preferences/vpn-logo.svg");
-}
-
-#mozilla-monitor {
-  background-image: url("chrome://browser/skin/preferences/monitor-logo.svg");
-}
-
-#firefox-relay {
-  background-image: url("chrome://browser/skin/preferences/relay-logo.svg");
-}
-
-#solo-ai {
-  background-image: url("chrome://browser/skin/preferences/solo-ai-logo.svg");
-}
-
-#mdn {
-  background-image: url("chrome://browser/skin/preferences/mdn-logo.svg");
-}
-
-/*
- * The :not clause is required because hiding an element with `display: flex` only
- * partially hides it.
- */
-.qr-code-box:not([hidden="true"]) {
-  max-width: 320px; /* a unit better than px for this & next? */
-  min-height: 204px;
-  margin-block: 10px 0;
-  margin-inline-start: 30px;
-  background-color: var(--in-content-box-info-background);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: space-evenly;
-  border-radius: 4px;
-}
-
-@media (forced-colors) {
-  .qr-code-box:not([hidden="true"]) {
-    border: 1px solid currentColor;
+  &:dir(rtl)::part(image) {
+    transform: scaleX(-1);
   }
 }
+/** SRD setting-chooser control END **/
 
-.qr-code-box-image-wrapper {
+/** Browser icon picker (Windows-only) START **/
+.browser-icon-item {
+  --visual-picker-item-image-size: var(--icon-size-xlarge);
+  --visual-picker-item-padding: var(--space-large);
+}
+
+.browser-icon-item[disabled] {
+  pointer-events: none;
+  opacity: var(--button-opacity-disabled);
   position: relative;
-  display: grid;
+
+  /* Gated (Bonus) icons are disabled until unlocked (default browser + pinned);
+   while locked, show a lock pinned to the trailing edge of the item. */
+  &::after {
+    content: url("chrome://global/skin/icons/security.svg");
+    -moz-context-properties: fill;
+    fill: currentColor;
+    position: absolute;
+    height: var(--icon-size);
+    width: var(--icon-size);
+    inset-inline-end: var(--space-large);
+    inset-block-start: 50%;
+    transform: translateY(-50%);
+  }
+}
+/** Browser icon picker END **/
+
+/** SRD rows control for Homepage START **/
+setting-group[groupid="homepage"] {
+  --select-max-width: fit-content;
+  --select-min-width: 15em;
+}
+/** SRD rows control for Homepage END **/
+
+/** SRD rows control for New Tab START **/
+setting-group[groupid="home"] {
+  --select-max-width: 17rem;
+}
+/** SRD rows control for New Tab END **/
+
+/** SRD Primary Password START **/
+#statusPrimaryPassword .primary-pw-status {
+  display: flex;
   align-items: center;
-  justify-items: center;
+  gap: var(--space-small);
 }
 
-.qr-code-box-image {
-  border-radius: 4px;
-  padding: 2px;
-  width: 80px;
-  flex: 0 0 auto;
+#statusPrimaryPassword .primary-pw-status-icon {
+  width: var(--size-item-small);
+  height: var(--size-item-small);
   -moz-context-properties: fill;
-  fill: currentColor;
+  fill: var(--icon-color-success);
 }
+/** SRD Primary Password END **/
 
-.qr-code-box-logo {
-  height: 18px;
-  position: absolute;
-}
+setting-group[groupid="aiFeatures"] {
+  --select-max-width: fit-content;
 
-.qr-code-title-label {
-  flex: 1 1 auto;
-}
-
-.qr-code-box-title {
-  font-size: 0.87em;
-  font-weight: normal;
-
-  text-align: center;
-
-  margin-block: 20px 0;
-  margin-inline: 40px;
-}
-
-.simple .qr-code-box-title {
-  margin-block: 0;
-  width: 296px;
-}
-
-.simple .qr-code-box {
-  padding-inline: var(--space-xlarge);
-  padding-block: 20px;
-}
-
-.simple .qr-code-box-image {
-  padding: 10px;
-}
-
-#moreFromMozillaCategory .qr-code-link {
-  font-size: 0.87em;
-}
-
-@media (prefers-color-scheme: dark) {
-  .qr-code-box:not([hidden="true"]) {
-    background-color: rgba(91, 91, 102, 0.45);
-  }
-
-  .qr-code-box-title {
-    color: #fbfbfe;
+  > moz-card > moz-fieldset::part(inputs) {
+    gap: var(--space-xlarge);
   }
 }
 
-#websiteAppearanceGroup {
-  display: block;
+#blockAiGroup {
+  /* aiBlockedMessage overlaps our border on purpose to avoid a corner seam; clip it so it doesn't paint over the border. */
+  overflow: hidden;
+
+  @media not (prefers-contrast) {
+    --block-ai-background-color: light-dark(color-mix(in srgb, currentColor 3%, transparent), color-mix(in srgb, currentColor 5%, transparent));
+    background-color: var(--block-ai-background-color);
+  }
 }
 
-#web-appearance-chooser {
+#aiBlockedMessage {
+  /* Overshoot the border by a hair, at odd zoom levels an exact match can round short and leave a gap. */
+  margin: calc(-1 * var(--space-large) - var(--box-border-width) - 1px);
+  margin-block-start: var(--space-medium);
+  border-radius: 0;
+  --message-bar-icon-container-border-radius-start-start: 0;
+  border-color: transparent;
+}
+
+#aiControlDefaultToggle {
+  --toggle-width: 40px;
+  --toggle-height: 20px;
+}
+
+.custom-model-save-row {
   display: flex;
-  justify-content: space-between;
-  gap: var(--space-large);
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-medium);
 }
 
-#web-appearance-chooser,
-#web-appearance-override-warning,
-#text-zoom-override-warning {
-  margin: var(--space-medium) 0;
-}
+.custom-model-save-confirmation {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-small);
+  min-inline-size: 0;
 
-#web-appearance-override-warning:not([hidden]) {
-  display: flex;
-}
-
-.web-appearance-choice {
-  width: 100%;
-  border: 1px solid var(--in-content-box-border-color);
-  background-color: var(--background-color-box);
-  color: var(--text-color);
-  border-radius: 4px;
-  overflow: clip;
-}
-
-.web-appearance-choice-image-container {
-  background-color: var(--button-background-color);
-  padding: var(--space-medium) 0;
-
-  .web-appearance-choice:hover > & {
-    background-color: var(--button-background-color-hover);
-  }
-
-  .web-appearance-choice:hover:active > & {
-    background-color: var(--button-background-color-active);
+  > span {
+    min-inline-size: 0;
   }
 }
 
-.web-appearance-choice img {
-  display: block;
-  margin: 0 auto;
-
-  border: 1px solid var(--in-content-box-border-color);
-  border-radius: 4px;
-  box-shadow: 0 0 2px 0 rgba(0, 0, 0, 0.2);
-
-  transform: scaleX(1);
-  content: url("chrome://browser/content/preferences/web-appearance-light.svg");
+.custom-model-save-confirmation-icon {
+  -moz-context-properties: fill;
+  fill: var(--icon-color-success);
+  width: var(--icon-size);
+  height: var(--icon-size);
 }
 
-.web-appearance-choice.dark img {
-  content: url("chrome://browser/content/preferences/web-appearance-dark.svg");
+.ai-controls-description {
+  --ai-controls-description-image-margin: calc(64px + var(--space-large));
+  --ai-controls-description-background-color: light-dark(var(--color-violet-0), var(--color-violet-90));
+  anchor-name: --ai-controls-description;
+
+  @media not (forced-colors) {
+    --card-background-color: var(--ai-controls-description-background-color);
+  }
+
+  > p {
+    margin: 0;
+    margin-inline-end: var(--ai-controls-description-image-margin);
+  }
+
+  > img {
+    position: fixed;
+    position-anchor: --ai-controls-description;
+    inset-block-end: anchor(end);
+    inset-inline-end: anchor(end);
+    margin-inline-end: var(--space-large);
+  }
 }
 
-.web-appearance-choice img:-moz-locale-dir(rtl) {
-  transform: scaleX(-1);
-}
-
-.web-appearance-choice-footer {
-  border-top: 1px solid var(--in-content-box-border-color);
-  padding: 4px 8px;
-  overflow-wrap: anywhere;
-  display: flex;
+setting-group[groupid="aiStatesDescription"] {
+  p,
+  ul {
+    margin: 0;
+  }
 }
 
 #translations-manage-install-list {
   height: 220px;
   overflow: auto;
   background-color: var(--background-color-box);
-  border: 1px solid var(--in-content-box-border-color);
-  border-radius: 4px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--border-radius-small);
   resize: vertical;
   margin: 4px 0;
 }
 
 .translations-manage-language:first-child {
-  border-bottom: 1px solid var(--in-content-box-border-color);
+  border-block-end: 1px solid var(--border-color);
   padding: 8px;
-  margin-bottom: 8px;
+  margin-block-end: 8px;
 }
 
 .translations-manage-language {
@@ -1482,9 +983,18 @@ richlistitem .text-link:hover {
   margin: var(--space-large) 0;
 }
 
+.translations-download-language-error {
+  background-color: var(--background-color-critical);
+}
+
 .hidden-category {
   display: none;
 }
+
+.nav-separator {
+  width: 100%;
+}
+
 /* Platform-specific tweaks & overrides */
 
 @media (-moz-platform: macos) {
@@ -1495,7 +1005,7 @@ richlistitem .text-link:hover {
   #browserUseCurrent,
   #browserUseBookmark,
   #browserUseBlank {
-    margin-top: 10px;
+    margin-block-start: 10px;
   }
 
   #privacyPrefs {
@@ -1534,19 +1044,117 @@ richlistitem .text-link:hover {
   margin: 0 0 var(--space-small);
 }
 
+.subsection-heading {
+  margin-block-end: var(--space-small);
+}
+
 .section-header-last {
   margin: 0 0 var(--space-large);
 }
 
+/* Small subtree */
+/* stylelint-disable-next-line stylelint-plugin-mozilla/no-has-selector */
 .search-header:has(.section-heading) {
   margin: 0;
 }
 
-/* Styles for the "sponsors support our mission" message and link on the Home tab */
-.mission-message {
+setting-pane[onsearchpane] {
   margin-block-start: var(--space-large);
+}
 
-  > a {
-    font-size: var(--font-size-small);
+/** SRD DNS over HTTPS START **/
+#dohProviderSelect {
+  --select-max-width: 235px;
+}
+/** SRD DNS over HTTPS END **/
+
+#browserContainersbox moz-message-bar {
+  margin-block-start: 0;
+}
+
+/** SRD Enhanced Tracking Protection START **/
+#etpBannerEl {
+  border-radius: var(--border-radius-large);
+  background-clip: content-box;
+  background-image:
+    url("chrome://browser/content/preferences/etp-advanced-banner.svg"),
+    radial-gradient(151.822% 149.985% at 50% -42.53%, rgba(174, 73, 236, 1), rgba(33, 3, 64, 1));
+  background-repeat: no-repeat;
+  background-position: center;
+  height: 128px;
+}
+
+@media (forced-colors: active) {
+  #etpBannerEl {
+    background-image: url("chrome://browser/content/preferences/etp-advanced-banner.svg");
+  }
+}
+
+#etpLevelWarning {
+  --promo-image-position: top;
+}
+
+#etpResetButtonGroup {
+  display: flex;
+  gap: var(--space-small);
+}
+/** SRD Enhanced Tracking Protection END **/
+
+#addresses-list-header,
+#payments-list-header,
+#passports-list-header {
+  --box-label-font-weight: var(--font-weight-heading);
+}
+
+#no-addresses-stored,
+#no-payments-stored,
+#no-passports-stored {
+  color: var(--text-color-deemphasized);
+}
+
+.box-header-bold {
+  --box-label-font-weight: var(--font-weight-heading);
+}
+
+/* box-header-bold only reaches the item's own label, so the second column
+   heading, which is slotted, has to be weighted on its own. */
+#notification-sites-list moz-box-item[slot="header"] [slot="actions"] {
+  font-weight: var(--font-weight-heading);
+}
+
+#containers-list {
+  --box-group-max-height: 525px;
+}
+
+.containers-identity-item {
+  --box-icon-start-fill: var(--identity-icon-color);
+  --box-icon-size: var(--icon-size-xlarge);
+
+  @media -moz-pref("browser.nova.enabled") {
+    --box-icon-start-fill: var(--identity-color);
+    --box-icon-padding: round(up, var(--space-small), 0.5px);
+  }
+}
+
+#site-containers-list {
+  --box-group-max-height: 500px;
+
+  container-select {
+    --select-min-width: 10em;
+    --select-max-width: 10em;
+  }
+}
+
+.products-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: var(--space-large);
+
+  moz-box-link {
+    margin-block-start: auto;
+  }
+
+  @media (max-width: 45em) {
+    grid-template-columns: 1fr;
   }
 }

@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -8,14 +6,14 @@
 #define MOZILLA_GFX_PersistentBUFFERPROVIDER_H
 
 #include "mozilla/Assertions.h"  // for MOZ_ASSERT, etc
-#include "mozilla/RefPtr.h"      // for RefPtr, already_AddRefed, etc
+#include "mozilla/RefCounted.h"
+#include "mozilla/RefPtr.h"  // for RefPtr, already_AddRefed, etc
+#include "mozilla/Vector.h"
+#include "mozilla/WeakPtr.h"
+#include "mozilla/gfx/Types.h"
 #include "mozilla/layers/ActiveResource.h"
 #include "mozilla/layers/LayersSurfaces.h"
 #include "mozilla/layers/LayersTypes.h"
-#include "mozilla/RefCounted.h"
-#include "mozilla/gfx/Types.h"
-#include "mozilla/Vector.h"
-#include "mozilla/WeakPtr.h"
 
 namespace mozilla {
 
@@ -49,6 +47,8 @@ class PersistentBufferProvider : public RefCounted<PersistentBufferProvider>,
 
   virtual bool IsShared() const { return false; }
   virtual bool IsAccelerated() const { return false; }
+  // Whether the canvas is drawn in another process.
+  virtual bool IsRemote() const { return false; }
 
   /**
    * Get a DrawTarget from the PersistentBufferProvider.
@@ -152,16 +152,18 @@ class PersistentBufferProviderBasic : public PersistentBufferProvider {
   RefPtr<gfx::SourceSurface> mSnapshot;
 };
 
-class PersistentBufferProviderAccelerated : public PersistentBufferProvider {
+class PersistentBufferProviderRemote : public PersistentBufferProvider {
  public:
-  MOZ_DECLARE_REFCOUNTED_VIRTUAL_TYPENAME(PersistentBufferProviderAccelerated,
+  MOZ_DECLARE_REFCOUNTED_VIRTUAL_TYPENAME(PersistentBufferProviderRemote,
                                           override)
 
-  static already_AddRefed<PersistentBufferProviderAccelerated> Create(
+  // aPreferAcceleration allows acceleration below the usual minimum size.
+  static already_AddRefed<PersistentBufferProviderRemote> Create(
       gfx::IntSize aSize, gfx::SurfaceFormat aFormat,
-      KnowsCompositor* aKnowsCompositor);
+      KnowsCompositor* aKnowsCompositor, bool aPreferAcceleration = false);
 
   bool IsAccelerated() const override { return true; }
+  bool IsRemote() const override { return true; }
 
   already_AddRefed<gfx::DrawTarget> BorrowDrawTarget(
       const gfx::IntRect& aPersistedRect) override;
@@ -189,10 +191,10 @@ class PersistentBufferProviderAccelerated : public PersistentBufferProvider {
       CompositableForwarder* aForwarder) override;
 
  protected:
-  explicit PersistentBufferProviderAccelerated(
+  explicit PersistentBufferProviderRemote(
       RemoteTextureOwnerId aRemoteTextureOwnerId,
       const RefPtr<TextureClient>& aTexture);
-  ~PersistentBufferProviderAccelerated() override;
+  ~PersistentBufferProviderRemote() override;
 
   void Destroy();
 

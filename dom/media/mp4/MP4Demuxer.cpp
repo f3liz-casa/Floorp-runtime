@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 2; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim:set ts=2 sw=2 sts=2 et cindent: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -9,8 +7,9 @@
 #include <stdint.h>
 
 #include <algorithm>
-#include <limits>
+#include <memory>
 
+#include "AOMDecoder.h"
 #include "AnnexB.h"
 #include "BufferStream.h"
 #include "H264.h"
@@ -26,12 +25,13 @@
 #include "mozilla/StaticPrefs_media.h"
 #include "nsPrintfCString.h"
 
-extern mozilla::LazyLogModule gMediaDemuxerLog;
-mozilla::LogModule* GetDemuxerLog() { return gMediaDemuxerLog; }
+#define LOG(arg, ...)                                                     \
+  DDMOZ_LOG_FMT(gMediaDemuxerLog, mozilla::LogLevel::Debug, "::{}: " arg, \
+                __func__, ##__VA_ARGS__)
 
-#define LOG(arg, ...)                                                 \
-  DDMOZ_LOG(gMediaDemuxerLog, mozilla::LogLevel::Debug, "::%s: " arg, \
-            __func__, ##__VA_ARGS__)
+#define LOGV(arg, ...)                                                      \
+  DDMOZ_LOG_FMT(gMediaDemuxerLog, mozilla::LogLevel::Verbose, "::{}: " arg, \
+                __func__, ##__VA_ARGS__)
 
 namespace mozilla {
 
@@ -66,7 +66,12 @@ class MP4TrackDemuxer : public MediaTrackDemuxer,
   void NotifyDataArrived();
 
  private:
-  already_AddRefed<MediaRawData> GetNextSample();
+  // Read sample from mIterator and do codec-specific keyframe check if
+  // required.
+  // If aKeyframeFlagWasWrong is not null, the out param indicates whether the
+  // check changed the keyframe flag.
+  Result<already_AddRefed<MediaRawData>, MediaResult> GetNextSample(
+      bool* aKeyframeFlagWasWrong = nullptr);
   void EnsureUpToDateIndex();
   void SetNextKeyFrameTime();
   RefPtr<MediaResource> mResource;
@@ -78,7 +83,7 @@ class MP4TrackDemuxer : public MediaTrackDemuxer,
   // Queued samples extracted by the demuxer, but not yet returned.
   RefPtr<MediaRawData> mQueuedSample;
   bool mNeedReIndex;
-  enum CodecType { kH264, kVP9, kAAC, kHEVC, kOther } mType = kOther;
+  enum CodecType { kH264, kVP9, kAV1, kAAC, kHEVC, kOther } mType = kOther;
 };
 
 MP4Demuxer::MP4Demuxer(MediaResource* aResource)
@@ -190,7 +195,7 @@ RefPtr<MP4Demuxer::InitPromise> MP4Demuxer::Init() {
         }
         continue;
       }
-      LOG("Created audio track demuxer for info (%s)",
+      LOG("Created audio track demuxer for info ({})",
           info.Ref()->ToString().get());
       RefPtr<MP4TrackDemuxer> demuxer =
           new MP4TrackDemuxer(mResource, std::move(info.Ref()),
@@ -230,7 +235,7 @@ RefPtr<MP4Demuxer::InitPromise> MP4Demuxer::Init() {
         }
         continue;
       }
-      LOG("Created video track demuxer for info (%s)",
+      LOG("Created video track demuxer for info ({})",
           info.Ref()->ToString().get());
       RefPtr<MP4TrackDemuxer> demuxer =
           new MP4TrackDemuxer(mResource, std::move(info.Ref()),
@@ -309,7 +314,7 @@ void MP4Demuxer::NotifyDataRemoved() {
 UniquePtr<EncryptionInfo> MP4Demuxer::GetCrypto() {
   UniquePtr<EncryptionInfo> crypto;
   if (!mCryptoInitData.IsEmpty()) {
-    crypto.reset(new EncryptionInfo{});
+    crypto = std::make_unique<EncryptionInfo>();
     crypto->AddInitData(u"cenc"_ns, mCryptoInitData);
   }
   return crypto;
@@ -324,7 +329,7 @@ MP4TrackDemuxer::MP4TrackDemuxer(MediaResource* aResource,
       mInfo(std::move(aInfo)),
       mIndex(new MP4SampleIndex(aIndices, mStream, mInfo->mTrackId,
                                 mInfo->IsAudio(), aTimeScale)),
-      mIterator(MakeUnique<SampleIterator>(mIndex)),
+      mIterator(std::make_unique<SampleIterator>(mIndex)),
       mNeedReIndex(true) {
   EnsureUpToDateIndex();  // Force update of index
 
@@ -344,6 +349,8 @@ MP4TrackDemuxer::MP4TrackDemuxer(MediaResource* aResource,
     }
   } else if (videoInfo && VPXDecoder::IsVP9(mInfo->mMimeType)) {
     mType = kVP9;
+  } else if (videoInfo && AOMDecoder::IsAV1(mInfo->mMimeType)) {
+    mType = kAV1;
   } else if (audioInfo && MP4Decoder::IsAAC(mInfo->mMimeType)) {
     mType = kAAC;
   } else if (videoInfo && MP4Decoder::IsHEVC(mInfo->mMimeType)) {
@@ -377,89 +384,223 @@ void MP4TrackDemuxer::EnsureUpToDateIndex() {
 
 RefPtr<MP4TrackDemuxer::SeekPromise> MP4TrackDemuxer::Seek(
     const TimeUnit& aTime) {
-  auto seekTime = aTime;
+  LOGV("Seek to {}", aTime.ToString());
   mQueuedSample = nullptr;
-
-  mIterator->Seek(seekTime);
-
-  // Check what time we actually seeked to.
+  bool oldKeyframeInfoWasWrong = false;
+  bool doExhaustiveScan = false;
+  SampleIterator currClosestIter(*mIterator);
+  RefPtr<MediaRawData> currClosestSample;
+  // If stss entries are accurate, mIterator will correctly seek to the last
+  // usable keyframe before the target time. Otherwise, falsely marked
+  // keyframes are detected in GetNextSample and the search continues.
+  // The result of the keyframe analysis is saved, so that mIterator->Seek
+  // will yield each false positive at most once.
+  // The loop retries earlier keyframe map entries until one is confirmed or
+  // there are none left.
   do {
-    RefPtr<MediaRawData> sample = GetNextSample();
-    if (!sample) {
-      return SeekPromise::CreateAndReject(NS_ERROR_DOM_MEDIA_END_OF_STREAM,
-                                          __func__);
+    mIterator->Seek(aTime);
+    auto next = GetNextSample(&oldKeyframeInfoWasWrong);
+    if (next.isErr()) {
+      auto error = next.unwrapErr();
+      if (error == nsresult::NS_ERROR_DOM_MEDIA_END_OF_STREAM) {
+        LOG("Seeked to keyframe map entry and hit End of Stream.");
+        break;
+      }
+      return SeekPromise::CreateAndReject(error, __func__);
     }
-    if (!sample->Size()) {
-      // This sample can't be decoded, continue searching.
+    if (oldKeyframeInfoWasWrong) {
+      LOG("Keyframe info was wrong, enable exhaustive scan");
+      doExhaustiveScan = true;
+    }
+    RefPtr<MediaRawData> sample = next.unwrap();
+    if (!sample->mKeyframe || !sample->Size()) {
       continue;
     }
-    if (sample->mKeyframe) {
-      MOZ_DIAGNOSTIC_ASSERT(sample->HasValidTime());
+    if (!doExhaustiveScan) {
       mQueuedSample = sample;
-      seekTime = mQueuedSample->mTime;
+      break;
+    } else {
+      currClosestSample = sample;
+      currClosestIter = *mIterator;
+      break;
     }
-  } while (!mQueuedSample);
+  } while (oldKeyframeInfoWasWrong);
+
+  // For exhaustive search, check all samples up to the next keyframe at or
+  // after the target time to ensure the seek resolves to the closest keyframe.
+  if (doExhaustiveScan || !mQueuedSample) {
+    mIterator->Seek(aTime);  // seek will reset and do nothing else
+    do {
+      auto next = GetNextSample();
+      if (next.isErr()) {
+        auto error = next.unwrapErr();
+        if (error == nsresult::NS_ERROR_DOM_MEDIA_END_OF_STREAM &&
+            currClosestSample) {
+          LOG("Exhaustive search hit End of Stream, use saved sample at {}",
+              currClosestSample->mTime.ToString());
+          break;
+        }
+        return SeekPromise::CreateAndReject(error, __func__);
+      }
+      RefPtr<MediaRawData> sample = next.unwrap();
+
+      if (!sample->Size() || !sample->mKeyframe) {
+        // This sample can't be decoded, continue searching.
+        continue;
+      }
+      if (sample->mTime == aTime || mInfo->IsAudio()) {
+        mQueuedSample = sample;
+        break;
+      }
+
+      if (!currClosestSample && sample->mTime > aTime) {
+        LOG("No keyframe before target, use keyframe at {}",
+            sample->mTime.ToString());
+        mQueuedSample = sample;
+        break;
+      } else if (!currClosestSample) {
+        currClosestSample = sample;
+        currClosestIter = *mIterator;
+        continue;
+      }
+
+      const auto oldTime = currClosestSample->mTime;
+      // If both are before the target, the later one is closer.
+      // Otherwise the earlier keyframe is preferred.
+      if (sample->mTime < aTime && oldTime < aTime && oldTime < sample->mTime) {
+        currClosestSample = sample;
+        currClosestIter = *mIterator;
+      } else if (sample->mTime < oldTime) {
+        currClosestSample = sample;
+        currClosestIter = *mIterator;
+      }
+      if (aTime < sample->mTime) {
+        LOG("Sample {} past target, use last saved sample at {}",
+            sample->mTime.ToString(), oldTime.ToString());
+        mQueuedSample = currClosestSample;
+        *mIterator = currClosestIter;
+        break;
+      }
+    } while (!mQueuedSample);
+  }
+  MOZ_ASSERT_DEBUG_OR_FUZZING(mQueuedSample || currClosestSample);
+
+  if (!mQueuedSample && currClosestSample) {
+    mQueuedSample = currClosestSample;
+    *mIterator = currClosestIter;
+  }
+
+  MOZ_ASSERT_DEBUG_OR_FUZZING(mQueuedSample->mKeyframe);
+  MOZ_ASSERT_DEBUG_OR_FUZZING(mQueuedSample->Size() > 0);
 
   SetNextKeyFrameTime();
 
-  return SeekPromise::CreateAndResolve(seekTime, __func__);
+  return SeekPromise::CreateAndResolve(mQueuedSample->mTime, __func__);
 }
 
-already_AddRefed<MediaRawData> MP4TrackDemuxer::GetNextSample() {
-  RefPtr<MediaRawData> sample = mIterator->GetNext();
-  if (!sample) {
-    return nullptr;
+Result<already_AddRefed<MediaRawData>, MediaResult>
+MP4TrackDemuxer::GetNextSample(bool* aKeyframeFlagWasWrong) {
+  auto next = mIterator->GetNext();
+  if (next.isErr()) {
+    return next;
   }
+  RefPtr<MediaRawData> sample = next.unwrap();
+
   if (mInfo->GetAsVideoInfo()) {
     sample->mExtraData = mInfo->GetAsVideoInfo()->mExtraData;
-    if (mType == kH264 && !sample->mCrypto.IsEncrypted()) {
-      H264::FrameType type = H264::GetFrameType(sample);
-      switch (type) {
-        case H264::FrameType::I_FRAME_IDR:
-        case H264::FrameType::I_FRAME_OTHER:
-        case H264::FrameType::OTHER: {
-          bool keyframe = type == H264::FrameType::I_FRAME_OTHER ||
-                          type == H264::FrameType::I_FRAME_IDR;
-          if (sample->mKeyframe != keyframe) {
-            NS_WARNING(nsPrintfCString("Frame incorrectly marked as %skeyframe "
-                                       "@ pts:%" PRId64 " dur:%" PRId64
-                                       " dts:%" PRId64,
-                                       keyframe ? "" : "non-",
+    if (Maybe<bool> knownKeyframe = mIndex->IsKeyframe(sample->mTime)) {
+      sample->mKeyframe = knownKeyframe.value();
+      if (aKeyframeFlagWasWrong) {
+        *aKeyframeFlagWasWrong = false;
+      }
+    } else {
+      const bool oldIsKeyframe = sample->mKeyframe;
+      if (mType == kH264 && !sample->mCrypto.IsEncrypted()) {
+        H264::FrameType type = H264::GetFrameType(sample);
+        switch (type) {
+          case H264::FrameType::I_FRAME_IDR:
+          case H264::FrameType::I_FRAME_OTHER:
+          case H264::FrameType::OTHER: {
+            bool keyframe = type == H264::FrameType::I_FRAME_IDR;
+            if (sample->mKeyframe != keyframe) {
+              NS_WARNING(nsPrintfCString(
+                             "Frame incorrectly marked as %skeyframe "
+                             "@ pts:%" PRId64 " dur:%" PRId64 " dts:%" PRId64,
+                             keyframe ? "" : "non-",
+                             sample->mTime.ToMicroseconds(),
+                             sample->mDuration.ToMicroseconds(),
+                             sample->mTimecode.ToMicroseconds())
+                             .get());
+              sample->mKeyframe = keyframe;
+            }
+            break;
+          }
+          case H264::FrameType::INVALID:
+            NS_WARNING(nsPrintfCString("Invalid H264 frame @ pts:%" PRId64
+                                       " dur:%" PRId64 " dts:%" PRId64,
                                        sample->mTime.ToMicroseconds(),
                                        sample->mDuration.ToMicroseconds(),
                                        sample->mTimecode.ToMicroseconds())
                            .get());
-            sample->mKeyframe = keyframe;
-          }
-          break;
+            // We could reject the sample now, however demuxer errors are fatal.
+            // So we keep the invalid frame, relying on the H264 decoder to
+            // handle the error later.
+            // TODO: make demuxer errors non-fatal.
+            break;
         }
-        case H264::FrameType::INVALID:
-          NS_WARNING(nsPrintfCString("Invalid H264 frame @ pts:%" PRId64
-                                     " dur:%" PRId64 " dts:%" PRId64,
-                                     sample->mTime.ToMicroseconds(),
-                                     sample->mDuration.ToMicroseconds(),
-                                     sample->mTimecode.ToMicroseconds())
+      } else if (mType == kHEVC && !sample->mCrypto.IsEncrypted()) {
+#ifdef MOZ_APPLEMEDIA
+        // VideoToolbox can return a bad data error if a CRA frame is the first
+        // sample after a seek. Only IDR_W_RADL/IDR_N_LP are safe starting
+        // points.
+        auto isKeyframe = H265::IsKeyFrame(sample);
+#else
+        // On non-Apple platforms, the other RAP types are acceptable.
+        auto isKeyframe = H265::IsRandomAccessPoint(sample);
+#endif
+        bool keyframe = isKeyframe.isOk() && isKeyframe.unwrap();
+        if (sample->mKeyframe != keyframe) {
+          NS_WARNING(nsPrintfCString(
+                         "HEVC frame incorrectly marked as %skeyframe "
+                         "@ pts:%" PRId64 " dur:%" PRId64 " dts:%" PRId64,
+                         keyframe ? "" : "non-", sample->mTime.ToMicroseconds(),
+                         sample->mDuration.ToMicroseconds(),
+                         sample->mTimecode.ToMicroseconds())
                          .get());
-          // We could reject the sample now, however demuxer errors are fatal.
-          // So we keep the invalid frame, relying on the H264 decoder to
-          // handle the error later.
-          // TODO: make demuxer errors non-fatal.
-          break;
+          sample->mKeyframe = keyframe;
+        }
+      } else if (mType == kVP9 && !sample->mCrypto.IsEncrypted()) {
+        bool keyframe = VPXDecoder::IsKeyframe(
+            Span<const uint8_t>(sample->Data(), sample->Size()),
+            VPXDecoder::Codec::VP9);
+        if (sample->mKeyframe != keyframe) {
+          NS_WARNING(nsPrintfCString(
+                         "Frame incorrectly marked as %skeyframe "
+                         "@ pts:%" PRId64 " dur:%" PRId64 " dts:%" PRId64,
+                         keyframe ? "" : "non-", sample->mTime.ToMicroseconds(),
+                         sample->mDuration.ToMicroseconds(),
+                         sample->mTimecode.ToMicroseconds())
+                         .get());
+          sample->mKeyframe = keyframe;
+        }
+      } else if (mType == kAV1 && !sample->mCrypto.IsEncrypted()) {
+        bool keyframe = AOMDecoder::IsKeyframe(
+            Span<const uint8_t>(sample->Data(), sample->Size()));
+        if (sample->mKeyframe != keyframe) {
+          NS_WARNING(nsPrintfCString(
+                         "Frame incorrectly marked as %skeyframe "
+                         "@ pts:%" PRId64 " dur:%" PRId64 " dts:%" PRId64,
+                         keyframe ? "" : "non-", sample->mTime.ToMicroseconds(),
+                         sample->mDuration.ToMicroseconds(),
+                         sample->mTimecode.ToMicroseconds())
+                         .get());
+          sample->mKeyframe = keyframe;
+        }
       }
-    } else if (mType == kVP9 && !sample->mCrypto.IsEncrypted()) {
-      bool keyframe = VPXDecoder::IsKeyframe(
-          Span<const uint8_t>(sample->Data(), sample->Size()),
-          VPXDecoder::Codec::VP9);
-      if (sample->mKeyframe != keyframe) {
-        NS_WARNING(nsPrintfCString(
-                       "Frame incorrectly marked as %skeyframe "
-                       "@ pts:%" PRId64 " dur:%" PRId64 " dts:%" PRId64,
-                       keyframe ? "" : "non-", sample->mTime.ToMicroseconds(),
-                       sample->mDuration.ToMicroseconds(),
-                       sample->mTimecode.ToMicroseconds())
-                       .get());
-        sample->mKeyframe = keyframe;
+      if (aKeyframeFlagWasWrong) {
+        *aKeyframeFlagWasWrong = sample->mKeyframe != oldIsKeyframe;
       }
+      mIterator->ConfirmCurrentIsKeyframe(sample->mKeyframe);
     }
   }
 
@@ -487,7 +628,8 @@ already_AddRefed<MediaRawData> MP4TrackDemuxer::GetNextSample() {
         totalMediaDurationIncludingTrimming.IsPositive()) {
       // Seek backward a bit.
       mIterator->Seek(sample->mTime - sample->mDuration);
-      RefPtr<MediaRawData> previousSample = mIterator->GetNext();
+      RefPtr<MediaRawData> previousSample =
+          mIterator->GetNext().unwrapOr(nullptr);
       if (previousSample) {
         TimeInterval fullPacketDuration{previousSample->mTime,
                                         previousSample->GetEndTime()};
@@ -497,11 +639,11 @@ already_AddRefed<MediaRawData> MP4TrackDemuxer::GetNextSample() {
       // Seek back so we're back at the original location -- there's no packet
       // left anyway.
       mIterator->Seek(sample->mTime);
-      RefPtr<MediaRawData> dummy = mIterator->GetNext();
+      RefPtr<MediaRawData> dummy = mIterator->GetNext().unwrapOr(nullptr);
     }
   }
 
-  if (MOZ_LOG_TEST(GetDemuxerLog(), LogLevel::Verbose)) {
+  if (MOZ_LOG_TEST(gMediaDemuxerLog, LogLevel::Verbose)) {
     bool isAudio = mInfo->GetAsAudioInfo();
     TimeUnit originalStart = TimeUnit::Invalid();
     TimeUnit originalEnd = TimeUnit::Invalid();
@@ -509,8 +651,8 @@ already_AddRefed<MediaRawData> MP4TrackDemuxer::GetNextSample() {
       originalStart = sample->mOriginalPresentationWindow->mStart;
       originalEnd = sample->mOriginalPresentationWindow->mEnd;
     }
-    LOG("%s packet demuxed (track id: %d): [%s,%s], duration: %s (original "
-        "time: [%s,%s])",
+    LOG("{} packet demuxed (track id: {}): [{},{}], duration: {} (original "
+        "time: [{},{}])",
         isAudio ? "Audio" : "Video", mInfo->mTrackId,
         sample->mTime.ToString().get(), sample->GetEndTime().ToString().get(),
         sample->mDuration.ToString().get(), originalStart.ToString().get(),
@@ -535,19 +677,24 @@ RefPtr<MP4TrackDemuxer::SamplesPromise> MP4TrackDemuxer::GetSamples(
     MOZ_ASSERT(!mQueuedSample);
     aNumSamples--;
   }
-  RefPtr<MediaRawData> sample;
-  while (aNumSamples && (sample = GetNextSample())) {
+  while (aNumSamples) {
+    auto next = GetNextSample();
+    if (next.isErr()) {
+      nsresult rv = next.inspectErr().Code();
+      if ((rv != NS_ERROR_DOM_MEDIA_END_OF_STREAM &&
+           rv != NS_ERROR_DOM_MEDIA_WAITING_FOR_DATA) ||
+          samples->GetSamples().IsEmpty()) {
+        return SamplesPromise::CreateAndReject(next.unwrapErr(), __func__);
+      }
+      break;
+    }
+    RefPtr<MediaRawData> sample = next.unwrap();
     if (!sample->Size()) {
       continue;
     }
     MOZ_DIAGNOSTIC_ASSERT(sample->HasValidTime());
     samples->AppendSample(std::move(sample));
     aNumSamples--;
-  }
-
-  if (samples->GetSamples().IsEmpty()) {
-    return SamplesPromise::CreateAndReject(NS_ERROR_DOM_MEDIA_END_OF_STREAM,
-                                           __func__);
   }
 
   if (mNextKeyframeTime.isNothing() ||
@@ -585,24 +732,50 @@ nsresult MP4TrackDemuxer::GetNextRandomAccessPoint(TimeUnit* aTime) {
 RefPtr<MP4TrackDemuxer::SkipAccessPointPromise>
 MP4TrackDemuxer::SkipToNextRandomAccessPoint(const TimeUnit& aTimeThreshold) {
   mQueuedSample = nullptr;
-  // Loop until we reach the next keyframe after the threshold.
-  uint32_t parsed = 0;
-  bool found = false;
-  RefPtr<MediaRawData> sample;
-  while (!found && (sample = GetNextSample())) {
-    parsed++;
+  uint32_t skipped = 0;
+  Maybe<SkipFailureHolder> failure;
+  SampleIterator savedIterator(*mIterator);
+  SampleLocation oldPos = mIterator->CurrentPosition();
+
+  // Skip to the next keyframe according to currently known keyframe map.
+  mIterator->TrySkipToNextKeyframe(aTimeThreshold);
+  auto next = GetNextSample();
+  skipped = AssertedCast<uint32_t>(
+      mIndex->NumSamplesBetween(oldPos, mIterator->CurrentPosition()));
+  if (next.isErr()) {
+    failure.emplace(next.unwrapErr(), skipped);
+  } else {
+    RefPtr<MediaRawData> sample = next.unwrap();
     MOZ_DIAGNOSTIC_ASSERT(sample->HasValidTime());
-    if (sample->mKeyframe && sample->mTime >= aTimeThreshold) {
-      found = true;
+    if (sample->mKeyframe) {
       mQueuedSample = sample;
     }
   }
-  SetNextKeyFrameTime();
-  if (found) {
-    return SkipAccessPointPromise::CreateAndResolve(parsed, __func__);
+  if (!mQueuedSample && !failure) {
+    // Fallback search from initial iterator position if skipping didn't work
+    *mIterator = savedIterator;
+    do {
+      auto next = GetNextSample();
+      if (next.isErr()) {
+        failure.emplace(next.unwrapErr(), skipped);
+        break;
+      }
+      skipped = AssertedCast<uint32_t>(
+          mIndex->NumSamplesBetween(oldPos, mIterator->CurrentPosition()));
+      RefPtr<MediaRawData> sample = next.unwrap();
+      MOZ_DIAGNOSTIC_ASSERT(sample->HasValidTime());
+      if (sample->mKeyframe && sample->mTime >= aTimeThreshold) {
+        mQueuedSample = sample;
+      }
+    } while (!mQueuedSample);
   }
-  SkipFailureHolder failure(NS_ERROR_DOM_MEDIA_END_OF_STREAM, parsed);
-  return SkipAccessPointPromise::CreateAndReject(std::move(failure), __func__);
+  MOZ_ASSERT_DEBUG_OR_FUZZING(mQueuedSample || failure);
+
+  SetNextKeyFrameTime();
+  if (failure.isSome()) {
+    return SkipAccessPointPromise::CreateAndReject(failure.extract(), __func__);
+  }
+  return SkipAccessPointPromise::CreateAndResolve(skipped, __func__);
 }
 
 TimeIntervals MP4TrackDemuxer::GetBuffered() {

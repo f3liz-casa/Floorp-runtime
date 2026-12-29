@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -8,6 +6,7 @@
 
 #include "mozilla/Components.h"
 #include "mozilla/IdentityCredentialRequestManager.h"
+#include "mozilla/StaticPrefs_dom.h"
 #include "mozilla/dom/IdentityNetworkHelpers.h"
 #include "mozilla/dom/NavigatorLogin.h"
 #include "mozilla/dom/WindowGlobalParent.h"
@@ -33,9 +32,15 @@ mozilla::ipc::IPCResult WebIdentityParent::RecvGetIdentityCredential(
     IdentityCredentialRequestOptions&& aOptions,
     const CredentialMediationRequirement& aMediationRequirement,
     bool aHasUserActivation, const GetIdentityCredentialResolver& aResolver) {
-  WindowGlobalParent* manager = static_cast<WindowGlobalParent*>(Manager());
+  if (!StaticPrefs::dom_security_credentialmanagement_identity_enabled()) {
+    aResolver(NS_ERROR_DOM_NOT_SUPPORTED_ERR);
+    return IPC_OK();
+  }
+  WindowGlobalParent* manager =
+      mozilla::ipc::ActorCast<WindowGlobalParent>(Manager());
   if (!manager) {
     aResolver(NS_ERROR_FAILURE);
+    return IPC_OK();
   }
   identity::GetCredentialInMainProcess(
       manager->DocumentPrincipal(), this, std::move(aOptions),
@@ -52,9 +57,15 @@ mozilla::ipc::IPCResult WebIdentityParent::RecvGetIdentityCredential(
 mozilla::ipc::IPCResult WebIdentityParent::RecvDisconnectIdentityCredential(
     const IdentityCredentialDisconnectOptions& aOptions,
     const DisconnectIdentityCredentialResolver& aResolver) {
-  WindowGlobalParent* manager = static_cast<WindowGlobalParent*>(Manager());
+  if (!StaticPrefs::dom_security_credentialmanagement_identity_enabled()) {
+    aResolver(NS_ERROR_DOM_NOT_SUPPORTED_ERR);
+    return IPC_OK();
+  }
+  WindowGlobalParent* manager =
+      mozilla::ipc::ActorCast<WindowGlobalParent>(Manager());
   if (!manager) {
     aResolver(NS_ERROR_FAILURE);
+    return IPC_OK();
   }
   identity::DisconnectInMainProcess(manager->DocumentPrincipal(), aOptions)
       ->Then(
@@ -66,9 +77,11 @@ mozilla::ipc::IPCResult WebIdentityParent::RecvDisconnectIdentityCredential(
 
 mozilla::ipc::IPCResult WebIdentityParent::RecvPreventSilentAccess(
     const PreventSilentAccessResolver& aResolver) {
-  WindowGlobalParent* manager = static_cast<WindowGlobalParent*>(Manager());
+  WindowGlobalParent* manager =
+      mozilla::ipc::ActorCast<WindowGlobalParent>(Manager());
   if (!manager) {
     aResolver(NS_ERROR_FAILURE);
+    return IPC_OK();
   }
   nsIPrincipal* principal = manager->DocumentPrincipal();
   if (principal) {
@@ -88,9 +101,11 @@ mozilla::ipc::IPCResult WebIdentityParent::RecvPreventSilentAccess(
 
 mozilla::ipc::IPCResult WebIdentityParent::RecvSetLoginStatus(
     LoginStatus aStatus, const SetLoginStatusResolver& aResolver) {
-  WindowGlobalParent* manager = static_cast<WindowGlobalParent*>(Manager());
+  WindowGlobalParent* manager =
+      mozilla::ipc::ActorCast<WindowGlobalParent>(Manager());
   if (!manager) {
     aResolver(NS_ERROR_FAILURE);
+    return IPC_OK();
   }
   nsIPrincipal* principal = manager->DocumentPrincipal();
   if (!principal) {
@@ -105,6 +120,10 @@ mozilla::ipc::IPCResult WebIdentityParent::RecvSetLoginStatus(
 mozilla::ipc::IPCResult WebIdentityParent::RecvResolveContinuationWindow(
     nsCString&& aToken, IdentityResolveOptions&& aOptions,
     const ResolveContinuationWindowResolver& aResolver) {
+  if (!StaticPrefs::dom_security_credentialmanagement_identity_enabled()) {
+    aResolver(NS_ERROR_DOM_NOT_SUPPORTED_ERR);
+    return IPC_OK();
+  }
   // Pass the resolution on to the ICRM to handle it.
   // Faithfully convey its error in resolution.
   IdentityCredentialRequestManager* requestManager =
@@ -120,6 +139,10 @@ mozilla::ipc::IPCResult WebIdentityParent::RecvResolveContinuationWindow(
 
 mozilla::ipc::IPCResult WebIdentityParent::RecvIsActiveContinuationWindow(
     const IsActiveContinuationWindowResolver& aResolver) {
+  if (!StaticPrefs::dom_security_credentialmanagement_identity_enabled()) {
+    aResolver(false);
+    return IPC_OK();
+  }
   IdentityCredentialRequestManager* requestManager =
       IdentityCredentialRequestManager::GetInstance();
   if (!requestManager) {
@@ -272,7 +295,7 @@ RefPtr<GetIPCIdentityCredentialPromise> DiscoverFromExternalSourceInMainProcess(
         },
         StaticPrefs::
             dom_security_credentialmanagement_identity_reject_delay_duration_ms(),
-        nsITimer::TYPE_ONE_SHOT, "IdentityCredentialTimeoutCallback");
+        nsITimer::TYPE_ONE_SHOT, "IdentityCredentialTimeoutCallback"_ns);
     if (NS_WARN_IF(NS_FAILED(rv))) {
       result->Reject(NS_ERROR_FAILURE, __func__);
       return result.forget();

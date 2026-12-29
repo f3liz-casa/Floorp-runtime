@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -160,9 +158,9 @@ class Context final : public SafeRefCounted<Context>, public Stringifyable {
   void AddActivity(Activity& aActivity);
   void RemoveActivity(Activity& aActivity);
 
-  // Tell the Context that some state information has been orphaned in the
-  // data store and won't be cleaned up.  The Context will leave the marker
-  // in place to trigger cleanup the next times its opened.
+  // Tell the Context that some body files could not be deleted and are now
+  // unknown to the database.  The Context will leave the marker in place to
+  // trigger their cleanup the next time it's opened.
   void NoteOrphanedData();
 
  private:

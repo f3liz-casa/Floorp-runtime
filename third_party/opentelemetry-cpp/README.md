@@ -7,6 +7,7 @@ Status](https://github.com/open-telemetry/opentelemetry-cpp/actions/workflows/ci
 [![Release](https://img.shields.io/github/v/release/open-telemetry/opentelemetry-cpp?include_prereleases&style=)](https://github.com/open-telemetry/opentelemetry-cpp/releases/)
 [![FOSSA License Status](https://app.fossa.com/api/projects/custom%2B162%2Fgithub.com%2Fopen-telemetry%2Fopentelemetry-cpp.svg?type=shield&issueType=license)](https://app.fossa.com/projects/custom%2B162%2Fgithub.com%2Fopen-telemetry%2Fopentelemetry-cpp?ref=badge_shield&issueType=license)
 [![FOSSA Security Status](https://app.fossa.com/api/projects/custom%2B162%2Fgithub.com%2Fopen-telemetry%2Fopentelemetry-cpp.svg?type=shield&issueType=security)](https://app.fossa.com/projects/custom%2B162%2Fgithub.com%2Fopen-telemetry%2Fopentelemetry-cpp?ref=badge_shield&issueType=security)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/open-telemetry/opentelemetry-cpp/badge)](https://scorecard.dev/viewer/?uri=github.com/open-telemetry/opentelemetry-cpp)
 
 The C++ [OpenTelemetry](https://opentelemetry.io/) client.
 
@@ -27,6 +28,7 @@ C++ standards:
 * ISO/IEC 14882:2014 (C++14)
 * ISO/IEC 14882:2017 (C++17)
 * ISO/IEC 14882:2020 (C++20)
+* ISO/IEC 14882:2024 (C++23)
 
 Any exceptions to this are noted in the individual `README.md` files.
 
@@ -36,16 +38,16 @@ of the current project.
 
 ## Supported Development Platforms
 
- Our CI pipeline builds and tests on following `x86-64` platforms:
+Our CI pipeline builds and tests on the following platforms:
 
-| Platform                                                            |   Build type  |
-|---------------------------------------------------------------------|---------------|
-| ubuntu-22.04 (GCC 10, GCC 12, Clang 14)                             | CMake, Bazel  |
-| ubuntu-20.04 (GCC 9.4.0 - default compiler)                         | CMake, Bazel  |
-| ubuntu-20.04 (GCC 9.4.0 with -std=c++14/17/20 flags)                | CMake, Bazel  |
-| macOS 12.7 (Xcode 14.2)                                             | Bazel         |
-| Windows Server 2019 (Visual Studio Enterprise 2019)                 | CMake, Bazel  |
-| Windows Server 2022 (Visual Studio Enterprise 2022)                 | CMake         |
+| Platform            | Architecture | Build type   |
+|---------------------|--------------|--------------|
+| Ubuntu 22.04        | x86-64       | CMake        |
+| Ubuntu 24.04        | x86-64       | CMake, Bazel |
+| macOS 14            | arm64        | CMake        |
+| macOS 15            | arm64        | Bazel        |
+| Windows Server 2022 | x86-64       | CMake, Bazel |
+| Windows Server 2025 | x86-64       | CMake        |
 
 In general, the code shipped from this repository should build on all platforms
 having C++ compiler with [supported C++ standards](#supported-c-versions).
@@ -58,6 +60,17 @@ license requirements.
 ## Installation
 
 Please refer to [INSTALL.md](./INSTALL.md).
+
+### Bazel Central Registry
+
+This project is available in the [Bazel Central Registry (BCR)](https://github.com/bazelbuild/bazel-central-registry/tree/main/modules/opentelemetry-cpp).
+To use it with Bazel, add the following to your `MODULE.bazel` file:
+
+```python
+bazel_dep(name = "opentelemetry-cpp", version = "x.y.z")
+```
+
+For the latest version, see [BCR: opentelemetry-cpp](https://github.com/bazelbuild/bazel-central-registry/tree/main/modules/opentelemetry-cpp).
 
 ## Getting Started
 
@@ -79,38 +92,47 @@ contributors' availability. Check the [OpenTelemetry community
 calendar](https://github.com/open-telemetry/community#calendar)
 for specific dates and Zoom meeting links.
 
-Meeting notes are available as a public [Google
-doc](https://docs.google.com/document/d/1i1E4-_y4uJ083lCutKGDhkpi3n4_e774SBLi9hPLocw/edit?usp=sharing).
-For edit access, get in touch on
-[Slack](https://cloud-native.slack.com/archives/C01N3AT62SJ).
+Meeting notes are available as a public
+[Google doc](https://docs.google.com/document/d/1rdF6GZcCqH9huo3oqur5x_McsPS_qQ9OPSRFjIqndm8/edit?usp=sharing).
+
+For edit access, get in touch on the
+[#otel-cpp](https://cloud-native.slack.com/archives/C01N3AT62SJ)
+channel on CNCF Slack. If you are new to the CNCF Slack community,
+you can [create an account](https://slack.cncf.io/).
+
+The meeting is open for all to join. We invite everyone to join our meeting,
+regardless of your experience level. Whether you're a seasoned OpenTelemetry
+developer, just starting your journey, or simply curious about the work we do,
+you're more than welcome to participate!
 
 ### Maintainers
 
+* [Doug Barker](https://github.com/dbarker)
 * [Ehsan Saei](https://github.com/esigo)
 * [Lalit Kumar Bhasin](https://github.com/lalitb), Microsoft
 * [Marc Alff](https://github.com/marcalff), Oracle
-* [Tom Tan](https://github.com/ThomsonTan), Microsoft
 
 For more information about the maintainer role, see the [community repository](https://github.com/open-telemetry/community/blob/main/guides/contributor/membership.md#maintainer).
 
 ### Approvers
 
-* [Doug Barker](https://github.com/dbarker)
-* [Josh Suereth](https://github.com/jsuereth), Google
-* [Pranav Sharma](https://github.com/psx95), Google
-* [WenTao Ou](https://github.com/owent), Tencent
+* [Mateen Anjum](https://github.com/mateenali66)
+* [Tom Tan](https://github.com/ThomsonTan)
+* [WenTao Ou](https://github.com/owent)
 
 For more information about the approver role, see the [community repository](https://github.com/open-telemetry/community/blob/main/guides/contributor/membership.md#approver).
 
-### Emeritus Maintainer/Approver/Triager
+### Emeritus
 
-* [Alolita Sharma](https://github.com/alolita)
-* [Emil Mikulic](https://github.com/g-easy)
-* [Jodee Varney](https://github.com/jodeev)
-* [Johannes Tax](https://github.com/pyohannes)
-* [Max Golovanov](https://github.com/maxgolov)
-* [Reiley Yang](https://github.com/reyang)
-* [Ryan Burn](https://github.com/rnburn)
+* [Alolita Sharma](https://github.com/alolita), Triager
+* [Emil Mikulic](https://github.com/g-easy), Maintainer
+* [Jodee Varney](https://github.com/jodeev), Triager
+* [Johannes Tax](https://github.com/pyohannes), Approver
+* [Josh Suereth](https://github.com/jsuereth), Approver
+* [Max Golovanov](https://github.com/maxgolov), Approver
+* [Pranav Sharma](https://github.com/psx95), Approver
+* [Reiley Yang](https://github.com/reyang), Maintainer
+* [Ryan Burn](https://github.com/rnburn), Approver
 
 For more information about the emeritus role, see the [community repository](https://github.com/open-telemetry/community/blob/main/guides/contributor/membership.md#emeritus-maintainerapprovertriager).
 

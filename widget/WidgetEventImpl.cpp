@@ -1,7 +1,8 @@
-/* -*- Mode: C++; tab-width: 2; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+
+#include <fmt/format.h>
 
 #include "BasicEvents.h"
 #include "ContentEvents.h"
@@ -11,16 +12,17 @@
 #include "TextEventDispatcher.h"
 #include "TextEvents.h"
 #include "TouchEvents.h"
-
 #include "mozilla/EventForwards.h"
 #include "mozilla/EventStateManager.h"
-#include "mozilla/InternalMutationEvent.h"
 #include "mozilla/Maybe.h"
 #include "mozilla/Preferences.h"
 #include "mozilla/StaticPrefs_dom.h"
 #include "mozilla/StaticPrefs_mousewheel.h"
 #include "mozilla/StaticPrefs_ui.h"
+#include "mozilla/Utf16.h"
 #include "mozilla/WritingModes.h"
+#include "mozilla/dom/CSSAnimation.h"
+#include "mozilla/dom/CSSTransition.h"
 #include "mozilla/dom/KeyboardEventBinding.h"
 #include "mozilla/dom/MouseEventBinding.h"
 #include "mozilla/dom/WheelEventBinding.h"
@@ -31,12 +33,13 @@
 #include "nsIDragSession.h"
 #include "nsMathUtils.h"
 #include "nsPrintfCString.h"
+#include "nsUnicharUtils.h"
 
 #if defined(XP_WIN)
+#  include "WinUtils.h"
+#  include "npapi.h"
 #  include "windef.h"
 #  include "winnetwk.h"
-#  include "npapi.h"
-#  include "WinUtils.h"
 #endif  // #if defined (XP_WIN)
 
 #if defined(MOZ_WIDGET_GTK) || defined(XP_MACOSX)
@@ -55,7 +58,7 @@ const char* ToChar(EventMessage aEventMessage) {
   case aMessage:                   \
     return #aMessage;
 
-#include "mozilla/EventMessageList.h"
+#include "mozilla/EventMessageList.inc"
 
 #undef NS_EVENT_MESSAGE
     default:
@@ -111,7 +114,6 @@ bool IsForbiddenDispatchingToNonElementContent(EventMessage aMessage) {
     case eMouseLeave:
     case eMouseTouchDrag:
     case eMouseLongTap:
-    case eMouseExploreByTouch:
     // Pointer event target should be an Element node
     case ePointerClick:
     case ePointerAuxClick:
@@ -122,7 +124,6 @@ bool IsForbiddenDispatchingToNonElementContent(EventMessage aMessage) {
     case ePointerOut:
     case ePointerEnter:
     case ePointerLeave:
-    case ePointerRawUpdate:
     case ePointerCancel:
     case ePointerGotCapture:
     case ePointerLostCapture:
@@ -174,12 +175,84 @@ bool IsForbiddenDispatchingToNonElementContent(EventMessage aMessage) {
     case eTouchPointerCancel:
       return true;
 
+    case ePointerRawUpdate:
+    // eMouseRawUpdate and eTouchRawUpdate are internal event messages to
+    // dispatch ePointerRawUpdate. However, somebody may use this method to
+    // consider the event target before converting the event to
+    // ePointerRawUpdate. Therefore, we need to return the same value as
+    // ePointerRawUpdate for them.
     case eMouseRawUpdate:
     case eTouchRawUpdate:
-      MOZ_ASSERT_UNREACHABLE(
-          "Internal raw update events shouldn't be dispatched to the DOM");
       return true;
 
+    default:
+      return false;
+  }
+}
+
+bool IsValidMessageForIPC(EventMessage aMessage, EventClassID aClassID) {
+  switch (aMessage) {
+    case eKeyDown:
+    case eKeyUp:
+    case eKeyPress:
+      return aClassID == eKeyboardEventClass;
+    case eMouseMove:
+    case eMouseUp:
+    case eMouseDown:
+    case eMouseEnterIntoWidget:
+    case eMouseExitFromWidget:
+    case eMouseDoubleClick:
+    case eMouseActivate:
+    case eMouseOver:
+    case eMouseOut:
+    case eMouseHitTest:
+    case eMouseEnter:
+    case eMouseLeave:
+    case eMouseTouchDrag:
+    case eMouseLongTap:
+      return aClassID == eMouseEventClass;
+    case eWheel:
+    case eWheelOperationStart:
+    case eWheelOperationEnd:
+      return aClassID == eWheelEventClass;
+    case eDragEnter:
+    case eDragOver:
+    case eDragExit:
+    case eDrag:
+    case eDragEnd:
+    case eDragStart:
+    case eDrop:
+    case eDragLeave:
+      return aClassID == eDragEventClass;
+    case ePointerMove:
+    case ePointerUp:
+    case ePointerDown:
+    case ePointerOver:
+    case ePointerOut:
+    case ePointerEnter:
+    case ePointerLeave:
+    case ePointerCancel:
+    case ePointerRawUpdate:
+    case ePointerGotCapture:
+    case ePointerLostCapture:
+    case ePointerClick:
+    case ePointerAuxClick:
+    case eContextMenu:
+      return aClassID == ePointerEventClass;
+    case eTouchStart:
+    case eTouchMove:
+    case eTouchEnd:
+    case eTouchCancel:
+    case eTouchPointerCancel:
+      return aClassID == eTouchEventClass;
+    case eCompositionStart:
+    case eCompositionEnd:
+    case eCompositionChange:
+    case eCompositionCommitAsIs:
+    case eCompositionCommit:
+      return aClassID == eCompositionEventClass;
+    case eSetSelection:
+      return aClassID == eSelectionEventClass;
     default:
       return false;
   }
@@ -195,10 +268,12 @@ const char* ToChar(EventClassID aEventClassID) {
   case e##aName##Class:                \
     return "e" #aName "Class";
 
-#include "mozilla/EventClassList.h"
+#include "mozilla/EventClassList.inc"
 
 #undef NS_EVENT_CLASS
 #undef NS_ROOT_EVENT_CLASS
+    case eEventClassUninitialized:
+      return "eEventClassUninitialized";
     default:
       return "illegal event class ID";
   }
@@ -260,7 +335,7 @@ const char* ToChar(Command aCommand) {
   case Command::aName:                           \
     return "Command::" #aName;
 
-#include "mozilla/CommandList.h"
+#include "mozilla/CommandList.inc"
 
 #undef NS_DEFINE_COMMAND
 #undef NS_DEFINE_COMMAND_WITH_PARAM
@@ -278,7 +353,7 @@ const nsCString GetDOMKeyCodeName(uint32_t aKeyCode) {
   case aDOMKeyCode:                            \
     return nsLiteralCString(#aDOMKeyName);
 
-#include "mozilla/VirtualKeyCodeList.h"
+#include "mozilla/VirtualKeyCodeList.inc"
 
 #undef NS_DEFINE_VK
 #undef NS_DISALLOW_SAME_KEYCODE
@@ -292,17 +367,13 @@ const nsCString GetDOMKeyCodeName(uint32_t aKeyCode) {
  * non class method implementation
  ******************************************************************************/
 
-static nsTHashMap<nsDepCharHashKey, Command>* sCommandHashtable = nullptr;
+static nsTHashMap<nsCStringHashKey, Command>* sCommandHashtable = nullptr;
 
-Command GetInternalCommand(const char* aCommandName,
+Command GetInternalCommand(const nsACString& aCommandName,
                            const nsCommandParams* aCommandParams) {
-  if (!aCommandName) {
-    return Command::DoNothing;
-  }
-
   // Special cases for "cmd_align".  It's mapped to multiple internal commands
   // with additional param.  Therefore, we cannot handle it with the hashtable.
-  if (!strcmp(aCommandName, "cmd_align")) {
+  if (aCommandName.EqualsLiteral("cmd_align")) {
     if (!aCommandParams) {
       // Note that if this is called by EditorCommand::IsCommandEnabled(),
       // it cannot set aCommandParams.  So, don't warn in this case even though
@@ -338,15 +409,15 @@ Command GetInternalCommand(const char* aCommandName,
   }
 
   if (!sCommandHashtable) {
-    sCommandHashtable = new nsTHashMap<nsDepCharHashKey, Command>();
+    sCommandHashtable = new nsTHashMap<nsCStringHashKey, Command>();
 #define NS_DEFINE_COMMAND(aName, aCommandStr) \
-  sCommandHashtable->InsertOrUpdate(#aCommandStr, Command::aName);
+  sCommandHashtable->InsertOrUpdate(#aCommandStr ""_ns, Command::aName);
 
 #define NS_DEFINE_COMMAND_WITH_PARAM(aName, aCommandStr, aParam)
 
 #define NS_DEFINE_COMMAND_NO_EXEC_COMMAND(aName)
 
-#include "mozilla/CommandList.h"
+#include "mozilla/CommandList.inc"
 
 #undef NS_DEFINE_COMMAND
 #undef NS_DEFINE_COMMAND_WITH_PARAM
@@ -371,7 +442,7 @@ Command GetInternalCommand(const char* aCommandName,
     return const_cast<WidgetEvent*>(this)->As##aName();        \
   }
 
-#include "mozilla/EventClassList.h"
+#include "mozilla/EventClassList.inc"
 
 #undef NS_EVENT_CLASS
 #undef NS_ROOT_EVENT_CLASS
@@ -492,7 +563,6 @@ bool WidgetEvent::CanBeSentToRemoteProcess() const {
     case eMouseDown:
     case eMouseUp:
     case eMouseMove:
-    case eMouseExploreByTouch:
     case eContextMenu:
     case eMouseEnterIntoWidget:
     case eMouseExitFromWidget:
@@ -611,23 +681,6 @@ bool WidgetEvent::IsBlockedForFingerprintingResistance() const {
               keyboardEvent->mKeyNameIndex == KEY_NAME_INDEX_Control ||
               keyboardEvent->mKeyNameIndex == KEY_NAME_INDEX_AltGraph);
     }
-    case ePointerEventClass: {
-      if (IsPointerEventMessageOriginallyMouseEventMessage(mMessage)) {
-        return false;
-      }
-
-      if (SPOOFED_MAX_TOUCH_POINTS > 0) {
-        return false;
-      }
-
-      const WidgetPointerEvent* pointerEvent = AsPointerEvent();
-
-      // We suppress the pointer events if it is not primary for fingerprinting
-      // resistance. It is because of that we want to spoof any pointer event
-      // into a mouse pointer event and the mouse pointer event only has
-      // isPrimary as true.
-      return !pointerEvent->mIsPrimary;
-    }
     default:
       return false;
   }
@@ -692,7 +745,7 @@ void WidgetEvent::PreventDefault(bool aCalledByDefaultHandler,
     }
     if (aPrincipal) {
       nsAutoString addonId;
-      Unused << NS_WARN_IF(NS_FAILED(aPrincipal->GetAddonId(addonId)));
+      (void)NS_WARN_IF(NS_FAILED(aPrincipal->GetAddonId(addonId)));
       if (!addonId.IsEmpty()) {
         // Ignore the case that it's called by a web extension.
         return;
@@ -789,31 +842,21 @@ int32_t WidgetPointerHelper::GetValidTiltValue(int32_t aTilt) {
 
 // static
 double WidgetPointerHelper::GetValidAltitudeAngle(double aAltitudeAngle) {
-  if (MOZ_LIKELY(aAltitudeAngle >= 0.0 && aAltitudeAngle <= kHalfPi)) {
-    return aAltitudeAngle;
+  if (!std::isfinite(aAltitudeAngle)) {
+    return 0.0;
   }
-  while (aAltitudeAngle > kHalfPi) {
-    aAltitudeAngle -= kHalfPi;
-  }
-  while (aAltitudeAngle < 0.0) {
-    aAltitudeAngle += kHalfPi;
-  }
-  MOZ_ASSERT(aAltitudeAngle >= 0.0 && aAltitudeAngle <= kHalfPi);
-  return aAltitudeAngle;
+  return std::clamp(aAltitudeAngle, 0.0, kHalfPi);
 }
 
 // static
 double WidgetPointerHelper::GetValidAzimuthAngle(double aAzimuthAngle) {
-  if (MOZ_LIKELY(aAzimuthAngle >= 0.0 && aAzimuthAngle <= kDoublePi)) {
-    return aAzimuthAngle;
+  if (!std::isfinite(aAzimuthAngle)) {
+    return 0.0;
   }
-  while (aAzimuthAngle > kDoublePi) {
-    aAzimuthAngle -= kDoublePi;
-  }
-  while (aAzimuthAngle < 0.0) {
+  aAzimuthAngle = std::fmod(aAzimuthAngle, kDoublePi);
+  if (aAzimuthAngle < 0.0) {
     aAzimuthAngle += kDoublePi;
   }
-  MOZ_ASSERT(aAzimuthAngle >= 0.0 && aAzimuthAngle <= kDoublePi);
   return aAzimuthAngle;
 }
 
@@ -999,11 +1042,10 @@ float WidgetMouseEventBase::ComputeMouseButtonPressure() const {
       }
       break;
     default:
-      NS_ASSERTION(false,
-                   nsFmtCString(FMT_STRING("This method is not designed for "
-                                           "{}, implement the case explicitly"),
-                                ToChar(mMessage))
-                       .get());
+      NS_ASSERTION(false, nsFmtCString("This method is not designed for "
+                                       "{}, implement the case explicitly",
+                                       ToChar(mMessage))
+                              .get());
   }
   switch (mInputSource) {
     // The caller must want to handle these cases.
@@ -1101,6 +1143,25 @@ void WidgetMouseEvent::AssertContextMenuEventButtonConsistency() const {
 }
 #endif
 
+void WidgetMouseEventCommand::Run(nsIWidget* aRootWidget) {
+  MOZ_ASSERT(*this, "Should only be called on non-void command.");
+  if (mContentCommand) {
+    MOZ_ASSERT(!mBrowserCommand,
+               "Only one of mContentCommand/mBrowserCommand should be set.");
+    WidgetContentCommandEvent contentCommandEvent(true, mContentCommand,
+                                                  aRootWidget);
+    widget::TextEventDispatcher* dispatcher =
+        aRootWidget->GetTextEventDispatcher();
+    if (NS_WARN_IF(!dispatcher)) {
+      return;
+    }
+    dispatcher->DispatchContentCommandEvent(contentCommandEvent);
+    return;
+  }
+  WidgetCommandEvent commandEvent(true, mBrowserCommand, aRootWidget);
+  aRootWidget->DispatchEvent(&commandEvent);
+}
+
 /******************************************************************************
  * mozilla::WidgetDragEvent (MouseEvents.h)
  ******************************************************************************/
@@ -1196,14 +1257,14 @@ double WidgetWheelEvent::OverriddenDeltaY() const {
 
 #define NS_DEFINE_KEYNAME(aCPPName, aDOMKeyName) (u"" aDOMKeyName),
 const char16_t* const WidgetKeyboardEvent::kKeyNames[] = {
-#include "mozilla/KeyNameList.h"
+#include "mozilla/KeyNameList.inc"
 };
 #undef NS_DEFINE_KEYNAME
 
 #define NS_DEFINE_PHYSICAL_KEY_CODE_NAME(aCPPName, aDOMCodeName) \
   (u"" aDOMCodeName),
 const char16_t* const WidgetKeyboardEvent::kCodeNames[] = {
-#include "mozilla/PhysicalKeyCodeNameList.h"
+#include "mozilla/PhysicalKeyCodeNameList.inc"
 };
 #undef NS_DEFINE_PHYSICAL_KEY_CODE_NAME
 
@@ -1304,6 +1365,12 @@ bool WidgetKeyboardEvent::ExecuteEditCommands(NativeKeyBindingsType aType,
     return false;
   }
 
+  // If this is a reply event, we shouldn't execute the native key bindings in
+  // the parent process.
+  if (NS_WARN_IF(IsHandledInRemoteProcess())) {
+    return false;
+  }
+
   if (!IsEditCommandsInitializedRef(aType)) {
     Maybe<WritingMode> writingMode;
     if (RefPtr<widget::TextEventDispatcher> textEventDispatcher =
@@ -1351,6 +1418,13 @@ bool WidgetKeyboardEvent::ShouldCauseKeypressEvents() const {
   }
 }
 
+static bool AcceptableCharForShortcutKey(uint32_t aCharCode) {
+  constexpr static uint32_t kCharCodeDEL = 0x7F;
+  return aCharCode >= ' ' && aCharCode != kCharCodeDEL &&
+         // KeyEventHandler does not support surrogate pairs.
+         IsInBMP(aCharCode);
+}
+
 static bool HasASCIIDigit(const ShortcutKeyCandidateArray& aCandidates) {
   for (uint32_t i = 0; i < aCandidates.Length(); ++i) {
     uint32_t ch = aCandidates[i].mCharCode;
@@ -1360,17 +1434,42 @@ static bool HasASCIIDigit(const ShortcutKeyCandidateArray& aCandidates) {
 }
 
 static bool CharsCaseInsensitiveEqual(uint32_t aChar1, uint32_t aChar2) {
-  return aChar1 == aChar2 || (IS_IN_BMP(aChar1) && IS_IN_BMP(aChar2) &&
+  return aChar1 == aChar2 || (IsInBMP(aChar1) && IsInBMP(aChar2) &&
                               ToLowerCase(static_cast<char16_t>(aChar1)) ==
                                   ToLowerCase(static_cast<char16_t>(aChar2)));
 }
 
 static bool IsCaseChangeableChar(uint32_t aChar) {
-  return IS_IN_BMP(aChar) && ToLowerCase(static_cast<char16_t>(aChar)) !=
-                                 ToUpperCase(static_cast<char16_t>(aChar));
+  return IsInBMP(aChar) && ToLowerCase(static_cast<char16_t>(aChar)) !=
+                               ToUpperCase(static_cast<char16_t>(aChar));
 }
 
-void WidgetKeyboardEvent::GetShortcutKeyCandidates(
+static Maybe<uint32_t> IndexOfCharCaseInsensitive(
+    const ShortcutKeyCandidateArray& aCandidates, uint32_t aCharCode,
+    const Maybe<ShortcutKeyCandidate::ShiftState>& aShiftState = Nothing()) {
+  for (const uint32_t index : IntegerRange(aCandidates.Length())) {
+    const auto& candidate = aCandidates[index];
+    if (aShiftState && candidate.mShiftState != aShiftState.value()) {
+      continue;
+    }
+    if (CharsCaseInsensitiveEqual(candidate.mCharCode, aCharCode)) {
+      return Some(index);
+    }
+  }
+  return Nothing();
+}
+
+static bool ContainsCharCaseInsensitive(
+    const ShortcutKeyCandidateArray& aCandidates, uint32_t aCharCode,
+    const Maybe<ShortcutKeyCandidate::ShiftState>& aShiftState = Nothing()) {
+  return IndexOfCharCaseInsensitive(aCandidates, aCharCode, aShiftState)
+      .isSome();
+}
+
+LazyLogModule gShortcutKeyCandidateLog("ShortcutKeyCandidates");
+
+void WidgetKeyboardEvent::GetShortcutKeyCandidatesInternal(
+    ShortcutKeyPriority aPriority,
     ShortcutKeyCandidateArray& aCandidates) const {
   MOZ_ASSERT(aCandidates.IsEmpty(), "aCandidates must be empty");
 
@@ -1378,91 +1477,200 @@ void WidgetKeyboardEvent::GetShortcutKeyCandidates(
   using SkipIfEarlierHandlerDisabled =
       ShortcutKeyCandidate::SkipIfEarlierHandlerDisabled;
 
-  // ShortcutKeyCandidate::mCharCode is a candidate charCode.
-  // ShortcutKeyCandidate::mShiftState means the mCharCode should be tried to
-  // execute a command with/without shift key state. If this is Ignorable,
-  // the shifted key state should be ignored. Otherwise, don't ignore the state.
-  // the priority of the charCodes are (shift key is not pressed):
+  // ShortcutKeyCandidate::mCharCode specifies a candidate charCode.
+  // ShortcutKeyCandidate::mShiftState specifies how the Shift key state should
+  // be handled when matching mCharCode against a shortcut key:
+  // - MatchExactly: The Shift key state must match exactly.
+  // - Ignorable: The Shift key state is ignored.
+  //
+  // If this is called to perform shortcut key matching, aPriority is set to
+  // `UserIntention`. This means that we prioritize the character the user
+  // actually intends to input using the current keyboard layout, without
+  // Accel/Ctrl/Alt modifiers. For example, if a key introduces a Unicode
+  // character, that character is preferred over the ASCII character that the
+  // same key introduces with an ASCII-capable keyboard layout.
+  //
+  // If this key combination introduces an ASCII alphabet character, the
+  // handling is straightforward. We should return only:
+  //   0: PseudoCharCode()/ShiftState::MatchExactly
+  //
+  // If this key combination introduces another ASCII character, the handling is
+  // more complicated because whether Shift is required depends on the active
+  // keyboard layout. We assume that a localized build users teh appropriate
+  // Shift state for the most common keyboard layout in that local. However,
+  // users may use a keyboard layout different from their locale. so, we need
+  // to be more flexible about the Shift state.
+  //
+  // When Shift is not pressed, we should return:
   //   0: PseudoCharCode()/ShiftState::MatchExactly,
   //   1: unshiftedCharCodes[0]/ShiftState::MatchExactly,
-  //   2: unshiftedCharCodes[1]/ShiftState::MatchExactly...
-  // the priority of the charCodes are (shift key is pressed):
+  //   2: unshiftedCharCodes[1]/ShiftState::MatchExactly,
+  //   ...
+  //
+  // Currently, we don't consider candidates that require Shift in this case.
+  // This behavior may change in the future; see bug 433907.
+  //
+  // When Shift is pressed, we should return:
   //   0: PseudoCharCode()/ShiftState::MatchExactly,
   //   1: shiftedCharCodes[0]/ShiftState::MatchExactly,
   //   2: shiftedCharCodes[0]/ShiftState::Ignorable,
   //   3: shiftedCharCodes[1]/ShiftState::MatchExactly,
-  //   4: shiftedCharCodes[1]/ShiftState::Ignorable...
-  uint32_t pseudoCharCode = PseudoCharCode();
-  if (pseudoCharCode) {
-    ShortcutKeyCandidate key(pseudoCharCode, ShiftState::MatchExactly,
-                             SkipIfEarlierHandlerDisabled::No);
-    aCandidates.AppendElement(key);
+  //   4: shiftedCharCodes[1]/ShiftState::Ignorable,
+  //   ...
+  //
+  // This allows, for example, "Accel + Shift + @" to match an "Accel + @"
+  // shortcut but if there is no handler for "Accel + Shift + @".
+  //
+  // Additionally, some keyboard layouts, such as AZERTY require Shift to
+  // introduce numeric characters using the number keys. We handle this special
+  // case separately in the code following the `for` loop below.
+  //
+  // Similarly, if the Space key does not introduce an ASCII space, we append
+  // `" "/ShiftState::MatchExactly` to the end of the candidates.
+  //
+  // On the other hand, when this is called to suggest shortcut key
+  // combinations, aPriority is set to `AccessibleFromAnyKeyboardLayouts`. In
+  // this case, we prioritize combinations that may be accessible across
+  // different keyboard layouts. For example, a Unicode character introduced by
+  // the key may not be available on the same or another on other keyboard
+  // layouts. Therefore, the ASCII character introduced by the same key on an
+  // ASCII-capable keyboard layout is preferred.
+  //
+  // Additionally, Shift state is ignorable only when Shift is pressed. This
+  // means that "Accel + Shift + @" may match an "Accel + @" shortcut, but
+  // "Accel + @" cannot match an "Accel + Shift + @" shortcut. Therefore,
+  // shortcuts that don't require Shift are generally more accessible across
+  // keyboard layouts.
+  //
+  // Consequently, the candidate order is typically changed to one of the
+  // following if the pseudo charCode is a Unicode character:
+  //
+  //   0: unshiftedCharCodes[0]/ShiftState::MatchExactly,
+  //   1: unshiftedCharCodes[1]/ShiftState::MatchExactly,
+  //   ...
+  //   2: PseudoCharCode()/ShiftState::MatchExactly
+  //
+  // or:
+  //
+  //   0: shiftedCharCodes[0]/ShiftState::Ignorable,
+  //   1: shiftedCharCodes[0]/ShiftState::MatchExactly,
+  //   2: shiftedCharCodes[1]/ShiftState::Ignorable,
+  //   3: shiftedCharCodes[1]/ShiftState::MatchExactly,
+  //   ...
+  //   4: PseudoCharCode()/ShiftState::MatchExactly
+
+  const auto ComputeCandidateIndex = [&](uint32_t aCharCode,
+                                         ShiftState aShiftState) -> uint32_t {
+    // The default list order is based on the user's intention. So, we should
+    // always append new one to the result as a lower priority candidate.
+    if (aPriority == ShortcutKeyPriority::UserIntention) {
+      return aCandidates.Length();
+    }
+    // When we're inserting shift ignorable candidate and aCandidates already
+    // has MatchExactly candidate, we should insert it before the extand one.
+    if (aShiftState == ShiftState::Ignorable) {
+      if (const Maybe<uint32_t> index = IndexOfCharCaseInsensitive(
+              aCandidates, aCharCode, Some(ShiftState::MatchExactly))) {
+        return index.value();
+      }
+    }
+    // We prefer the ASCII alphabet, let's insert the ASCII alphabet candidate
+    // to first.
+    //
+    // FYI: The native keyboard event handlers should never set an alternative
+    // charCode to different ASCII alphabet from the pseudo charCode when it's
+    // an ASCII alphabet.
+    if (IS_ASCII_ALPHA(aCharCode)) {
+      return 0;
+    }
+    if (aCharCode > 0x7F) {
+      // Unicode character should be appended to the last.
+      return aCandidates.Length();
+    }
+    // We prefer ASCII character rather than Unicode character, let's insert the
+    // ASCII character candidate before the first Unicode character candidate.
+    for (uint32_t i = 0; i < aCandidates.Length(); i++) {
+      if (aCandidates[i].mCharCode > 0x7F) {
+        return i;
+      }
+    }
+    return aCandidates.Length();
+  };
+
+  if (AcceptableCharForShortcutKey(PseudoCharCode())) {
+    aCandidates.AppendElement(
+        ShortcutKeyCandidate(PseudoCharCode(), ShiftState::MatchExactly,
+                             SkipIfEarlierHandlerDisabled::No));
   }
 
-  uint32_t len = mAlternativeCharCodes.Length();
-  if (!IsShift()) {
-    for (uint32_t i = 0; i < len; ++i) {
-      uint32_t ch = mAlternativeCharCodes[i].mUnshiftedCharCode;
-      if (!ch || ch == pseudoCharCode) {
-        continue;
-      }
-      ShortcutKeyCandidate key(ch, ShiftState::MatchExactly,
-                               SkipIfEarlierHandlerDisabled::No);
-      aCandidates.AppendElement(key);
+  const bool isShift = IsShift();
+  for (const auto& alt : mAlternativeCharCodes) {
+    const uint32_t ch = isShift ? alt.mShiftedCharCode : alt.mUnshiftedCharCode;
+    if (!AcceptableCharForShortcutKey(ch)) {
+      continue;
     }
-    // If unshiftedCharCodes doesn't have numeric but shiftedCharCode has it,
-    // this keyboard layout is AZERTY or similar layout, probably.
-    // In this case, Accel+[0-9] should be accessible without shift key.
-    // However, the priority should be lowest.
-    if (!HasASCIIDigit(aCandidates)) {
-      for (uint32_t i = 0; i < len; ++i) {
-        uint32_t ch = mAlternativeCharCodes[i].mShiftedCharCode;
-        if (ch >= '0' && ch <= '9') {
-          ShortcutKeyCandidate key(
-              ch, ShiftState::MatchExactly,
-              // Ctrl + `-` in the French keyboard layout should not match with
-              // Ctrl + `6` shortcut when it's already fully zoomed out.
-              SkipIfEarlierHandlerDisabled::Yes);
-          aCandidates.AppendElement(key);
-          break;
-        }
-      }
+
+    if (!ContainsCharCaseInsensitive(aCandidates, ch)) {
+      aCandidates.InsertElementAt(
+          ComputeCandidateIndex(ch, ShiftState::MatchExactly),
+          ShortcutKeyCandidate(ch, ShiftState::MatchExactly,
+                               SkipIfEarlierHandlerDisabled::No));
     }
-  } else {
-    for (uint32_t i = 0; i < len; ++i) {
-      uint32_t ch = mAlternativeCharCodes[i].mShiftedCharCode;
-      if (!ch) {
-        continue;
+
+    if (!isShift) {
+      continue;
+    }
+
+    // If the char is an alphabet, the shift key state should not be
+    // ignored. E.g., Ctrl+Shift+C should not execute Ctrl+C.
+    if (ContainsCharCaseInsensitive(aCandidates, ch,
+                                    Some(ShiftState::Ignorable))) {
+      continue;
+    }
+
+    // And checking the charCode is same as unshiftedCharCode too.
+    // E.g., for Ctrl+Shift+(Plus of Numpad) should not run Ctrl+Plus.
+    const uint32_t unshiftCh = alt.mUnshiftedCharCode;
+    if (CharsCaseInsensitiveEqual(ch, unshiftCh)) {
+      continue;
+    }
+
+    // On the Hebrew keyboard layout on Windows, the unshifted char is a
+    // localized character but the shifted char is a Latin alphabet,
+    // then, we should not execute without the shift state. See bug 433192.
+    if (IsCaseChangeableChar(ch)) {
+      continue;
+    }
+
+    // Setting the alternative charCode candidates for retry without shift
+    // key state only when the shift key is pressed.
+    aCandidates.InsertElementAt(
+        ComputeCandidateIndex(ch, ShiftState::Ignorable),
+        ShortcutKeyCandidate(ch, ShiftState::Ignorable,
+                             SkipIfEarlierHandlerDisabled::No));
+  }
+
+  // If Shift key is not pressed and the result doesn't have numeric but it's
+  // contained in alternative shifted char code, this keyboard layout is AZERTY
+  // or similar layout. In this case, Accel+[0-9] should be accessible without
+  // shift key. However, the priority should be lower than unshifted char codes.
+  if (!isShift && !HasASCIIDigit(aCandidates)) {
+    for (const auto& alt : mAlternativeCharCodes) {
+      if (alt.mShiftedCharCode >= '0' && alt.mShiftedCharCode <= '9') {
+        // But we prefer the numeric than a Unicode if aPriority is
+        // `AccessibleFromAnyKeyboardLayouts` since it's accessible from any
+        // other keyboard layouts.
+        const uint32_t index = ComputeCandidateIndex(alt.mShiftedCharCode,
+                                                     ShiftState::MatchExactly);
+        aCandidates.InsertElementAt(
+            index,
+            ShortcutKeyCandidate(
+                alt.mShiftedCharCode, ShiftState::MatchExactly,
+                // Ctrl + `-` in the French keyboard layout should not match
+                // with Ctrl + `6` shortcut when it's already fully zoomed out.
+                SkipIfEarlierHandlerDisabled::Yes));
+        break;
       }
-
-      if (ch != pseudoCharCode) {
-        ShortcutKeyCandidate key(ch, ShiftState::MatchExactly,
-                                 SkipIfEarlierHandlerDisabled::No);
-        aCandidates.AppendElement(key);
-      }
-
-      // If the char is an alphabet, the shift key state should not be
-      // ignored. E.g., Ctrl+Shift+C should not execute Ctrl+C.
-
-      // And checking the charCode is same as unshiftedCharCode too.
-      // E.g., for Ctrl+Shift+(Plus of Numpad) should not run Ctrl+Plus.
-      uint32_t unshiftCh = mAlternativeCharCodes[i].mUnshiftedCharCode;
-      if (CharsCaseInsensitiveEqual(ch, unshiftCh)) {
-        continue;
-      }
-
-      // On the Hebrew keyboard layout on Windows, the unshifted char is a
-      // localized character but the shifted char is a Latin alphabet,
-      // then, we should not execute without the shift state. See bug 433192.
-      if (IsCaseChangeableChar(ch)) {
-        continue;
-      }
-
-      // Setting the alternative charCode candidates for retry without shift
-      // key state only when the shift key is pressed.
-      ShortcutKeyCandidate key(ch, ShiftState::Ignorable,
-                               SkipIfEarlierHandlerDisabled::No);
-      aCandidates.AppendElement(key);
     }
   }
 
@@ -1472,10 +1680,29 @@ void WidgetKeyboardEvent::GetShortcutKeyCandidates(
   // press.  However, if the space key is assigned to a function key, it
   // shouldn't work as a space key.
   if (mKeyNameIndex == KEY_NAME_INDEX_USE_STRING &&
-      mCodeNameIndex == CODE_NAME_INDEX_Space && pseudoCharCode != ' ') {
-    ShortcutKeyCandidate spaceKey(' ', ShiftState::MatchExactly,
-                                  SkipIfEarlierHandlerDisabled::No);
-    aCandidates.AppendElement(spaceKey);
+      mCodeNameIndex == CODE_NAME_INDEX_Space &&
+      !ContainsCharCaseInsensitive(aCandidates, ' ')) {
+    // But we prefer the ASCII space rather than a Unicode if aPriority is
+    // `AccessibleFromAnyKeyboardLayouts` since it's accessible from any other
+    // keyboard layouts.
+    const uint32_t index = ComputeCandidateIndex(' ', ShiftState::MatchExactly);
+    aCandidates.InsertElementAt(
+        index, ShortcutKeyCandidate(' ', ShiftState::MatchExactly,
+                                    SkipIfEarlierHandlerDisabled::No));
+  }
+
+  if (MOZ_LOG_TEST(gShortcutKeyCandidateLog, LogLevel::Info)) {
+    nsAutoString domKeyValue;
+    GetDOMKeyName(domKeyValue);
+    MOZ_LOG_FMT(gShortcutKeyCandidateLog, LogLevel::Info,
+                "key=\"{}\", isShift={}, isAlt={}, isCtrl={}, isMeta={}",
+                NS_ConvertUTF16toUTF8(domKeyValue), isShift, IsAlt(),
+                IsControl(), IsMeta());
+    MOZ_LOG_FMT(gShortcutKeyCandidateLog, LogLevel::Info,
+                "  aPriority={}, result:", aPriority);
+    for (const auto& candidate : aCandidates) {
+      MOZ_LOG_FMT(gShortcutKeyCandidateLog, LogLevel::Info, "  {}", candidate);
+    }
   }
 }
 
@@ -1490,24 +1717,24 @@ void WidgetKeyboardEvent::GetAccessKeyCandidates(
   uint32_t pseudoCharCode = PseudoCharCode();
   if (pseudoCharCode) {
     uint32_t ch = pseudoCharCode;
-    if (IS_IN_BMP(ch)) {
+    if (mozilla::IsInBMP(ch)) {
       ch = ToLowerCase(static_cast<char16_t>(ch));
     }
     aCandidates.AppendElement(ch);
   }
-  for (uint32_t i = 0; i < mAlternativeCharCodes.Length(); ++i) {
-    uint32_t ch[2] = {mAlternativeCharCodes[i].mUnshiftedCharCode,
-                      mAlternativeCharCodes[i].mShiftedCharCode};
-    for (uint32_t j = 0; j < 2; ++j) {
-      if (!ch[j]) {
+  for (const auto& alternativeCharCode : mAlternativeCharCodes) {
+    uint32_t ch[2] = {alternativeCharCode.mUnshiftedCharCode,
+                      alternativeCharCode.mShiftedCharCode};
+    for (unsigned int& c : ch) {
+      if (!c) {
         continue;
       }
-      if (IS_IN_BMP(ch[j])) {
-        ch[j] = ToLowerCase(static_cast<char16_t>(ch[j]));
+      if (mozilla::IsInBMP(c)) {
+        c = ToLowerCase(static_cast<char16_t>(c));
       }
       // Don't append the charcode that was already appended.
-      if (aCandidates.IndexOf(ch[j]) == aCandidates.NoIndex) {
-        aCandidates.AppendElement(ch[j]);
+      if (aCandidates.IndexOf(c) == aCandidates.NoIndex) {
+        aCandidates.AppendElement(c);
       }
     }
   }
@@ -1725,7 +1952,7 @@ uint32_t WidgetKeyboardEvent::GetFallbackKeyCodeOfPunctuationKey(
 #define NS_DEFINE_COMMAND_NO_EXEC_COMMAND(aName) , ""
   static const char* const kCommands[] = {
       ""  // DoNothing
-#include "mozilla/CommandList.h"
+#include "mozilla/CommandList.inc"
   };
 #undef NS_DEFINE_COMMAND
 #undef NS_DEFINE_COMMAND_WITH_PARAM
@@ -1739,9 +1966,9 @@ uint32_t WidgetKeyboardEvent::GetFallbackKeyCodeOfPunctuationKey(
 /* static */
 uint32_t WidgetKeyboardEvent::ComputeLocationFromCodeValue(
     CodeNameIndex aCodeNameIndex) {
-  // Following commented out cases are not defined in PhysicalKeyCodeNameList.h
-  // but are defined by D3E spec.  So, they should be uncommented when the
-  // code values are defined in the header.
+  // Following commented out cases are not defined in
+  // PhysicalKeyCodeNameList.inc but are defined by D3E spec.  So, they should
+  // be uncommented when the code values are defined in the header.
   switch (aCodeNameIndex) {
     case CODE_NAME_INDEX_AltLeft:
     case CODE_NAME_INDEX_ControlLeft:
@@ -2321,7 +2548,8 @@ bool WidgetKeyboardEvent::IsLockableModifier(KeyNameIndex aKeyNameIndex) {
 
 #define NS_DEFINE_INPUTTYPE(aCPPName, aDOMName) (u"" aDOMName),
 const char16_t* const InternalEditorInputEvent::kInputTypeNames[] = {
-#include "mozilla/InputTypeList.h"
+#include "mozilla/InputTypeList.inc"
+#include "mozilla/Utf16.h"
 };
 #undef NS_DEFINE_INPUTTYPE
 
@@ -2365,6 +2593,101 @@ EditorInputType InternalEditorInputEvent::GetEditorInputType(
   }
   return sInputTypeHashtable->MaybeGet(aInputType)
       .valueOr(EditorInputType::eUnknown);
+}
+
+/******************************************************************************
+ * mozilla::InternalTransitionEvent (ContentEvents.h)
+ ******************************************************************************/
+
+InternalTransitionEvent::InternalTransitionEvent(bool aIsTrusted,
+                                                 EventMessage aMessage,
+                                                 const WidgetEventTime* aTime)
+    : WidgetEvent(aIsTrusted, aMessage, eTransitionEventClass, aTime),
+      mElapsedTime(0.0) {}
+
+InternalTransitionEvent::InternalTransitionEvent(InternalTransitionEvent&&) =
+    default;
+InternalTransitionEvent& InternalTransitionEvent::operator=(
+    InternalTransitionEvent&&) = default;
+
+InternalTransitionEvent::~InternalTransitionEvent() {
+  NS_ASSERT_EVENT_CLASS_ID(eTransitionEventClass, eBasicEventClass);
+}
+
+WidgetEvent* InternalTransitionEvent::Duplicate() const {
+  MOZ_ASSERT(mClass == eTransitionEventClass,
+             "Duplicate() must be overridden by sub class");
+  InternalTransitionEvent* result =
+      new InternalTransitionEvent(false, mMessage, this);
+  result->AssignTransitionEventData(*this, true);
+  result->mFlags = mFlags;
+  return result;
+}
+
+void InternalTransitionEvent::AssignTransitionEventData(
+    const InternalTransitionEvent& aEvent, bool aCopyTargets) {
+  AssignEventData(aEvent, aCopyTargets);
+  mPropertyName = aEvent.mPropertyName;
+  mElapsedTime = aEvent.mElapsedTime;
+  mPseudoElement = aEvent.mPseudoElement;
+  mAnimation = aEvent.mAnimation;
+}
+
+/******************************************************************************
+ * mozilla::InternalAnimationEvent (ContentEvents.h)
+ ******************************************************************************/
+
+InternalAnimationEvent::InternalAnimationEvent(bool aIsTrusted,
+                                               EventMessage aMessage,
+                                               const WidgetEventTime* aTime)
+    : WidgetEvent(aIsTrusted, aMessage, eAnimationEventClass, aTime),
+      mElapsedTime(0.0) {}
+
+InternalAnimationEvent::~InternalAnimationEvent() {
+  NS_ASSERT_EVENT_CLASS_ID(eAnimationEventClass, eBasicEventClass);
+}
+
+InternalAnimationEvent::InternalAnimationEvent(InternalAnimationEvent&&) =
+    default;
+InternalAnimationEvent& InternalAnimationEvent::operator=(
+    InternalAnimationEvent&&) = default;
+
+WidgetEvent* InternalAnimationEvent::Duplicate() const {
+  MOZ_ASSERT(mClass == eAnimationEventClass,
+             "Duplicate() must be overridden by sub class");
+  InternalAnimationEvent* result =
+      new InternalAnimationEvent(false, mMessage, this);
+  result->AssignAnimationEventData(*this, true);
+  result->mFlags = mFlags;
+  return result;
+}
+
+void InternalAnimationEvent::AssignAnimationEventData(
+    const InternalAnimationEvent& aEvent, bool aCopyTargets) {
+  AssignEventData(aEvent, aCopyTargets);
+  mAnimationName = aEvent.mAnimationName;
+  mElapsedTime = aEvent.mElapsedTime;
+  mPseudoElement = aEvent.mPseudoElement;
+  mAnimation = aEvent.mAnimation;
+}
+
+/*****************************************************************************
+ * Logging helpers
+ *****************************************************************************/
+
+std::string format_as(const ShortcutKeyCandidate& aCandidate) {
+  return fmt::format(
+      "{{ mCharCode=0x{:08X}{}, mShiftState={}, "
+      "mSkipIfEarlierHandlerDisabled={} }}",
+      aCandidate.mCharCode,
+      aCandidate.mCharCode >= ' ' && IsInBMP(aCandidate.mCharCode)
+          ? fmt::format(
+                " (\"{}\")",
+                NS_ConvertUTF16toUTF8(
+                    nsAutoString(static_cast<char16_t>(aCandidate.mCharCode)))
+                    .get())
+          : "",
+      aCandidate.mShiftState, aCandidate.mSkipIfEarlierHandlerDisabled);
 }
 
 }  // namespace mozilla

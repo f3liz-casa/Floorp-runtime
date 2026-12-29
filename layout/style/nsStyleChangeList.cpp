@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -42,6 +40,11 @@ void nsStyleChangeList::AppendChange(nsIFrame* aFrame, nsIContent* aContent,
                  (aHint & nsChangeHint_NeedReflow),
              "Reflow hint bits set without actually asking for a reflow");
 
+  if (!IsEmpty() && aFrame && aFrame == LastElement().mFrame) {
+    LastElement().mHint |= aHint;
+    return;
+  }
+
   if (aHint & nsChangeHint_ReconstructFrame) {
     // If Servo fires reconstruct at a node, it is the only change hint fired at
     // that node.
@@ -60,11 +63,6 @@ void nsStyleChangeList::AppendChange(nsIFrame* aFrame, nsIContent* aContent,
                  content.");
     }
 #endif
-  }
-
-  if (!IsEmpty() && aFrame && aFrame == LastElement().mFrame) {
-    LastElement().mHint |= aHint;
-    return;
   }
 
   AppendElement(nsStyleChangeData{aFrame, aContent, aHint});

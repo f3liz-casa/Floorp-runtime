@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -8,8 +6,8 @@
 
 #include <inttypes.h>
 
-#include "mozilla/ProfilerMarkers.h"
 #include "gfxPlatform.h"
+#include "mozilla/ProfilerMarkers.h"
 #include "nsPrintfCString.h"
 
 namespace mozilla {
@@ -18,7 +16,7 @@ using namespace gfx;
 
 namespace layers {
 
-/* static */ const float ImageComposite::BIAS_TIME_MS = 1.0f;
+/* static */ const int32_t ImageComposite::BIAS_TIME_MS = 1;
 
 ImageComposite::ImageComposite() = default;
 
@@ -58,7 +56,7 @@ void ImageComposite::UpdateBias(size_t aImageIndex, bool aFrameChanged) {
     mBias = ImageComposite::BIAS_NONE;
     return;
   }
-  TimeDuration threshold = TimeDuration::FromMilliseconds(1.5);
+  TimeDuration threshold = TimeDuration::FromMicroseconds(1500);
   if (compositionTime - compositedImageTime < threshold &&
       compositionTime - compositedImageTime > -threshold) {
     // The chosen frame's time is very close to the composition time (probably

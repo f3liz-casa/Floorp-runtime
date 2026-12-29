@@ -24,6 +24,9 @@ Installing the npm dependencies and running the `storybook` npm script should be
 enough to get Storybook running. This can be done via `./mach storybook`
 commands, or with your personal npm/node that happens to be compatible.
 
+Production exports hash stylesheet module identifiers to avoid oversized generated
+filenames in Windows checkouts.
+
 ### Running with mach commands
 
 This is the recommended approach for installing dependencies and running
@@ -40,8 +43,8 @@ site in a local build of Firefox, just run:
 This single command will first install any missing dependencies then start the
 local Storybook server. It will also start your local browser and point it to
 `http://localhost:5703` while enabling certain preferences to ensure components
-display as expected (specifically `svg.context-properties.content.enabled` and
-`layout.css.light-dark.enabled`).
+display as expected (specifically `svg.context-properties.content.enabled`,
+`layout.forms.input-type-search.enabled`, and `layout.forms.reveal-password-button.enabled`).
 
 It's necessary to use your local build to test in Storybook since `chrome://`
 URLs are currently being pulled from the running browser, so any changes to
@@ -106,6 +109,8 @@ This can be done using the version of `npm` packaged with `mach`:
 cd browser/components/storybook && ../../../mach npm i -D your-package
 ```
 
+Use `./mach storybook upgrade` to update dependencies within the ranges in `package.json`.
+
 ## Adding new stories
 
 Storybook is currently configured to search for story files (any file with a
@@ -122,8 +127,7 @@ You can also use `./mach addstory new-component "Your Project" --path browser/co
 [See the Credential Management/Timeline widget for an example.](https://searchfox.org/mozilla-central/rev/2c11f18f89056a806c299a9d06bfa808718c2e84/browser/components/storybook/stories/login-timeline.stories.mjs#11)
 
 If you want to colocate your story with the code it is documenting you will need
-to add to the `stories` array in the `.storybook/main.js` [configuration
-file](https://searchfox.org/mozilla-central/source/browser/components/storybook/.storybook/main.js)
+to add to the `stories` array in `.storybook/main.mjs`
 so that Storybook knows where to look for your files.
 
 The Storybook docs site has a [good
@@ -140,8 +144,8 @@ For example, the name `moz-support-link` informs us that this widget is design s
 
 Storybook can also be used to help document and prototype widgets that are specific to a part of the codebase and not intended for more global use.
 Stories for these types of widgets live under the "Domain-Specific UI Widgets" category, while the code can live in any appropriate folder in `mozilla-central`.
-[See the Credential Management folder as an example of a domain specific folder](https://firefoxux.github.io/firefox-desktop-components/?path=/docs/domain-specific-ui-widgets-credential-management-timeline--empty-timeline) and [see the login-timeline.stories.mjs for how to make a domain specific folder in Storybook](https://searchfox.org/mozilla-central/source/browser/components/storybook/stories/login-timeline.stories.mjs).
-[To add a non-team specific widget to the "Domain-specific UI Widgets" section, see the migration-wizard.stories.mjs file](https://searchfox.org/mozilla-central/source/browser/components/storybook/stories/migration-wizard.stories.mjs).
+[See the Credential Management folder as an example of a domain specific folder](https://firefoxux.github.io/firefox-desktop-components/?path=/docs/domain-specific-ui-widgets-credential-management-timeline--empty-timeline) and [see the login-timeline.stories.mjs for how to make a domain specific folder in Storybook](https://searchfox.org/firefox-main/source/browser/components/storybook/stories/login-timeline.stories.mjs).
+[To add a non-team specific widget to the "Domain-specific UI Widgets" section, see the migration-wizard.stories.mjs file](https://searchfox.org/firefox-main/source/browser/components/storybook/stories/migration-wizard.stories.mjs).
 
 Creating and documenting domain specific UI widgets allows other teams to be aware of and take inspiration from existing UI patterns.
 With these widgets, **there is no guarantee that the element will work for your domain.**

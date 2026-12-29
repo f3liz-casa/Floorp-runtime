@@ -41,7 +41,7 @@
 
   &.attention .fxview-tab-row-favicon::after,
   &.attention .fxview-tab-row-button::after {
-    background-image: radial-gradient(circle, var(--attention-dot-color), var(--attention-dot-color) 2px, transparent 2px);
+    background-image: radial-gradient(circle, var(--button-attention-dot-color), var(--button-attention-dot-color) 2px, transparent 2px);
     height: 4px;
     width: 100%;
     inset-block-start: 20px;
@@ -51,7 +51,7 @@
     inset-block-start: -5px;
     inset-inline-end: 1px;
     border: var(--button-border);
-    border-radius: 100%;
+    border-radius: var(--border-radius-circle);
     background-color: var(--fxview-background-color-secondary);
     padding: 6px;
     min-width: 0;
@@ -59,11 +59,11 @@
     position: absolute;
 
     &[muted="true"] {
-      background-image: url("chrome://global/skin/media/audio-muted.svg");
+      background-image: url("resource://content-accessible/media/audio-muted.svg");
     }
 
     &[soundplaying="true"] {
-      background-image: url("chrome://global/skin/media/audio.svg");
+      background-image: url("resource://content-accessible/media/audio.svg");
     }
 
     &:active,
@@ -80,6 +80,36 @@
   background-size: cover;
   -moz-context-properties: fill;
   fill: var(--identity-icon-color);
+
+  @media -moz-pref("browser.nova.enabled") {
+    fill: var(--identity-color);
+  }
+}
+
+:host(.pinned) {
+  position: relative;
+}
+
+.fxview-tab-row-pinned-context-line {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline: calc(var(--border-radius-small) / 2);
+  height: 2px;
+  border-radius: var(--border-radius-xsmall);
+  background-color: var(--identity-icon-color);
+
+  @media -moz-pref("browser.nova.enabled") {
+    --context-line-thickness: 2px;
+    --context-line-gap: 2px;
+    inset-block-start: calc(-1 * (var(--context-line-gap) + var(--context-line-thickness)));
+    inset-inline: 0;
+    width: 16px;
+    margin-inline: auto;
+    height: 0;
+    border-block: calc(var(--context-line-thickness) / 2) solid transparent;
+    border-radius: var(--context-line-thickness) var(--context-line-thickness) 0 0;
+    background: var(--identity-color) border-box border-box;
+  }
 }
 
 .fxview-tab-row-main {

@@ -31,10 +31,12 @@ var getPendingMinidump = function (id) {
 };
 
 export var crashPullCallback = function (matches, requestedByDevs) {
-  lazy.EventDispatcher.instance.sendRequest({
-    type: "GeckoView:RemoteSettingsCrashPull",
-    crashIDs: matches.map(id => PathUtils.join(getPendingDir(), `${id}.dmp`)),
-  });
+  lazy.EventDispatcher.instance.sendRequest(
+    "GeckoView:RemoteSettingsCrashPull",
+    {
+      crashIDs: matches.map(id => PathUtils.join(getPendingDir(), `${id}.dmp`)),
+    }
+  );
 };
 
 export var ChildCrashHandler = {
@@ -100,19 +102,53 @@ export var ChildCrashHandler = {
 
         const processType = aSubject.get("processType");
 
-        lazy.EventDispatcher.instance.sendRequest({
-          type: "GeckoView:ChildCrashReport",
-          minidumpPath,
-          extrasPath,
-          success: true,
-          fatal: false,
-          processVisibility,
-          processType,
-          remoteType,
-        });
+        lazy.EventDispatcher.instance.sendRequest(
+          "GeckoView:ChildCrashReport",
+          {
+            minidumpPath,
+            extrasPath,
+            success: true,
+            fatal: false,
+            processVisibility,
+            processType,
+            remoteType,
+          }
+        );
 
         break;
       }
+
+      case "gmp-plugin-crash":
+        this.onGMPCrash(aSubject);
+        break;
     }
+  },
+
+  async onGMPCrash(aSubject) {
+    if (
+      !AppConstants.MOZ_CRASHREPORTER ||
+      Services.env.get("MOZ_CRASHREPORTER_NO_REPORT")
+    ) {
+      return;
+    }
+
+    const dumpID = aSubject
+      .QueryInterface(Ci.nsIPropertyBag2)
+      .get("pluginDumpID");
+    const [minidumpPath, extrasPath] = getPendingMinidump(dumpID);
+    // GMPParent makes up a dump ID when it couldn't take a minidump.
+    if (!(await IOUtils.exists(minidumpPath))) {
+      return;
+    }
+
+    debug`Notifying GMP process crash, dump ID ${dumpID}`;
+    lazy.EventDispatcher.instance.sendRequest("GeckoView:ChildCrashReport", {
+      minidumpPath,
+      extrasPath,
+      success: true,
+      fatal: false,
+      processVisibility: "BACKGROUND_CHILD",
+      processType: "gmplugin",
+    });
   },
 };

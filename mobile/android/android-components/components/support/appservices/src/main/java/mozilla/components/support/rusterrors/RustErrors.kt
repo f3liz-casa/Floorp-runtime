@@ -4,36 +4,44 @@
 
 package mozilla.components.support.rusterrors
 
-import mozilla.appservices.errorsupport.ApplicationErrorReporter
-import mozilla.appservices.errorsupport.setApplicationErrorReporter
+import mozilla.appservices.errorsupport.RustComponentsErrorTelemetry
+import mozilla.appservices.tracing.EventSink
+import mozilla.appservices.tracing.EventSinkSpecification
+import mozilla.appservices.tracing.EventTarget
+import mozilla.appservices.tracing.TracingEvent
+import mozilla.appservices.tracing.TracingLevel
+import mozilla.appservices.tracing.registerEventSink
 import mozilla.components.concept.base.crash.Breadcrumb
 import mozilla.components.concept.base.crash.CrashReporting
-import mozilla.components.concept.base.crash.RustCrashReport
+
+/**
+ * Report a Rust component error
+ *
+ * This is used when the Kotlin code sees an error in Rust that Rust can't report itself, for example a UniFFI
+ * InternalException.
+ */
+fun reportRustError(typeName: String, exception: Throwable) {
+    RustComponentsErrorTelemetry.submitErrorPing(typeName, exception.toString())
+}
 
 /**
  * Initialize application services error reporting
  *
- * Errors reports and breadcrumbs from Application Services will be forwarded
- * to the CrashReporting instance. Error counting, which is used for expected
- * errors like network errors, will be counted with Glean.
+ * Errors reports and breadcrumbs from Application Services will be forwarded to the CrashReporting instance. Error
+ * counting, which is used for expected errors like network errors, will be counted with Glean.
  */
 public fun initializeRustErrors(crashReporter: CrashReporting) {
-    setApplicationErrorReporter(AndroidComponentsErrorReportor(crashReporter))
+    val spec = EventSinkSpecification(targets = listOf(EventTarget("app-services-error-reporter", TracingLevel.DEBUG)))
+    registerEventSink(spec, ErrorEventSink(crashReporter))
 }
 
-internal class AppServicesErrorReport(
-    override val typeName: String,
-    override val message: String,
-) : Exception(typeName), RustCrashReport
-
-private class AndroidComponentsErrorReportor(
-    val crashReporter: CrashReporting,
-) : ApplicationErrorReporter {
-    override fun reportError(typeName: String, message: String) {
-        crashReporter.submitCaughtException(AppServicesErrorReport(typeName, message))
-    }
-
-    override fun reportBreadcrumb(message: String, module: String, line: UInt, column: UInt) {
-        crashReporter.recordCrashBreadcrumb(Breadcrumb("$module[$line]: $message"))
+private class ErrorEventSink(val crashReporter: CrashReporting) : EventSink {
+    override fun onEvent(event: TracingEvent) {
+        if (event.target == "app-services-error-reporter::breadcrumb") {
+            // Ugly hack to prevent Sentry from redacting the breadcrumbs data
+            // The Rust components are responsible for ensuring there's no PII in the breadcrumbs.
+            val message = event.message.replace("Auth", "Ath").replace("auth", "ath")
+            crashReporter.recordCrashBreadcrumb(Breadcrumb(message))
+        }
     }
 }

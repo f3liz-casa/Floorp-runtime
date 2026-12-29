@@ -1,5 +1,4 @@
 /* clang-format off */
-/* -*- Mode: Objective-C++; tab-width: 2; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
 /* clang-format on */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
@@ -340,6 +339,9 @@ using namespace mozilla::a11y;
   MOZ_ASSERT(mGeckoAccessible);
 
   TableCellAccessible* cell = mGeckoAccessible->AsTableCell();
+  if (!cell) {
+    return nil;
+  }
   return
       [NSValue valueWithRange:NSMakeRange(cell->RowIdx(), cell->RowExtent())];
 }
@@ -348,6 +350,9 @@ using namespace mozilla::a11y;
   MOZ_ASSERT(mGeckoAccessible);
 
   TableCellAccessible* cell = mGeckoAccessible->AsTableCell();
+  if (!cell) {
+    return nil;
+  }
   return
       [NSValue valueWithRange:NSMakeRange(cell->ColIdx(), cell->ColExtent())];
 }

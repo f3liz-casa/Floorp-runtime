@@ -131,34 +131,6 @@ impl StringList for StringListMetric {
         }
     }
 
-    /// **Test-only API.**
-    ///
-    /// Get the currently stored values.
-    /// This doesn't clear the stored value.
-    ///
-    /// ## Arguments
-    ///
-    /// * `storage_name` - the storage name to look into.
-    ///
-    /// ## Return value
-    ///
-    /// Returns the stored value or `None` if nothing stored.
-    pub fn test_get_value<'a, S: Into<Option<&'a str>>>(
-        &self,
-        ping_name: S,
-    ) -> Option<Vec<String>> {
-        let ping_name = ping_name.into().map(|s| s.to_string());
-        match self {
-            StringListMetric::Parent { inner, .. } => inner.test_get_value(ping_name),
-            StringListMetric::Child(meta) => {
-                panic!(
-                    "Cannot get test value for {:?} in non-parent process!",
-                    meta.id
-                )
-            }
-        }
-    }
-
     /// **Exported for test purposes.**
     ///
     /// Gets the number of recorded errors for the given error type.
@@ -183,12 +155,40 @@ impl StringList for StringListMetric {
     }
 }
 
+#[inherent]
+impl glean::TestGetValue for StringListMetric {
+    type Output = Vec<String>;
+
+    /// **Test-only API.**
+    ///
+    /// Get the currently stored values.
+    /// This doesn't clear the stored value.
+    ///
+    /// ## Arguments
+    ///
+    /// * `storage_name` - the storage name to look into.
+    ///
+    /// ## Return value
+    ///
+    /// Returns the stored value or `None` if nothing stored.
+    pub fn test_get_value(&self, ping_name: Option<String>) -> Option<Vec<String>> {
+        match self {
+            StringListMetric::Parent { inner, .. } => inner.test_get_value(ping_name),
+            StringListMetric::Child(meta) => {
+                panic!(
+                    "Cannot get test value for {:?} in non-parent process!",
+                    meta.id
+                )
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod test {
     use crate::{common_test::*, ipc, metrics};
 
     #[test]
-    #[ignore] // TODO: Enable them back when bug 1677454 lands.
     fn sets_string_list_value() {
         let _lock = lock_test();
 
@@ -199,12 +199,13 @@ mod test {
 
         assert_eq!(
             vec!["test_string_value", "another test value"],
-            metric.test_get_value("test-ping").unwrap()
+            metric
+                .test_get_value(Some("test-ping".to_string()))
+                .unwrap()
         );
     }
 
     #[test]
-    #[ignore] // TODO: Enable them back when bug 1677454 lands.
     fn string_list_ipc() {
         // StringListMetric supports IPC only for `add`, not `set`.
         let _lock = lock_test();
@@ -224,15 +225,15 @@ mod test {
             child_metric.set(vec!["not gonna be set".to_string()]);
 
             child_metric.add("child_value");
-            assert!(ipc::take_buf().unwrap().len() > 0);
         }
 
-        // TODO: implement replay. See bug 1646165.
-        // Then perform the replay and assert we have the values from both "processes".
+        // Perform the replay and assert we have the values from both "processes".
         assert!(ipc::replay_from_buf(&ipc::take_buf().unwrap()).is_ok());
         assert_eq!(
-            vec!["test_string_value", "another test value"],
-            parent_metric.test_get_value("test-ping").unwrap()
+            vec!["test_string_value", "another test value", "child_value"],
+            parent_metric
+                .test_get_value(Some("test-ping".to_string()))
+                .unwrap()
         );
     }
 }

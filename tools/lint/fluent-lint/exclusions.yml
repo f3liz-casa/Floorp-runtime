@@ -2,7 +2,9 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-# Warning: Only exclusions for identifiers (ID01) are currently allowed.
+# Exclusions are supported for identifiers (ID01, ID02), hard-coded brand
+# names (CO01), and typography (TE01-TE05). Messages are listed by ID, files
+# by path relative to the root of the repository.
 ---
 # Only add exceptions to this file if the ID is generated programmatically and
 # can't easily be changed to follow the naming convention.
@@ -137,14 +139,15 @@ CO01:
         - trademarkInfo
         # browser/addonNotifications.ftl
         - addon-install-error-hard-blocked
-        - addon-install-error-soft-blocked
         # browser/appExtensionFields.ftl
         - extension-firefox-alpenglow-name
         # browser/browser.ftl
         - identity-custom-root
         - identity-description-custom-root2
-        # browser/migrationWizard.ftl
-        - migration-wizard-migrator-display-name-firefox
+        # browser/components/urlbar/content/enUS-searchFeatures.ftl
+        - addressbar-firefox-suggest-online
+        # browser/customkeys.ftl
+        - customkeys-dev-network
         # browser/newtab/onboarding.ftl
         - mr1-onboarding-welcome-image-caption
         - mr2022-onboarding-gratitude-subtitle
@@ -153,19 +156,23 @@ CO01:
         - policy-DisableFirefoxScreenshots
         # browser/preferences/preferences.ftl
         - sync-engine-addons
-        - sync-mobile-promo
+        # browser/sidebar.ftl
+        - menu-view-resource-monitor
         # browser/unifiedExtensions.ftl
-        - unified-extensions-item-messagebar-softblocked
         - unified-extensions-mb-blocklist-error-multiple
         - unified-extensions-mb-blocklist-error-single
-        - unified-extensions-mb-blocklist-warning-multiple
-        - unified-extensions-mb-blocklist-warning-single
+        # devtools/client/locales-preview/settings.ftl
+        - devtools-settings-netmonitor
+        - devtools-settings-netmonitor-body-limit-tooltip
         # devtools/client/locales/en-US/aboutdebugging.ftl
         - about-debugging-setup-usb-step-enable-debug-firefox2
         - about-debugging-browser-version-too-old-fennec
         - about-debugging-browser-version-too-recent
         # devtools/client/locales/en-US/application.ftl
         - manifest-loaded-devtools-error
+        # devtools/client/locales/en-US/toolbox-options.ftl
+        - options-netmonitor-label
+        - options-netmonitor-body-limit-tooltip
         # devtools/shared/locales/en-US/webconsole-commands.ftl
         - webconsole-commands-usage-block
         # toolkit/about/aboutAddons.ftl
@@ -175,10 +182,6 @@ CO01:
         - addon-badge-verified4
         - details-notification-hard-blocked-extension
         - details-notification-hard-blocked-other
-        - details-notification-soft-blocked-extension-disabled
-        - details-notification-soft-blocked-extension-enabled
-        - details-notification-soft-blocked-other-disabled
-        - details-notification-soft-blocked-other-enabled
         - plugins-openh264-description
         - recommended-theme-1
         # toolkit/about/aboutSupport.ftl
@@ -197,6 +200,26 @@ CO01:
         - cert-error-mitm-connection
         # browser/search.ftl
         - add-engine-name-placeholder
+        # browser/appmenu.ftl
+        - appmenu-other-protection-header2
     files:
         - browser/locales/en-US/browser/profile/default-bookmarks.ftl
         - toolkit/locales/en-US/toolkit/about/aboutMozilla.ftl
+# Typography checks: apostrophes (TE01, TE02), quotes (TE03, TE04) and
+# ellipsis (TE05). Only add exceptions if the string must contain the ASCII
+# character, e.g. because it's code or a command shown to the user.
+TE01:
+    messages: []
+    files: []
+TE02:
+    messages: []
+    files: []
+TE03:
+    messages: []
+    files: []
+TE04:
+    messages: []
+    files: []
+TE05:
+    messages: []
+    files: []

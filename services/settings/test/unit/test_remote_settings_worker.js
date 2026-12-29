@@ -1,5 +1,3 @@
-const IS_ANDROID = AppConstants.platform == "android";
-
 add_task(async function test_canonicaljson() {
   const records = [
     { id: "1", title: "title 1" },
@@ -15,6 +13,20 @@ add_task(async function test_canonicaljson() {
   Assert.equal(
     serialized,
     '{"data":[{"id":"1","title":"title 1"},{"id":"2","title":"title 2"}],"last_modified":"42"}'
+  );
+});
+
+add_task(async function test_canonical_does_not_merge_ids_of_different_types() {
+  const records = [
+    { id: 1, title: "injected" },
+    { id: "1", title: "title 1" },
+  ];
+
+  const serialized = await RemoteSettingsWorker.canonicalStringify(records, 42);
+
+  Assert.equal(
+    serialized,
+    '{"data":[{"id":1,"title":"injected"},{"id":"1","title":"title 1"}],"last_modified":"42"}'
   );
 });
 

@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -7,10 +5,12 @@
 #ifndef mozilla_dom_FontFaceSetWorkerImpl_h
 #define mozilla_dom_FontFaceSetWorkerImpl_h
 
+#include "mozilla/dom/ClientInfo.h"
 #include "mozilla/dom/FontFaceSetImpl.h"
 
 namespace mozilla::dom {
 class ThreadSafeWorkerRef;
+class WorkerFontVisibilityProvider;
 class WorkerPrivate;
 
 class FontFaceSetWorkerImpl final : public FontFaceSetImpl {
@@ -43,7 +43,7 @@ class FontFaceSetWorkerImpl final : public FontFaceSetImpl {
 
   bool IsFontLoadAllowed(const gfxFontFaceSrc&) override;
 
-  nsPresContext* GetPresContext() const override;
+  FontVisibilityProvider* GetFontVisibilityProvider() const override;
 
  private:
   ~FontFaceSetWorkerImpl() override;
@@ -61,6 +61,14 @@ class FontFaceSetWorkerImpl final : public FontFaceSetImpl {
   RefPtr<ThreadSafeWorkerRef> mWorkerRef MOZ_GUARDED_BY(mMutex);
 
   RefPtr<URLExtraData> mURLExtraData MOZ_GUARDED_BY(mMutex);
+
+  // Font loads happen on the main thread, but the required ClientInfo is only
+  // accessible on the worker thread.
+  Maybe<ClientInfo> mClientInfo MOZ_GUARDED_BY(mMutex);
+
+  // It's important that this outlives the worker shutdown.
+  RefPtr<WorkerFontVisibilityProvider> mFontVisibilityProvider
+      MOZ_GUARDED_BY(mMutex);
 };
 
 }  // namespace mozilla::dom

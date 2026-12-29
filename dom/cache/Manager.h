@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -8,7 +6,6 @@
 #define mozilla_dom_cache_Manager_h
 
 #include "CacheCommon.h"
-#include "mozilla/RefPtr.h"
 #include "mozilla/dom/SafeRefPtr.h"
 #include "mozilla/dom/cache/Types.h"
 #include "mozilla/dom/quota/Client.h"
@@ -154,6 +151,9 @@ class Manager final : public SafeRefCounted<Manager>, public Stringifyable {
 
   // Must be called by Context objects before they are destroyed.
   void RemoveContext(Context& aContext);
+
+  // Forwards to Context::NoteOrphanedData(), if the Context is still alive.
+  void NoteOrphanedData();
 
   // Marks the Manager "invalid".  Once the Context completes no new operations
   // will be permitted with this Manager.  New actors will get a new Manager.

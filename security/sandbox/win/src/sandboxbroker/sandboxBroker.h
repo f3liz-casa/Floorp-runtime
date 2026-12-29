@@ -1,23 +1,20 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#ifndef __SECURITY_SANDBOX_SANDBOXBROKER_H__
-#define __SECURITY_SANDBOX_SANDBOXBROKER_H__
+#ifndef SECURITY_SANDBOX_SANDBOXBROKER_H_
+#define SECURITY_SANDBOX_SANDBOXBROKER_H_
 
 #include <stdint.h>
 #include <windows.h>
 
-#include "mozilla/ipc/EnvironmentMap.h"
-#include "nsCOMPtr.h"
-#include "nsXULAppAPI.h"
-#include "nsISupportsImpl.h"
-
-#include "mozilla/ipc/UtilityProcessSandboxing.h"
-#include "mozilla/ipc/LaunchError.h"
 #include "mozilla/Result.h"
+#include "mozilla/ipc/EnvironmentMap.h"
+#include "mozilla/ipc/LaunchError.h"
+#include "mozilla/ipc/UtilityProcessSandboxing.h"
+#include "nsCOMPtr.h"
+#include "nsISupportsImpl.h"
+#include "nsXULAppAPI.h"
 
 namespace sandbox {
 class BrokerServices;
@@ -38,10 +35,10 @@ class SandboxBroker {
   static void EnsureLpacPermsissionsOnDir(const nsString& aDir);
 
   /**
-   * Do initialization that depends on parts of the Gecko machinery having been
-   * created first.
+   * Caches directory service paths for use in policy rules. This should be
+   * called once, on the main thread, after the profile has been set.
    */
-  static void GeckoDependentInitialize();
+  static void CacheGeckoDirs();
 
   Result<Ok, mozilla::ipc::LaunchError> LaunchApp(
       const wchar_t* aPath, const wchar_t* aArguments,
@@ -56,7 +53,6 @@ class SandboxBroker {
 
   void SetSecurityLevelForGPUProcess(int32_t aSandboxLevel);
   bool SetSecurityLevelForRDDProcess();
-  bool SetSecurityLevelForSocketProcess();
 
   bool SetSecurityLevelForGMPlugin(GMPSandboxKind aGMPSandboxKind);
   bool SetSecurityLevelForUtilityProcess(mozilla::ipc::SandboxingKind aSandbox);

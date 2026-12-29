@@ -5,9 +5,9 @@
 
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
+    xmlns:tools="http://schemas.android.com/tools"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@color/settings_background"
     android:orientation="vertical"
     android:padding="@dimen/preference_padding_horizontal"
     android:weightSum="1">
@@ -17,7 +17,7 @@
         android:layout_height="wrap_content"
         android:paddingBottom="@dimen/preference_padding_vertical"
         android:text="@string/preference_exceptions_description"
-        android:textAppearance="?android:attr/textAppearanceListItemSecondary"
+        android:textAppearance="@style/TextAppearance.Material3.BodyMedium"
         android:textColor="?android:attr/textColorSecondary" />
 
     <androidx.recyclerview.widget.RecyclerView
@@ -34,5 +34,6 @@
         android:paddingTop="@dimen/preference_padding_vertical"
         android:paddingBottom="@dimen/preference_padding_vertical"
         android:text="@string/preference_exceptions_remove_all_button_label"
-        app:backgroundTint="@color/colorErase" />
+        app:backgroundTint="@color/colorErase"
+        tools:ignore="ButtonStyleXmlDetector" />
 </LinearLayout>

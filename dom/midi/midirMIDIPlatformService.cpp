@@ -8,7 +8,6 @@
 #include "mozilla/Logging.h"
 #include "mozilla/StaticMutex.h"
 #include "mozilla/TimeStamp.h"
-#include "mozilla/Unused.h"
 #include "mozilla/dom/MIDIPlatformRunnables.h"
 #include "mozilla/dom/MIDIPort.h"
 #include "mozilla/dom/MIDIPortInterface.h"
@@ -55,8 +54,7 @@ class SendRunnable : public MIDIBackgroundRunnable {
 StaticMutex midirMIDIPlatformService::gOwnerThreadMutex;
 
 // static
-MOZ_RUNINIT nsCOMPtr<nsISerialEventTarget>
-    midirMIDIPlatformService::gOwnerThread;
+constinit nsCOMPtr<nsISerialEventTarget> midirMIDIPlatformService::gOwnerThread;
 
 midirMIDIPlatformService::midirMIDIPlatformService()
     : mImplementation(nullptr) {
@@ -77,7 +75,7 @@ midirMIDIPlatformService::~midirMIDIPlatformService() {
 void midirMIDIPlatformService::AddPort(const nsString* aId,
                                        const nsString* aName, bool aInput) {
   MIDIPortType type = aInput ? MIDIPortType::Input : MIDIPortType::Output;
-  MIDIPortInfo port(*aId, *aName, u""_ns, u""_ns, static_cast<uint32_t>(type));
+  MIDIPortInfo port(*aId, *aName, u""_ns, u""_ns, type);
   MIDIPlatformService::Get()->AddPortInfo(port);
 }
 
@@ -85,7 +83,7 @@ void midirMIDIPlatformService::AddPort(const nsString* aId,
 void midirMIDIPlatformService::RemovePort(const nsString* aId,
                                           const nsString* aName, bool aInput) {
   MIDIPortType type = aInput ? MIDIPortType::Input : MIDIPortType::Output;
-  MIDIPortInfo port(*aId, *aName, u""_ns, u""_ns, static_cast<uint32_t>(type));
+  MIDIPortInfo port(*aId, *aName, u""_ns, u""_ns, type);
   MIDIPlatformService::Get()->RemovePortInfo(port);
 }
 
@@ -112,8 +110,7 @@ void midirMIDIPlatformService::CheckAndReceive(const nsString* aId,
   nsTArray<uint8_t> data;
   data.AppendElements(aData, aLength);
   const TimeStamp* openTime = reinterpret_cast<const TimeStamp*>(aTimeStamp);
-  TimeStamp timestamp =
-      *openTime + TimeDuration::FromMicroseconds(static_cast<double>(aMicros));
+  TimeStamp timestamp = *openTime + TimeDuration::FromMicroseconds(aMicros);
   MIDIMessage message(data, timestamp);
   LogMIDIMessage(message, *aId, MIDIPortType::Input);
   nsTArray<MIDIMessage> messages;

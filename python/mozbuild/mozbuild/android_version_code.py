@@ -27,8 +27,7 @@ def android_version_code_v0(buildid, cpu_arch=None, min_sdk=0, max_sdk=0):
         return base + min_sdk + 3
     else:
         raise ValueError(
-            "Don't know how to compute android:versionCode "
-            "for CPU arch %s" % cpu_arch
+            "Don't know how to compute android:versionCode for CPU arch %s" % cpu_arch
         )
 
 
@@ -85,7 +84,8 @@ def android_version_code_v1(buildid, cpu_arch=None, min_sdk=0, max_sdk=0):
 
     def hours_since_cutoff(buildid):
         # The ID is formatted like YYYYMMDDHHMMSS (using
-        # datetime.now().strftime('%Y%m%d%H%M%S'); see build/variables.py).
+        # datetime.now().strftime('%Y%m%d%H%M%S'); see `write_buildid` in
+        # mozbuild/controller/building.py).
         # The inverse function is time.strptime.
         # N.B.: the time module expresses time as decimal seconds since the
         # epoch.
@@ -129,8 +129,7 @@ def android_version_code_v1(buildid, cpu_arch=None, min_sdk=0, max_sdk=0):
         pass
     else:
         raise ValueError(
-            "Don't know how to compute android:versionCode "
-            "for CPU arch %s" % cpu_arch
+            "Don't know how to compute android:versionCode for CPU arch %s" % cpu_arch
         )
 
     # 'p' bit is 1 for 64-bit architectures.
@@ -140,8 +139,7 @@ def android_version_code_v1(buildid, cpu_arch=None, min_sdk=0, max_sdk=0):
         pass
     else:
         raise ValueError(
-            "Don't know how to compute android:versionCode "
-            "for CPU arch %s" % cpu_arch
+            "Don't know how to compute android:versionCode for CPU arch %s" % cpu_arch
         )
 
     # 'g' bit is currently always 1, but may depend on `min_sdk` in the future.

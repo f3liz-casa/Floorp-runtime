@@ -53,8 +53,11 @@ async function run_all_tests() {
     return;
   }
 
-  Services.clearData.deleteDataFromOriginAttributesPattern({
-    userContextId: 1,
+  await new Promise(resolve => {
+    Services.clearData.deleteDataFromOriginAttributesPattern(
+      { userContextId: 1 },
+      resolve
+    );
   });
 
   for (let test of secondTests) {
@@ -67,8 +70,6 @@ function run_test() {
   do_get_profile();
 
   do_test_pending();
-
-  Services.prefs.setBoolPref("network.http.rcwn.enabled", false);
 
   httpserv = new HttpServer();
   httpserv.registerPathHandler("/cached", cached_handler);

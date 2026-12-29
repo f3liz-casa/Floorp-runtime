@@ -1,5 +1,5 @@
 /* -----------------------------------------------------------------------
-   ffi.c - Copyright (c) 2011, 2013 Anthony Green
+   ffi.c - Copyright (c) 2011, 2013, 2026 Anthony Green
            Copyright (c) 1996, 2003-2004, 2007-2008 Red Hat, Inc.
 
    SPARC Foreign Function Interface
@@ -135,12 +135,18 @@ ffi_struct_float_merge (int size_mask, void *vi, void *vf)
 /* Similar, but place the data into VD in the end.  */
 
 void FFI_HIDDEN
-ffi_struct_float_copy (int size_mask, void *vd, void *vi, void *vf)
+ffi_struct_float_copy (int flags, void *vd, void *vi, void *vf)
 {
+  int size_mask = flags >> SPARC_SIZEMASK_SHIFT;
   int size = size_mask & 0xff;
   int mask = size_mask >> 8;
   int n = size >> 2;
 
+  if (flags & SP_V9_FLAG_RET_COMPLEX_SMALL)
+    {
+      FFI_ASSERT (mask == 0 && size < 8);
+      vi = (char *) vi + 8 - size;
+    }
   if (mask == 0)
     ;
   else if (mask == (1 << n) - 1)
@@ -198,6 +204,9 @@ ffi_prep_cif_machdep_core(ffi_cif *cif)
 	  int fp_mask = size_mask >> 8;
 
 	  flags = (size_mask << SPARC_SIZEMASK_SHIFT) | SPARC_RET_STRUCT;
+
+	  if (rtt == FFI_TYPE_COMPLEX && rtype->size < 8 && fp_mask == 0)
+	    flags |= SP_V9_FLAG_RET_COMPLEX_SMALL;
 
 	  /* For special cases of all-int or all-fp, we can return
 	     the value directly without popping through a struct copy.  */
@@ -382,18 +391,33 @@ ffi_prep_args_v9(ffi_cif *cif, unsigned long *argp, void *rvalue, void **avalue)
 	  *argp++ = *(SINT32 *)a;
 	  break;
 	case FFI_TYPE_UINT32:
-	case FFI_TYPE_FLOAT:
 	  *argp++ = *(UINT32 *)a;
 	  break;
 	case FFI_TYPE_SINT64:
 	case FFI_TYPE_UINT64:
 	case FFI_TYPE_POINTER:
+	  *argp++ = *(UINT64 *)a;
+	  break;
+	case FFI_TYPE_FLOAT:
+	  flags |= SPARC_FLAG_FP_ARGS;
+	  *argp++ = *(UINT32 *)a;
+	  break;
 	case FFI_TYPE_DOUBLE:
+	  flags |= SPARC_FLAG_FP_ARGS;
 	  *argp++ = *(UINT64 *)a;
 	  break;
 
-	case FFI_TYPE_LONGDOUBLE:
 	case FFI_TYPE_COMPLEX:
+	  z = ty->size;
+	  if (z < 8)
+	    {
+	      *argp = 0;
+	      memcpy ((char *) argp + 8 - z, a, z);
+	      argp++;
+	      break;
+	    }
+	  /* FALLTHRU */
+	case FFI_TYPE_LONGDOUBLE:
 	case FFI_TYPE_STRUCT:
 	  z = ty->size;
 	  if (z > 16)
@@ -421,12 +445,36 @@ ffi_call_int(ffi_cif *cif, void (*fn)(void), void *rvalue,
 	     void **avalue, void *closure)
 {
   size_t bytes = cif->bytes;
+  size_t i, nargs = cif->nargs;
+  ffi_type **arg_types = cif->arg_types;
+  void **avalue_copy = NULL;
 
   FFI_ASSERT (cif->abi == FFI_V9);
 
   if (rvalue == NULL && (cif->flags & SPARC_FLAG_RET_IN_MEM))
     bytes += FFI_ALIGN (cif->rtype->size, 16);
 
+  /* If we have any large structure arguments, make a copy so we are passing
+     by value.  The pointer array is cloned first: the caller owns avalue[]
+     and may reuse it for another call, so it must not be modified.  */
+  for (i = 0; i < nargs; i++)
+    {
+      ffi_type *at = arg_types[i];
+      int size = at->size;
+      if (at->type == FFI_TYPE_STRUCT && size > 4)
+        {
+          char *argcopy = alloca (size);
+          if (avalue_copy == NULL)
+            {
+              avalue_copy = alloca (nargs * sizeof (void *));
+              memcpy (avalue_copy, avalue, nargs * sizeof (void *));
+              avalue = avalue_copy;
+            }
+          memcpy (argcopy, avalue[i], size);
+          avalue[i] = argcopy;
+        }
+    }
+  
   ffi_call_v9(cif, fn, rvalue, avalue, -bytes, closure);
 }
 
@@ -447,7 +495,7 @@ ffi_call_go(ffi_cif *cif, void (*fn)(void), void *rvalue,
 static inline void
 ffi_flush_icache (void *p)
 {
-  asm volatile ("flush	%0; flush %0+8" : : "r" (p) : "memory");
+  __asm__ volatile ("flush	%0; flush %0+8" : : "r" (p) : "memory");
 }
 #else
 extern void ffi_flush_icache (void *) FFI_HIDDEN;
@@ -543,6 +591,11 @@ ffi_closure_sparc_inner_v9(ffi_cif *cif,
 	case FFI_TYPE_COMPLEX:
 	case FFI_TYPE_STRUCT:
 	  z = ty->size;
+	  if (ty->type == FFI_TYPE_COMPLEX && z < 8)
+	    {
+	      a = (char *) a + 8 - z;
+	      break;
+	    }
 	  if (z > 16)
 	    a = *(void **)a;
 	  else

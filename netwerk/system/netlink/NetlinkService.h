@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim:set et sw=2 ts=4: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -8,19 +6,26 @@
 
 #include <netinet/in.h>
 
-#include "nsIRunnable.h"
-#include "nsThreadUtils.h"
-#include "nsCOMPtr.h"
+#include "mozilla/Maybe.h"
 #include "mozilla/Mutex.h"
-#include "mozilla/TimeStamp.h"
-#include "nsClassHashtable.h"
 #include "mozilla/SHA1.h"
+#include "mozilla/TimeStamp.h"
 #include "mozilla/UniquePtr.h"
-#include "nsTArray.h"
 #include "mozilla/net/DNS.h"
+#include "nsCOMPtr.h"
+#include "nsClassHashtable.h"
+#include "nsIRunnable.h"
+#include "nsTArray.h"
+#include "nsThreadUtils.h"
 
-namespace mozilla {
-namespace net {
+#ifdef MOZ_ENTERPRISE
+#  include "nsNetworkInterface.h"
+#endif
+
+class nsINetworkInterface;
+struct nlmsghdr;
+
+namespace mozilla::net {
 
 class NetlinkAddress;
 class NetlinkNeighbor;
@@ -52,9 +57,13 @@ class NetlinkService : public nsIRunnable {
   nsresult Init(NetlinkServiceListener* aListener);
   nsresult Shutdown();
   void GetNetworkID(nsACString& aNetworkID);
+  bool MatchNetworkID(const nsACString& aNetworkID, const nsACString& aSeed,
+                      nsACString& aMatchingNetworkID);
   void GetIsLinkUp(bool* aIsUp);
   nsresult GetDnsSuffixList(nsTArray<nsCString>& aDnsSuffixList);
   nsresult GetResolvers(nsTArray<NetAddr>& aResolvers);
+  nsresult GetNetworkInterfaces(
+      nsTArray<RefPtr<nsINetworkInterface>>& aNetworkInterfaces);
 
   static bool HasNonLocalIPv6Address();
 
@@ -63,7 +72,7 @@ class NetlinkService : public nsIRunnable {
   void EnqueueRtMsg(uint8_t aFamily, void* aAddress);
   void RemovePendingMsg();
 
-  mozilla::Mutex mMutex MOZ_UNANNOTATED{"NetlinkService::mMutex"};
+  mozilla::Mutex mMutex{"NetlinkService::mMutex"};
 
   void OnNetlinkMessage(int aNetlinkSocket);
   void OnLinkMessage(struct nlmsghdr* aNlh);
@@ -80,6 +89,9 @@ class NetlinkService : public nsIRunnable {
                                 nsTArray<NetlinkNeighbor*>& aGwNeighbors);
   bool CalculateIDForFamily(uint8_t aFamily, mozilla::SHA1Sum* aSHA1);
   void CalculateNetworkID();
+#ifdef MOZ_ENTERPRISE
+  void UpdateNetworkInterfaces();
+#endif
   void ExtractDNSProperties();
 
   nsCOMPtr<nsIThread> mThread;
@@ -110,9 +122,15 @@ class NetlinkService : public nsIRunnable {
   // Time stamp of setting mRecalculateNetworkId to true
   mozilla::TimeStamp mTriggerTime;
 
-  nsCString mNetworkId;
-  nsTArray<nsCString> mDNSSuffixList;
-  nsTArray<NetAddr> mDNSResolvers;
+  nsCString mNetworkId MOZ_GUARDED_BY(mMutex);
+  // Hash state of the inputs of mNetworkId before SeedNetworkId() was
+  // applied, for MatchNetworkID().
+  mozilla::Maybe<mozilla::SHA1Sum> mUnseededNetworkId MOZ_GUARDED_BY(mMutex);
+  nsTArray<nsCString> mDNSSuffixList MOZ_GUARDED_BY(mMutex);
+  nsTArray<NetAddr> mDNSResolvers MOZ_GUARDED_BY(mMutex);
+#ifdef MOZ_ENTERPRISE
+  nsTArray<NetworkInterface> mNetworkInterfaces MOZ_GUARDED_BY(mMutex);
+#endif
 
   class LinkInfo {
    public:
@@ -135,6 +153,13 @@ class NetlinkService : public nsIRunnable {
     // Default IPv4/IPv6 routes
     nsTArray<UniquePtr<NetlinkRoute>> mDefaultRoutes;
 
+#ifdef MOZ_ENTERPRISE
+    // Default IPv6 routes whose gateway isn't global, e.g. link-local
+    // gateways announced by routers. They are reported as interface gateways,
+    // but not used for the network ID.
+    nsTArray<UniquePtr<NetlinkRoute>> mNonGlobalDefaultRoutes;
+#endif
+
     // Link is up when it's running, it's not a loopback and there is
     // a non-local address associated with it.
     bool mIsUp;
@@ -152,6 +177,7 @@ class NetlinkService : public nsIRunnable {
                                      LinkInfo* aRouteCheckLinkInfo,
                                      mozilla::SHA1Sum* aSHA1);
 
+  // Only accessed on the Netlink thread.
   nsClassHashtable<nsUint32HashKey, LinkInfo> mLinks;
 
   // Route for mRouteCheckIPv4 address
@@ -161,10 +187,9 @@ class NetlinkService : public nsIRunnable {
 
   nsTArray<UniquePtr<NetlinkMsg>> mOutgoingMessages;
 
-  RefPtr<NetlinkServiceListener> mListener;
+  RefPtr<NetlinkServiceListener> mListener MOZ_GUARDED_BY(mMutex);
 };
 
-}  // namespace net
-}  // namespace mozilla
+}  // namespace mozilla::net
 
 #endif /* NETLINKSERVICE_H_ */

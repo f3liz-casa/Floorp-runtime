@@ -1,4 +1,3 @@
-/* -*- js-indent-level: 4; indent-tabs-mode: nil -*- */
 /*
  * e10s event dispatcher from content->chrome
  *
@@ -101,14 +100,12 @@ function testInDifferentProcess() {
  *  * Avoid moving iframes: That causes reloads on mozilla and opera.
  *
  *
- **/
+ */
 var TestRunner = {};
 TestRunner.logEnabled = false;
 TestRunner._currentTest = 0;
 TestRunner._lastTestFinished = -1;
-TestRunner._loopIsRestarting = false;
 TestRunner.currentTestURL = "";
-TestRunner.originalTestURL = "";
 TestRunner._urls = [];
 TestRunner._lastAssertionCount = 0;
 TestRunner._expectedMinAsserts = 0;
@@ -133,16 +130,11 @@ TestRunner._structuredFormatter = new StructuredFormatter();
 
 /**
  * Make sure the tests don't hang indefinitely.
- **/
+ */
 TestRunner._numTimeouts = 0;
 TestRunner._currentTestStartTime = new Date().valueOf();
 TestRunner._timeoutFactor = 1;
-
-/**
- * Used to collect code coverage with the js debugger.
- */
-TestRunner.jscovDirPrefix = "";
-var coverageCollector = {};
+TestRunner._currentTestTimedOut = false;
 
 function record(succeeded, expectedFail, msg) {
   let successInfo;
@@ -213,6 +205,7 @@ TestRunner._checkForHangs = function () {
       var frameWindow =
         (!testInXOriginFrame() && testIframe.contentWindow.wrappedJSObject) ||
         testIframe.contentWindow;
+      TestRunner._currentTestTimedOut = true;
       reportError(frameWindow, "Test timed out.");
       TestRunner.updateUI([{ result: false }]);
 
@@ -224,7 +217,9 @@ TestRunner._checkForHangs = function () {
       ) {
         TestRunner._haltTests = true;
 
-        TestRunner.currentTestURL = "(SimpleTest/TestRunner.js)";
+        // Reported against the test that ran out of time rather than a synthetic
+        // path: currentTestURL is what every later testStatus, assertionCount and
+        // testEnd is logged with, so overwriting it here mis-attributes all of them.
         reportError(
           frameWindow,
           TestRunner.maxTimeouts + " test timeouts, giving up."
@@ -261,10 +256,10 @@ TestRunner.requestLongerTimeout = function (factor) {
 };
 
 /**
- * This is used to loop tests
- **/
+ * Number of extra times each test runs, right after its first run.
+ */
 TestRunner.repeat = 0;
-TestRunner._currentLoop = 1;
+TestRunner._currentTestRepeats = 0;
 
 TestRunner.expectAssertions = function (min, max) {
   if (typeof max == "undefined") {
@@ -284,12 +279,12 @@ TestRunner.expectAssertions = function (min, max) {
 
 /**
  * This function is called after generating the summary.
- **/
+ */
 TestRunner.onComplete = null;
 
 /**
  * Adds a failed test case to a list so we can rerun only the failed tests
- **/
+ */
 TestRunner._failedTests = {};
 TestRunner._failureFile = "";
 
@@ -313,7 +308,7 @@ TestRunner.generateFailureList = function () {
 
 /**
  * If logEnabled is true, this is the logger that will be used.
- **/
+ */
 
 // This delimiter is used to avoid interleaving Mochitest/Gecko logs.
 var LOG_DELIMITER = "\ue175\uee31\u2c32\uacbf";
@@ -346,7 +341,7 @@ TestRunner._dumpMessage = function (message) {
   }
 };
 
-// From https://searchfox.org/mozilla-central/source/testing/modules/StructuredLog.sys.mjs
+// From https://searchfox.org/firefox-main/source/testing/modules/StructuredLog.sys.mjs
 TestRunner.structuredLogger = new StructuredLogger(
   "mochitest",
   TestRunner._dumpMessage,
@@ -392,7 +387,7 @@ TestRunner.failureHandler = function () {
 
 /**
  * Toggle element visibility
- **/
+ */
 TestRunner._toggle = function (el) {
   if (el.className == "noshow") {
     el.className = "";
@@ -405,7 +400,7 @@ TestRunner._toggle = function (el) {
 
 /**
  * Creates the iframe that contains a test
- **/
+ */
 TestRunner._makeIframe = function (url, retry) {
   var iframe = $("testframe");
   if (
@@ -503,21 +498,12 @@ TestRunner.dumpPrefContext = function () {
  *
  * The arguments are the URLs of the test to be ran.
  *
- **/
+ */
 TestRunner.runTests = function (/*url...*/) {
   TestRunner.structuredLogger.info("SimpleTest START");
   TestRunner.dumpPrefContext();
-  TestRunner.originalTestURL = $("current-test").innerHTML;
 
   SpecialPowers.registerProcessCrashObservers();
-
-  // Initialize code coverage
-  if (TestRunner.jscovDirPrefix != "") {
-    var { CoverageCollector } = SpecialPowers.ChromeUtils.importESModule(
-      "resource://testing-common/CoverageUtils.sys.mjs"
-    );
-    coverageCollector = new CoverageCollector(TestRunner.jscovDirPrefix);
-  }
 
   SpecialPowers.requestResetCoverageCounters().then(() => {
     TestRunner._urls = flattenArguments(arguments);
@@ -535,26 +521,6 @@ TestRunner.runTests = function (/*url...*/) {
     TestRunner._checkForHangs();
     TestRunner.runNextTest();
   });
-};
-
-/**
- * Used for running a set of tests in a loop for debugging purposes
- * Takes an array of URLs
- **/
-TestRunner.resetTests = function (listURLs) {
-  TestRunner._currentTest = 0;
-  // Reset our "Current-test" line - functionality depends on it
-  $("current-test").innerHTML = TestRunner.originalTestURL;
-  if (TestRunner.logEnabled) {
-    TestRunner.structuredLogger.info(
-      "SimpleTest START Loop " + TestRunner._currentLoop
-    );
-  }
-
-  TestRunner._urls = listURLs;
-  $("testframe").src = "";
-  TestRunner._checkForHangs();
-  TestRunner.runNextTest();
 };
 
 TestRunner.getNextUrl = function () {
@@ -576,7 +542,7 @@ TestRunner.getNextUrl = function () {
 
 /**
  * Run the next test. If no test remains, calls onComplete().
- **/
+ */
 TestRunner._haltTests = false;
 async function _runNextTest() {
   if (
@@ -588,9 +554,10 @@ async function _runNextTest() {
 
     $("current-test-path").innerHTML = url;
 
-    TestRunner._currentTestStartTimestamp = SpecialPowers.Cu.now();
+    TestRunner._currentTestStartTimestamp = SpecialPowers.ChromeUtils.now();
     TestRunner._currentTestStartTime = new Date().valueOf();
     TestRunner._timeoutFactor = 1;
+    TestRunner._currentTestTimedOut = false;
     TestRunner._expectedMinAsserts = 0;
     TestRunner._expectedMaxAsserts = 0;
 
@@ -635,6 +602,8 @@ async function _runNextTest() {
 
     let e10sMode = SpecialPowers.isMainProcess() ? "non-e10s" : "e10s";
 
+    await SpecialPowers.requestFinalDumpCoverageCounters();
+
     TestRunner.structuredLogger.info("TEST-START | Shutdown");
     TestRunner.structuredLogger.info("Passed:  " + passCount);
     TestRunner.structuredLogger.info("Failed:  " + failCount);
@@ -647,42 +616,13 @@ async function _runNextTest() {
         TestRunner.slowestTestURL
     );
 
-    // If we are looping, don't send this cause it closes the log file,
-    // also don't unregister the crash observers until we're done.
-    if (TestRunner.repeat === 0) {
-      SpecialPowers.unregisterProcessCrashObservers();
-      TestRunner.structuredLogger.info("SimpleTest FINISHED");
-    }
+    SpecialPowers.unregisterProcessCrashObservers();
+    TestRunner.structuredLogger.info("SimpleTest FINISHED");
 
-    if (TestRunner.repeat === 0 && TestRunner.onComplete) {
+    if (TestRunner.onComplete) {
       TestRunner.onComplete();
     }
-
-    if (
-      TestRunner._currentLoop <= TestRunner.repeat &&
-      !TestRunner._haltTests
-    ) {
-      TestRunner._currentLoop++;
-      TestRunner.resetTests(TestRunner._urls);
-      TestRunner._loopIsRestarting = true;
-    } else {
-      // Loops are finished
-      if (TestRunner.logEnabled) {
-        TestRunner.structuredLogger.info(
-          "TEST-INFO | Ran " + TestRunner._currentLoop + " Loops"
-        );
-        TestRunner.structuredLogger.info("SimpleTest FINISHED");
-      }
-
-      if (TestRunner.onComplete) {
-        TestRunner.onComplete();
-      }
-    }
     TestRunner.generateFailureList();
-
-    if (TestRunner.jscovDirPrefix != "") {
-      coverageCollector.finalize();
-    }
   }
 }
 TestRunner.runNextTest = _runNextTest;
@@ -693,36 +633,29 @@ TestRunner.expectChildProcessCrash = function () {
 
 /**
  * This stub is called by SimpleTest when a test is finished.
- **/
+ */
 TestRunner.testFinished = function (tests) {
   // Need to track subtests recorded here separately or else they'll
   // trigger the `result after SimpleTest.finish()` error.
   var extraTests = [];
-  var result = "OK";
+  var result = "PASS";
 
   // Prevent a test from calling finish() multiple times before we
   // have a chance to unload it.
-  if (
-    TestRunner._currentTest == TestRunner._lastTestFinished &&
-    !TestRunner._loopIsRestarting
-  ) {
+  if (TestRunner._currentTest == TestRunner._lastTestFinished) {
+    record(false, false, "called finish() multiple times");
     TestRunner.structuredLogger.testEnd(
       TestRunner.currentTestURL,
-      "ERROR",
-      "OK",
+      "FAIL",
+      "PASS",
       "called finish() multiple times"
     );
     TestRunner.updateUI([{ result: false }]);
     return;
   }
 
-  if (TestRunner.jscovDirPrefix != "") {
-    coverageCollector.recordTestCoverage(TestRunner.currentTestURL);
-  }
-
   SpecialPowers.requestDumpCoverageCounters().then(() => {
     TestRunner._lastTestFinished = TestRunner._currentTest;
-    TestRunner._loopIsRestarting = false;
 
     // TODO : replace this by a function that returns the mem data as an object
     // that's dumped later with the test_end message
@@ -752,8 +685,9 @@ TestRunner.testFinished = function (tests) {
         result = "ERROR";
       }
 
-      var unexpectedCrashDumpFiles =
-        await SpecialPowers.findUnexpectedCrashDumpFiles();
+      var unexpectedCrashDumpFiles = SpecialPowers.unwrap(
+        await SpecialPowers.findUnexpectedCrashDumpFiles()
+      );
       TestRunner._expectingProcessCrash = false;
       if (unexpectedCrashDumpFiles.length) {
         let subtest = "unexpected-crash-dump-found";
@@ -800,11 +734,6 @@ TestRunner.testFinished = function (tests) {
         result = result != "CRASH" ? "ERROR" : result;
       }
 
-      SpecialPowers.addProfilerMarker(
-        "TestRunner",
-        { category: "Test", startTime: TestRunner._currentTestStartTimestamp },
-        TestRunner.currentTestURL
-      );
       var runtime = new Date().valueOf() - TestRunner._currentTestStartTime;
 
       if (
@@ -816,6 +745,12 @@ TestRunner.testFinished = function (tests) {
       }
 
       TestRunner.updateUI(tests.concat(extraTests));
+
+      // Check if any tests failed
+      var results = TestRunner.countResults(tests.concat(extraTests));
+      if (results.notOK > 0 && result === "PASS") {
+        result = "FAIL";
+      }
 
       // Don't show the interstitial if we just run one test with no repeats:
       if (TestRunner._urls.length == 1 && TestRunner.repeat <= 1) {
@@ -846,10 +781,10 @@ TestRunner.testFinished = function (tests) {
           var testwin = $("testframe").contentWindow;
           if (testwin.SimpleTest) {
             if (typeof testwin.SimpleTest.testsLength === "undefined") {
-              TestRunner.structuredLogger.error(
-                "TEST-UNEXPECTED-FAIL | " +
-                  TestRunner.currentTestURL +
-                  " fired an unload callback with missing test data," +
+              record(
+                false,
+                false,
+                "fired an unload callback with missing test data," +
                   " possibly due to the test navigating or reloading"
               );
               TestRunner.updateUI([{ result: false }]);
@@ -865,11 +800,10 @@ TestRunner.testFinished = function (tests) {
                 wrongtestname =
                   testwin.SimpleTest._tests[testwin.SimpleTest.testsLength + i]
                     .name;
-                TestRunner.structuredLogger.error(
-                  "TEST-UNEXPECTED-FAIL | " +
-                    TestRunner.currentTestURL +
-                    " logged result after SimpleTest.finish(): " +
-                    wrongtestname
+                record(
+                  false,
+                  false,
+                  "logged result after SimpleTest.finish(): " + wrongtestname
                 );
                 didReportError = true;
               }
@@ -878,10 +812,10 @@ TestRunner.testFinished = function (tests) {
                 // here (e.g. if wrongtestlength is somehow negative), it's
                 // important that we log *something* for the { result: false }
                 // test-failure that we're about to post.
-                TestRunner.structuredLogger.error(
-                  "TEST-UNEXPECTED-FAIL | " +
-                    TestRunner.currentTestURL +
-                    " hit an unexpected condition when checking for" +
+                record(
+                  false,
+                  false,
+                  "hit an unexpected condition when checking for" +
                     " logged results after SimpleTest.finish()"
                 );
               }
@@ -906,7 +840,7 @@ TestRunner.testFinished = function (tests) {
 
 /**
  * This stub is called by XOrigin Tests to report assertion count.
- **/
+ */
 TestRunner._xoriginAssertionCount = 0;
 TestRunner.addAssertionCount = function (count) {
   if (!testInXOriginFrame()) {
@@ -919,6 +853,23 @@ TestRunner.addAssertionCount = function (count) {
   if (testInDifferentProcess()) {
     TestRunner._xoriginAssertionCount += count;
   }
+};
+
+// On failure, save a profile of the test as a CI artifact (the plain-mochitest
+// counterpart of browser-test.js's notifyProfilerOfTestEnd). The profiler runs
+// in the parent process, so gather and write the profile there via
+// SpecialPowers, then return the message for the content-side structured logger
+// to report.
+TestRunner._saveFailureProfile = function (testURL) {
+  return SpecialPowers.spawnChrome([testURL], async profileName => {
+    const { shouldSaveFailureProfile, saveProfileToUploadDir } =
+      ChromeUtils.importESModule(
+        "resource://testing-common/TestProfilerArtifact.sys.mjs"
+      );
+    return shouldSaveFailureProfile()
+      ? await saveProfileToUploadDir(profileName)
+      : null;
+  });
 };
 
 TestRunner.testUnloaded = function (result, runtime) {
@@ -953,7 +904,7 @@ TestRunner.testUnloaded = function (result, runtime) {
     );
 
     if (numAsserts < min || numAsserts > max) {
-      result = "ERROR";
+      result = "FAIL";
 
       var direction = "more";
       var target = max;
@@ -973,49 +924,83 @@ TestRunner.testUnloaded = function (result, runtime) {
           target +
           " assertions"
       );
-
-      // reset result so we don't print a second error on test-end
-      result = "OK";
     }
   }
 
-  TestRunner.structuredLogger.testEnd(
-    TestRunner.currentTestURL,
-    result,
-    "OK",
-    "Finished in " + runtime + "ms",
-    { runtime }
-  );
+  if (TestRunner._currentTestTimedOut && result == "PASS") {
+    result = "TIMEOUT";
+  }
 
-  // Always do this, so we can "reset" preferences between tests.
+  // Compare preferences before testEnd so that any changed-pref failures
+  // are attributed to the test that changed them. This also resets
+  // preferences between tests.
   // Note: this is for mochitest-plain only; browser tests do not
   // unconditionally reset between tests, see
   // checkPreferencesAfterTest in testing/mochitest/browser-test.js
-  SpecialPowers.comparePrefsToBaseline(
-    TestRunner.ignorePrefs,
-    TestRunner.verifyPrefsNextTest
-  );
-};
+  SpecialPowers.comparePrefsToBaseline(TestRunner.ignorePrefs, function (p) {
+    if (TestRunner.comparePrefs) {
+      let prefs = Array.from(SpecialPowers.Cu.waiveXrays(p), x =>
+        SpecialPowers.unwrapIfWrapped(SpecialPowers.Cu.unwaiveXrays(x))
+      );
+      for (let pr of prefs) {
+        record(false, false, "changed preference: " + pr);
+      }
+      if (prefs.length && result == "PASS") {
+        result = "FAIL";
+      }
+    }
 
-TestRunner.verifyPrefsNextTest = function (p) {
-  if (TestRunner.comparePrefs) {
-    let prefs = Array.from(SpecialPowers.Cu.waiveXrays(p), x =>
-      SpecialPowers.unwrapIfWrapped(SpecialPowers.Cu.unwaiveXrays(x))
-    );
-    prefs.forEach(pr =>
-      TestRunner.structuredLogger.error(
-        "TEST-UNEXPECTED-FAIL | " +
-          TestRunner.currentTestURL +
-          " | changed preference: " +
-          pr
-      )
-    );
-  }
-  TestRunner.doNextTest();
+    // Save the failing test's profile (and log where it went) before testEnd so
+    // the dashboards associate the artifact with this test. Guard the whole step
+    // so a problem saving the profile can never stop the run from proceeding.
+    (async function () {
+      try {
+        if (result != "PASS") {
+          let message = await TestRunner._saveFailureProfile(
+            TestRunner.currentTestURL
+          );
+          if (message) {
+            TestRunner.structuredLogger.testStatus(
+              TestRunner.currentTestURL,
+              null,
+              "FAIL",
+              "PASS",
+              message
+            );
+          }
+        }
+      } catch (e) {
+        TestRunner.structuredLogger.info(
+          "Failed to save failure profile: " + e
+        );
+      }
+
+      TestRunner.structuredLogger.testEnd(
+        TestRunner.currentTestURL,
+        result,
+        "PASS",
+        TestRunner._currentTestTimedOut
+          ? "Test timed out"
+          : "Finished in " + runtime + "ms",
+        { runtime }
+      );
+
+      TestRunner.doNextTest();
+    })();
+  });
 };
 
 TestRunner.doNextTest = function () {
-  TestRunner._currentTest++;
+  if (
+    TestRunner._currentTestRepeats < TestRunner.repeat &&
+    !TestRunner._haltTests
+  ) {
+    TestRunner._currentTestRepeats++;
+    TestRunner._lastTestFinished = -1;
+  } else {
+    TestRunner._currentTestRepeats = 0;
+    TestRunner._currentTest++;
+  }
   if (TestRunner.runSlower) {
     setTimeout(TestRunner.runNextTest, 1000);
   } else {

@@ -1,4 +1,3 @@
-/* -*- Mode: C++; tab-width: 2; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -9,7 +8,6 @@
 #include "GMPService.h"
 #include "GMPStorage.h"
 #include "mozIGeckoMediaPluginChromeService.h"
-#include "mozilla/Atomics.h"
 #include "mozilla/MozPromise.h"
 #include "mozilla/dom/ContentParent.h"
 #include "mozilla/gmp/PGMPParent.h"
@@ -42,7 +40,6 @@ class GeckoMediaPluginServiceParent final
   static already_AddRefed<GeckoMediaPluginServiceParent> GetSingleton();
 
   GeckoMediaPluginServiceParent();
-  nsresult Init() override;
 
   NS_DECL_ISUPPORTS_INHERITED
 
@@ -61,7 +58,7 @@ class GeckoMediaPluginServiceParent final
   NS_DECL_MOZIGECKOMEDIAPLUGINCHROMESERVICE
   NS_DECL_NSIOBSERVER
 
-  RefPtr<GenericPromise> EnsureInitialized();
+  RefPtr<GenericNonExclusivePromise> EnsureInitialized();
   RefPtr<GenericPromise> AsyncAddPluginDirectory(const nsAString& aDirectory);
 
   // GMP thread access only
@@ -108,6 +105,7 @@ class GeckoMediaPluginServiceParent final
 
   virtual ~GeckoMediaPluginServiceParent();
 
+  void ClearTemporaryStorage();
   void ClearStorage();
 
   already_AddRefed<GMPParent> SelectPluginForAPI(
@@ -125,6 +123,7 @@ class GeckoMediaPluginServiceParent final
   void UnloadPlugins();
   void CrashPlugins();
   void NotifySyncShutdownComplete();
+  void RejectPendingInitPromise();
 
   void RemoveOnGMPThread(const nsAString& aDirectory,
                          const bool aDeleteFromDisk, const bool aCanDefer);
@@ -149,6 +148,9 @@ class GeckoMediaPluginServiceParent final
   friend class GMPParent;
   void ReAddOnGMPThread(const RefPtr<GMPParent>& aOld);
   void PluginTerminated(const RefPtr<GMPParent>& aOld);
+  nsresult InitMainThread() override;
+  void UninitMainThread() override;
+  void OnShutdown() override;
   void InitializePlugins(nsISerialEventTarget* GMPThread) override;
   RefPtr<GenericPromise> LoadFromEnvironment();
   RefPtr<GenericPromise> AddOnGMPThread(nsString aDirectory);
@@ -158,6 +160,8 @@ class GeckoMediaPluginServiceParent final
       const nsACString& aAPI, const nsTArray<nsCString>& aTags) override;
 
  private:
+  already_AddRefed<GMPParent> CreateGMPParent();
+
   // Creates a copy of aOriginal. Note that the caller is responsible for
   // adding this to GeckoMediaPluginServiceParent::mPlugins.
   already_AddRefed<GMPParent> ClonePlugin(const GMPParent* aOriginal);
@@ -198,10 +202,6 @@ class GeckoMediaPluginServiceParent final
   // Protected by mMutex from the base class.
   nsTArray<RefPtr<GMPParent>> mPlugins MOZ_GUARDED_BY(mMutex);
 
-  // True if we've inspected MOZ_GMP_PATH on the GMP thread and loaded any
-  // plugins found there into mPlugins.
-  Atomic<bool> mScannedPluginOnDisk;
-
   template <typename T>
   class MainThreadOnly {
    public:
@@ -220,7 +220,8 @@ class GeckoMediaPluginServiceParent final
 
   nsTArray<nsString> mPluginsWaitingForDeletion;
 
-  nsCOMPtr<nsIFile> mStorageBaseDir;
+  // Set by InitStorage() on the main thread, readable from any thread.
+  nsCOMPtr<nsIFile> mStorageBaseDir MOZ_GUARDED_BY(mMutex);
 
   // Hashes of (origin,topLevelOrigin) to the node id for
   // non-persistent sessions.
@@ -233,7 +234,7 @@ class GeckoMediaPluginServiceParent final
   // Synchronization for barrier that ensures we've loaded GMPs from
   // MOZ_GMP_PATH before allowing GetContentParentFrom() to proceed.
   Monitor mInitPromiseMonitor;
-  MozMonitoredPromiseHolder<GenericPromise> mInitPromise;
+  MozMonitoredPromiseHolder<GenericNonExclusivePromise> mInitPromise;
   bool mLoadPluginsFromDiskComplete;
 
   // Hashes nodeId to the hashtable of storage for that nodeId.
@@ -241,8 +242,7 @@ class GeckoMediaPluginServiceParent final
 
   // Tracks how many IPC connections to GMPServices running in content
   // processes we have. When this is empty we can safely shut down.
-  // Synchronized across thread via mMutex in base class.
-  nsTArray<GMPServiceParent*> mServiceParents;
+  nsTArray<GMPServiceParent*> mServiceParents MOZ_GUARDED_BY(mMutex);
 
   uint32_t mDirectoriesAdded = 0;
   uint32_t mDirectoriesInProgress = 0;
@@ -288,13 +288,23 @@ class GMPServiceParent final : public PGMPServiceParent {
                                nsTArray<ProcessId>&& aAlreadyBridgedTo,
                                LaunchGMPResolver&& aResolve) override;
 
+  // Releases the profile-before-change shutdown blocker. Called from
+  // GeckoMediaPluginServiceParent::UnloadPlugins(). Must be called with
+  // mService->mMutex held (asserted); safe to null the UniquePtr from any
+  // thread because ~ShutdownBlockingTicketImpl posts RemoveBlocker to the
+  // main thread internally.
+  void BeginShutdown();
+
  private:
   ~GMPServiceParent();
 
   const RefPtr<GeckoMediaPluginServiceParent> mService;
 
-  // Ticket that controls the shutdown blocker.
-  const UniquePtr<media::ShutdownBlockingTicket> mShutdownBlocker;
+  // Ticket that holds a blocker on the profile-before-change barrier.
+  // Released when this actor is destroyed, or proactively from BeginShutdown()
+  // so that profile-before-change isn't blocked waiting for the PGMPService
+  // channel to close at xpcom-shutdown-threads.
+  UniquePtr<media::ShutdownBlockingTicket> mShutdownBlocker;
 };
 
 }  // namespace gmp

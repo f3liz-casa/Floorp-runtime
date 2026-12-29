@@ -1,18 +1,17 @@
-/* -*- Mode: C++; tab-width: 2; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#ifndef mozilla_net_CookieServiceChild_h__
-#define mozilla_net_CookieServiceChild_h__
+#ifndef mozilla_net_CookieServiceChild_h_
+#define mozilla_net_CookieServiceChild_h_
 
 #include "CookieKey.h"
+#include "mozIThirdPartyUtil.h"
 #include "mozilla/net/PCookieServiceChild.h"
 #include "nsClassHashtable.h"
 #include "nsICookieService.h"
-#include "mozIThirdPartyUtil.h"
-#include "nsWeakReference.h"
 #include "nsThreadUtils.h"
+#include "nsWeakReference.h"
 
 class nsIEffectiveTLDService;
 class nsILoadInfo;
@@ -32,9 +31,6 @@ class CookieServiceChild final : public PCookieServiceChild,
   NS_DECL_ISUPPORTS
   NS_DECL_NSICOOKIESERVICE
 
-  typedef nsTArray<RefPtr<Cookie>> CookiesList;
-  typedef nsClassHashtable<CookieKey, CookiesList> CookiesMap;
-
   CookieServiceChild();
 
   void Init();
@@ -52,6 +48,9 @@ class CookieServiceChild final : public PCookieServiceChild,
                                         const Maybe<nsID>& aOperationID);
 
  private:
+  class CookiesList;
+  using CookiesMap = nsClassHashtable<CookieKey, CookiesList>;
+
   ~CookieServiceChild();
 
   enum class CookieNotificationAction {
@@ -91,4 +90,4 @@ class CookieServiceChild final : public PCookieServiceChild,
 }  // namespace net
 }  // namespace mozilla
 
-#endif  // mozilla_net_CookieServiceChild_h__
+#endif  // mozilla_net_CookieServiceChild_h_

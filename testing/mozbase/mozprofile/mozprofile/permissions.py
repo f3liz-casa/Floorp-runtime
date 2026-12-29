@@ -98,9 +98,9 @@ class Location:
 
     def isEqual(self, location):
         """compare scheme://host:port, but ignore options"""
-        return len(
-            [i for i in self.attrs if getattr(self, i) == getattr(location, i)]
-        ) == len(self.attrs)
+        return len([
+            i for i in self.attrs if getattr(self, i) == getattr(location, i)
+        ]) == len(self.attrs)
 
     __eq__ = isEqual
 
@@ -151,11 +151,10 @@ class ServerLocations:
         """
         Reads the file and adds all valid locations to the ``self._locations`` array.
 
-        :param filename: in the format of server-locations.txt_
+        :param filename: in the format of
+          :searchfox:`server-locations.txt <build/pgo/server-locations.txt>`
         :param check_for_primary: if True, a ``MissingPrimaryLocationError`` exception is raised
           if no primary is found
-
-        .. _server-locations.txt: http://searchfox.org/mozilla-central/source/build/pgo/server-locations.txt # noqa
 
         The only exception is that the port, if not defined, defaults to 80 or 443.
 
@@ -242,9 +241,11 @@ class Permissions:
                 user_prefs.append(("network.trr.uri", trrUri))
                 user_prefs.append(("network.trr.bootstrapAddr", "127.0.0.1"))
                 user_prefs.append(("network.dns.force_use_https_rr", True))
-                user_prefs.append(
-                    ("network.dns.https_rr.check_record_with_cname", False)
-                )
+                user_prefs.append((
+                    "network.dns.https_rr.check_record_with_cname",
+                    False,
+                ))
+                user_prefs.append(("network.dns.port_prefixed_qname_https_rr", False))
             else:
                 user_prefs = self.pac_prefs(proxy)
         else:

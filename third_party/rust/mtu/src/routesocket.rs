@@ -11,19 +11,20 @@ use std::{
     sync::atomic::Ordering,
 };
 
-use libc::{fsync, read, socket, write, SOCK_RAW};
+use libc::{SOCK_RAW, fsync, read, socket, write};
 
 use crate::unlikely_err;
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
-type AtomicRouteSocketSeq = std::sync::atomic::AtomicU32;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-type RouteSocketSeq = u32;
-
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-type AtomicRouteSocketSeq = std::sync::atomic::AtomicI32;
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-type RouteSocketSeq = i32;
+cfg_select! {
+    any(target_os = "linux", target_os = "android") => {
+        type AtomicRouteSocketSeq = std::sync::atomic::AtomicU32;
+        type RouteSocketSeq = u32;
+    }
+    _ => {
+        type AtomicRouteSocketSeq = std::sync::atomic::AtomicI32;
+        type RouteSocketSeq = i32;
+    }
+}
 
 static SEQ: AtomicRouteSocketSeq = AtomicRouteSocketSeq::new(0);
 
@@ -77,5 +78,18 @@ impl Read for RouteSocket {
         // read a well-formed message back out, and not block.
         let res = unsafe { read(self.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
         check_result(res)
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod test {
+    use super::*;
+
+    #[test]
+    fn check_result_error_and_success() {
+        assert!(check_result(-1).is_err());
+        assert_eq!(check_result(0).unwrap(), 0);
+        assert_eq!(check_result(42).unwrap(), 42);
     }
 }

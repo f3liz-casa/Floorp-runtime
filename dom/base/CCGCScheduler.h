@@ -2,8 +2,10 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
+#ifndef mozilla_dom_CCGCScheduler_h
+#define mozilla_dom_CCGCScheduler_h
+
 #include "js/SliceBudget.h"
-#include "mozilla/ArrayUtils.h"
 #include "mozilla/CycleCollectedJSContext.h"
 #include "mozilla/IdleTaskRunner.h"
 #include "mozilla/MainThreadIdlePeriod.h"
@@ -43,6 +45,9 @@ extern const TimeDuration kIdleICCSliceBudget;
 
 // Maximum total duration for an ICC
 extern const TimeDuration kMaxICCDuration;
+
+// Minimum GC or CC slice budget, used when an idle deadline has already passed.
+extern const TimeDuration kMinSliceBudget;
 
 // Force a CC after this long if there's more than NS_CC_FORCED_PURPLE_LIMIT
 // objects in the purple buffer.
@@ -158,7 +163,7 @@ class CCGCScheduler {
   bool NeedsFullGC() const { return mNeedsFullGC; }
 
   // Requests
-  void PokeGC(JS::GCReason aReason, JSObject* aObj, TimeDuration aDelay = 0);
+  void PokeGC(JS::GCReason aReason, JSObject* aObj, TimeDuration aDelay = {});
   void PokeShrinkingGC();
   void PokeFullGC();
   void MaybePokeCC(TimeStamp aNow, uint32_t aSuspectedCCObjects);
@@ -190,9 +195,9 @@ class CCGCScheduler {
    * Then it runs every
    * StaticPrefs::javascript_options_gc_delay_interslice()
    */
-  void EnsureGCRunner(TimeDuration aDelay);
+  void EnsureGCRunner(TimeDuration aDelay = {});
 
-  // If GCRunner isn't active, this calls EnsureGCRunner(0). Otherwise the timer
+  // If GCRunner isn't active, this calls EnsureGCRunner(). Otherwise the timer
   // is reset.
   void EnsureOrResetGCRunner();
 
@@ -542,3 +547,5 @@ class CCGCScheduler {
 };
 
 }  // namespace mozilla
+
+#endif  // mozilla_dom_CCGCScheduler_h

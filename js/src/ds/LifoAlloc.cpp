@@ -1,23 +1,15 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*-
- * vim: set ts=8 sts=2 et sw=2 tw=80:
- * This Source Code Form is subject to the terms of the Mozilla Public
+/* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "ds/LifoAlloc.h"
 
 #include "mozilla/Likely.h"
-#include "mozilla/MathAlgorithms.h"
 
 #include <algorithm>
-
-#ifdef LIFO_CHUNK_PROTECT
-#  include "gc/Memory.h"
-#endif
+#include <bit>
 
 using namespace js;
-
-using mozilla::tl::BitSize;
 
 namespace js {
 namespace detail {
@@ -39,63 +31,11 @@ UniquePtr<BumpChunk> BumpChunk::newWithCapacity(size_t size, arena_id_t arena) {
   return result;
 }
 
-#ifdef LIFO_CHUNK_PROTECT
-
-static uint8_t* AlignPtrUp(uint8_t* ptr, uintptr_t align) {
-  MOZ_ASSERT(mozilla::IsPowerOfTwo(align));
-  uintptr_t uptr = uintptr_t(ptr);
-  uintptr_t diff = uptr & (align - 1);
-  diff = (align - diff) & (align - 1);
-  uptr = uptr + diff;
-  return (uint8_t*)uptr;
-}
-
-static uint8_t* AlignPtrDown(uint8_t* ptr, uintptr_t align) {
-  MOZ_ASSERT(mozilla::IsPowerOfTwo(align));
-  uintptr_t uptr = uintptr_t(ptr);
-  uptr = uptr & ~(align - 1);
-  return (uint8_t*)uptr;
-}
-
-void BumpChunk::setReadOnly() {
-  uintptr_t pageSize = gc::SystemPageSize();
-  // The allocated chunks might not be aligned on page boundaries. This code
-  // is used to ensure that we are changing the memory protection of pointers
-  // which are within the range of the BumpChunk, or that the range formed by
-  // [b .. e] is empty.
-  uint8_t* b = base();
-  uint8_t* e = capacity_;
-  b = AlignPtrUp(b, pageSize);
-  e = AlignPtrDown(e, pageSize);
-  if (e <= b) {
-    return;
-  }
-  gc::MakePagesReadOnly(b, e - b);
-}
-
-void BumpChunk::setReadWrite() {
-  uintptr_t pageSize = gc::SystemPageSize();
-  // The allocated chunks might not be aligned on page boundaries. This code
-  // is used to ensure that we are changing the memory protection of pointers
-  // which are within the range of the BumpChunk, or that the range formed by
-  // [b .. e] is empty.
-  uint8_t* b = base();
-  uint8_t* e = capacity_;
-  b = AlignPtrUp(b, pageSize);
-  e = AlignPtrDown(e, pageSize);
-  if (e <= b) {
-    return;
-  }
-  gc::UnprotectPages(b, e - b);
-}
-
-#endif
-
 }  // namespace detail
 }  // namespace js
 
 void LifoAlloc::reset(size_t defaultChunkSize) {
-  MOZ_ASSERT(mozilla::IsPowerOfTwo(defaultChunkSize));
+  MOZ_ASSERT(std::has_single_bit(defaultChunkSize));
 
   while (!chunks_.empty()) {
     chunks_.popFirst();
@@ -171,8 +111,10 @@ LifoAlloc::UniqueBumpChunk LifoAlloc::newChunkWithCapacity(size_t n,
   // bytes in a newly allocated chunk, or default to |defaultChunkSize_|.
 
   size_t minSize;
-  if (MOZ_UNLIKELY(!detail::BumpChunk::allocSizeWithRedZone(n, &minSize) ||
-                   (minSize & (size_t(1) << (BitSize<size_t>::value - 1))))) {
+  if (MOZ_UNLIKELY(
+          !detail::BumpChunk::allocSizeWithRedZone(n, &minSize) ||
+          (minSize &
+           (size_t(1) << (std::numeric_limits<size_t>::digits - 1))))) {
     return nullptr;
   }
 
@@ -315,11 +257,10 @@ void LifoAlloc::release(Mark mark) {
       released = std::move(list);
     } else {
       released = list.splitAfter(m.markedChunk());
-    }
-
-    // Release everything which follows the mark in the last chunk.
-    if (!list.empty()) {
-      list.last()->release(m);
+      // Release everything which follows the mark in the last chunk.
+      if (!list.empty()) {
+        list.last()->release(m);
+      }
     }
   };
 
@@ -405,29 +346,3 @@ void LifoAlloc::transferUnusedFrom(LifoAlloc* other) {
   incrementCurSize(size);
   other->decrementCurSize(size);
 }
-
-#ifdef LIFO_CHUNK_PROTECT
-void LifoAlloc::setReadOnly() {
-  for (detail::BumpChunk& bc : chunks_) {
-    bc.setReadOnly();
-  }
-  for (detail::BumpChunk& bc : oversize_) {
-    bc.setReadOnly();
-  }
-  for (detail::BumpChunk& bc : unused_) {
-    bc.setReadOnly();
-  }
-}
-
-void LifoAlloc::setReadWrite() {
-  for (detail::BumpChunk& bc : chunks_) {
-    bc.setReadWrite();
-  }
-  for (detail::BumpChunk& bc : oversize_) {
-    bc.setReadWrite();
-  }
-  for (detail::BumpChunk& bc : unused_) {
-    bc.setReadWrite();
-  }
-}
-#endif

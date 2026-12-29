@@ -10,19 +10,23 @@ use crate::dom::TElement;
 use crate::invalidation::element::invalidator::InvalidationResult;
 use crate::invalidation::element::restyle_hints::RestyleHint;
 use crate::properties::ComputedValues;
-use crate::selector_parser::{PseudoElement, RestyleDamage, EAGER_PSEUDO_COUNT};
+use crate::selector_parser::{EAGER_PSEUDO_COUNT, PseudoElement, RestyleDamage};
 use crate::style_resolver::{PrimaryStyle, ResolvedElementStyles, ResolvedStyle};
+use crate::traversal_flags::TraversalFlags;
+use crate::values::specified::TreeCountingFunction;
 #[cfg(feature = "gecko")]
 use malloc_size_of::MallocSizeOfOps;
 use selectors::matching::SelectorCaches;
 use servo_arc::Arc;
-use std::fmt;
-use std::mem;
 use std::ops::{Deref, DerefMut};
+use std::{fmt, mem};
+
+#[cfg(debug_assertions)]
+use atomic_refcell::{AtomicRef, AtomicRefCell, AtomicRefMut};
 
 bitflags! {
     /// Various flags stored on ElementData.
-    #[derive(Debug, Default)]
+    #[derive(Clone, Copy, Debug, Default)]
     pub struct ElementDataFlags: u8 {
         /// Whether the styles changed for this restyle.
         const WAS_RESTYLED = 1 << 0;
@@ -46,8 +50,10 @@ bitflags! {
         /// apply the style sharing cache to cousins.
         const PRIMARY_STYLE_REUSED_VIA_RULE_NODE = 1 << 2;
 
-        /// Whether this element may have matched rules inside @starting-style.
-        const MAY_HAVE_STARTING_STYLE = 1 << 3;
+        /// Whether the style of the parent of this element changed due to animations during the
+        /// current traversal. If so, the before-change style of this element needs to be computed
+        /// if it's restyled for other reasons, see StyleResolverForElement::before_change_style.
+        const ANCESTOR_ANIMATIONS_CHANGED = 1 << 3;
     }
 }
 
@@ -100,7 +106,7 @@ impl fmt::Debug for EagerPseudoArray {
                     f,
                     "{:?}: {:?}, ",
                     PseudoElement::from_eager_index(i),
-                    &values.rules
+                    values.rules
                 )?;
             }
         }
@@ -108,12 +114,7 @@ impl fmt::Debug for EagerPseudoArray {
     }
 }
 
-// Can't use [None; EAGER_PSEUDO_COUNT] here because it complains
-// about Copy not being implemented for our Arc type.
-#[cfg(feature = "gecko")]
-const EMPTY_PSEUDO_ARRAY: &'static EagerPseudoArrayInner = &[None, None, None, None];
-#[cfg(feature = "servo")]
-const EMPTY_PSEUDO_ARRAY: &'static EagerPseudoArrayInner = &[None, None, None];
+const EMPTY_PSEUDO_ARRAY: &EagerPseudoArrayInner = &[const { None }; EAGER_PSEUDO_COUNT];
 
 impl EagerPseudoStyles {
     /// Returns whether there are any pseudo styles.
@@ -192,7 +193,7 @@ impl ElementStyles {
 
     /// Whether this element `display` value is `none`.
     pub fn is_display_none(&self) -> bool {
-        self.primary().get_box().clone_display().is_none()
+        self.primary().get_box().get_display().is_none()
     }
 
     /// Whether this element uses viewport units.
@@ -207,14 +208,73 @@ impl ElementStyles {
             ViewportUnitUsage::None
         }
 
-        let mut usage = usage_from_flags(self.primary().flags);
+        let primary = self.primary();
+        let mut usage = usage_from_flags(primary.flags);
+
+        // Check cached lazy pseudos on the primary style.
+        primary.each_cached_lazy_pseudo(|style| {
+            usage = std::cmp::max(usage, usage_from_flags(style.flags));
+        });
+
         for pseudo_style in self.pseudos.as_array() {
-            if let Some(ref pseudo_style) = pseudo_style {
+            if let Some(pseudo_style) = pseudo_style {
                 usage = std::cmp::max(usage, usage_from_flags(pseudo_style.flags));
+                // Also check cached lazy pseudos on eager pseudo styles.
+                pseudo_style.each_cached_lazy_pseudo(|style| {
+                    usage = std::cmp::max(usage, usage_from_flags(style.flags));
+                });
             }
         }
 
         usage
+    }
+
+    /// Whether this element uses sibling-count() or sibling-index().
+    pub fn uses_tree_counting_function(&self, t: TreeCountingFunction) -> bool {
+        let usage_from_flags = |flags: ComputedValueFlags| {
+            if t == TreeCountingFunction::SiblingCount
+                && flags.intersects(ComputedValueFlags::USES_SIBLING_COUNT)
+            {
+                return true;
+            }
+            if t == TreeCountingFunction::SiblingIndex
+                && flags.intersects(ComputedValueFlags::USES_SIBLING_INDEX)
+            {
+                return true;
+            }
+            false
+        };
+
+        if usage_from_flags(self.primary().flags) {
+            return true;
+        }
+
+        for pseudo_style in self.pseudos.as_array().iter().flatten() {
+            if usage_from_flags(pseudo_style.flags) {
+                return true;
+            }
+        }
+
+        false
+    }
+
+    /// Whether this element's styles use an element-scoped `random()`.
+    pub fn uses_element_scoped_random(&self) -> bool {
+        let usage_from_flags = |flags: ComputedValueFlags| {
+            flags.intersects(ComputedValueFlags::USES_ELEMENT_SCOPED_RANDOM)
+        };
+
+        if usage_from_flags(self.primary().flags) {
+            return true;
+        }
+
+        for pseudo_style in self.pseudos.as_array().iter().flatten() {
+            if usage_from_flags(pseudo_style.flags) {
+                return true;
+            }
+        }
+
+        false
     }
 
     #[cfg(feature = "gecko")]
@@ -248,7 +308,7 @@ impl fmt::Debug for ElementStyles {
 /// In Gecko, this hangs directly off the Element. Servo, this is embedded
 /// inside of layout data, which itself hangs directly off the Element. In
 /// both cases, it is wrapped inside an AtomicRefCell to ensure thread safety.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct ElementData {
     /// The styles for the element and its pseudo-elements.
     pub styles: ElementStyles,
@@ -263,10 +323,103 @@ pub struct ElementData {
 
     /// Flags.
     pub flags: ElementDataFlags,
+
+    /// The before-change style of this element for transitions, if the element was restyled during
+    /// the current traversal, its before-change style is not its current style, and its children
+    /// are going to be traversed too. See StyleResolverForElement::before_change_style.
+    pub before_change_style: Option<Arc<ComputedValues>>,
+}
+
+impl fmt::Debug for ElementData {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let mut f = f.debug_struct("ElementData");
+        f.field("styles", &self.styles)
+            .field("damage", &self.damage)
+            .field("hint", &self.hint)
+            .field("flags", &self.flags)
+            .field(
+                "before_change_style",
+                &self.before_change_style.as_ref().map(|s| &s.rules),
+            )
+            .finish()
+    }
+}
+
+/// A struct that wraps ElementData, giving it the ability of doing thread-safety checks.
+#[derive(Debug, Default)]
+pub struct ElementDataWrapper {
+    inner: std::cell::UnsafeCell<ElementData>,
+    /// Implements optional (debug_assertions-only) thread-safety checking.
+    #[cfg(debug_assertions)]
+    refcell: AtomicRefCell<()>,
+}
+
+/// A read-only reference to ElementData.
+#[derive(Debug)]
+pub struct ElementDataMut<'a> {
+    v: &'a mut ElementData,
+    #[cfg(debug_assertions)]
+    _borrow: AtomicRefMut<'a, ()>,
+}
+
+/// A mutable reference to ElementData.
+#[derive(Debug)]
+pub struct ElementDataRef<'a> {
+    v: &'a ElementData,
+    #[cfg(debug_assertions)]
+    _borrow: AtomicRef<'a, ()>,
+}
+
+impl ElementDataWrapper {
+    /// Gets a non-exclusive reference to this ElementData.
+    #[inline(always)]
+    pub fn borrow(&self) -> ElementDataRef<'_> {
+        #[cfg(debug_assertions)]
+        let borrow = self.refcell.borrow();
+        ElementDataRef {
+            v: unsafe { &*self.inner.get() },
+            #[cfg(debug_assertions)]
+            _borrow: borrow,
+        }
+    }
+
+    /// Gets an exclusive reference to this ElementData.
+    #[inline(always)]
+    pub fn borrow_mut(&self) -> ElementDataMut<'_> {
+        #[cfg(debug_assertions)]
+        let borrow = self.refcell.borrow_mut();
+        ElementDataMut {
+            v: unsafe { &mut *self.inner.get() },
+            #[cfg(debug_assertions)]
+            _borrow: borrow,
+        }
+    }
+}
+
+impl<'a> Deref for ElementDataRef<'a> {
+    type Target = ElementData;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.v
+    }
+}
+
+impl<'a> Deref for ElementDataMut<'a> {
+    type Target = ElementData;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &*self.v
+    }
+}
+
+impl<'a> DerefMut for ElementDataMut<'a> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut *self.v
+    }
 }
 
 // There's one of these per rendered elements so it better be small.
-size_of_test!(ElementData, 24);
+size_of_test!(ElementData, 32);
 
 /// The kind of restyle that a single element should do.
 #[derive(Debug)]
@@ -282,19 +435,64 @@ pub enum RestyleKind {
     CascadeOnly,
 }
 
+fn needs_to_match_self(hint: RestyleHint, style: &ComputedValues) -> bool {
+    if hint.intersects(RestyleHint::RESTYLE_SELF) {
+        return true;
+    }
+    if hint.intersects(RestyleHint::RESTYLE_SELF_IF_PSEUDO) && style.is_pseudo_style() {
+        return true;
+    }
+    if hint.intersects(RestyleHint::RESTYLE_IF_AFFECTED_BY_WM_OR_ANCESTOR_FONT)
+        && style
+            .flags
+            .intersects(ComputedValueFlags::USES_FONT_OR_WM_RELATIVE_UNITS_ON_CONTAINER_QUERIES)
+    {
+        return true;
+    }
+    hint.intersects(
+        RestyleHint::RESTYLE_IF_AFFECTED_BY_STYLE_QUERIES
+            | RestyleHint::RESTYLE_IF_AFFECTED_BY_NAMED_STYLE_CONTAINER,
+    ) && style
+        .flags
+        .intersects(ComputedValueFlags::DEPENDS_ON_CONTAINER_STYLE_QUERY)
+}
+
+fn needs_to_recascade_self(hint: RestyleHint, style: &ComputedValues) -> bool {
+    if hint.intersects(RestyleHint::RECASCADE_SELF) {
+        return true;
+    }
+    if hint.intersects(RestyleHint::RECASCADE_SELF_IF_INHERIT_RESET_STYLE)
+        && style
+            .flags
+            .contains(ComputedValueFlags::INHERITS_RESET_STYLE)
+    {
+        return true;
+    }
+    if hint.intersects(RestyleHint::RESTYLE_IF_AFFECTED_BY_WM_OR_ANCESTOR_FONT)
+        && style
+            .flags
+            .contains(ComputedValueFlags::USES_FONT_OR_WM_RELATIVE_UNITS)
+    {
+        return true;
+    }
+    false
+}
+
 impl ElementData {
     /// Invalidates style for this element, its descendants, and later siblings,
     /// based on the snapshot of the element that we took when attributes or
     /// state changed.
-    pub fn invalidate_style_if_needed<'a, E: TElement>(
+    pub fn invalidate_style_if_needed<E: TElement>(
         &mut self,
         element: E,
         shared_context: &SharedStyleContext,
         stack_limit_checker: Option<&StackLimitChecker>,
-        selector_caches: &'a mut SelectorCaches,
+        selector_caches: &mut SelectorCaches,
     ) -> InvalidationResult {
-        // In animation-only restyle we shouldn't touch snapshot at all.
-        if shared_context.traversal_flags.for_animation_only() {
+        if shared_context
+            .traversal_flags
+            .contains(TraversalFlags::Forgetful)
+        {
             return InvalidationResult::empty();
         }
 
@@ -347,15 +545,25 @@ impl ElementData {
         let reused_via_rule_node = self
             .flags
             .contains(ElementDataFlags::PRIMARY_STYLE_REUSED_VIA_RULE_NODE);
-        let may_have_starting_style = self
-            .flags
-            .contains(ElementDataFlags::MAY_HAVE_STARTING_STYLE);
 
         PrimaryStyle {
             style: ResolvedStyle(self.styles.primary().clone()),
             reused_via_rule_node,
-            may_have_starting_style,
         }
+    }
+
+    /// Return a copy of the element's primary style as a resolved style with the
+    /// given flags.
+    pub fn clone_style_with_flags(&self, flags: ComputedValueFlags) -> ResolvedStyle {
+        let primary_style = self.styles.primary();
+        // We are only using this pseudo to find the correct pseudo type so it
+        // does not matter it technically belongs to a different style.
+        let pseudo = primary_style.pseudo();
+        ResolvedStyle(
+            primary_style
+                .deref()
+                .clone_with_flags(flags, pseudo.as_ref()),
+        )
     }
 
     /// Sets a new set of styles, returning the old ones.
@@ -364,98 +572,36 @@ impl ElementData {
             ElementDataFlags::PRIMARY_STYLE_REUSED_VIA_RULE_NODE,
             new_styles.primary.reused_via_rule_node,
         );
-        self.flags.set(
-            ElementDataFlags::MAY_HAVE_STARTING_STYLE,
-            new_styles.primary.may_have_starting_style,
-        );
-
         mem::replace(&mut self.styles, new_styles.into())
     }
 
     /// Returns the kind of restyling that we're going to need to do on this
     /// element, based of the stored restyle hint.
-    pub fn restyle_kind(&self, shared_context: &SharedStyleContext) -> Option<RestyleKind> {
-        let style = match self.styles.primary {
-            Some(ref s) => s,
-            None => return Some(RestyleKind::MatchAndCascade),
+    pub fn restyle_kind(&self) -> Option<RestyleKind> {
+        let Some(ref style) = self.styles.primary else {
+            return Some(RestyleKind::MatchAndCascade);
         };
-
-        if shared_context.traversal_flags.for_animation_only() {
-            return self.restyle_kind_for_animation(shared_context);
-        }
 
         let hint = self.hint;
         if hint.is_empty() {
             return None;
         }
 
-        let needs_to_match_self = hint.intersects(RestyleHint::RESTYLE_SELF) ||
-            (hint.intersects(RestyleHint::RESTYLE_SELF_IF_PSEUDO) && style.is_pseudo_style());
-        if needs_to_match_self {
+        if needs_to_match_self(hint, style) {
             return Some(RestyleKind::MatchAndCascade);
         }
 
         if hint.has_replacements() {
-            debug_assert!(
-                !hint.has_animation_hint(),
-                "Animation only restyle hint should have already processed"
-            );
             return Some(RestyleKind::CascadeWithReplacements(
                 hint & RestyleHint::replacements(),
             ));
         }
 
-        let needs_to_recascade_self = hint.intersects(RestyleHint::RECASCADE_SELF) ||
-            (hint.intersects(RestyleHint::RECASCADE_SELF_IF_INHERIT_RESET_STYLE) &&
-                style
-                    .flags
-                    .contains(ComputedValueFlags::INHERITS_RESET_STYLE));
-        if needs_to_recascade_self {
+        if needs_to_recascade_self(hint, style) {
             return Some(RestyleKind::CascadeOnly);
         }
 
         None
-    }
-
-    /// Returns the kind of restyling for animation-only restyle.
-    fn restyle_kind_for_animation(
-        &self,
-        shared_context: &SharedStyleContext,
-    ) -> Option<RestyleKind> {
-        debug_assert!(shared_context.traversal_flags.for_animation_only());
-        debug_assert!(self.has_styles());
-
-        // FIXME: We should ideally restyle here, but it is a hack to work around our weird
-        // animation-only traversal stuff: If we're display: none and the rules we could
-        // match could change, we consider our style up-to-date. This is because re-cascading with
-        // and old style doesn't guarantee returning the correct animation style (that's
-        // bug 1393323). So if our display changed, and it changed from display: none, we would
-        // incorrectly forget about it and wouldn't be able to correctly style our descendants
-        // later.
-        // XXX Figure out if this still makes sense.
-        let hint = self.hint;
-        if self.styles.is_display_none() && hint.intersects(RestyleHint::RESTYLE_SELF) {
-            return None;
-        }
-
-        let style = self.styles.primary();
-        // Return either CascadeWithReplacements or CascadeOnly in case of animation-only restyle.
-        // I.e. animation-only restyle never does selector matching.
-        if hint.has_animation_hint() {
-            return Some(RestyleKind::CascadeWithReplacements(
-                hint & RestyleHint::for_animations(),
-            ));
-        }
-
-        let needs_to_recascade_self = hint.intersects(RestyleHint::RECASCADE_SELF) ||
-            (hint.intersects(RestyleHint::RECASCADE_SELF_IF_INHERIT_RESET_STYLE) &&
-                style
-                    .flags
-                    .contains(ComputedValueFlags::INHERITS_RESET_STYLE));
-        if needs_to_recascade_self {
-            return Some(RestyleKind::CascadeOnly);
-        }
-        return None;
     }
 
     /// Drops any restyle state from the element.
@@ -472,7 +618,9 @@ impl ElementData {
     #[inline]
     pub fn clear_restyle_flags_and_damage(&mut self) {
         self.damage = RestyleDamage::empty();
-        self.flags.remove(ElementDataFlags::WAS_RESTYLED);
+        self.flags
+            .remove(ElementDataFlags::WAS_RESTYLED | ElementDataFlags::ANCESTOR_ANIMATIONS_CHANGED);
+        self.before_change_style = None;
     }
 
     /// Mark this element as restyled, which is useful to know whether we need
@@ -521,8 +669,8 @@ impl ElementData {
     /// we need for style sharing, the latter does not.
     pub fn safe_for_cousin_sharing(&self) -> bool {
         if self.flags.intersects(
-            ElementDataFlags::TRAVERSED_WITHOUT_STYLING |
-                ElementDataFlags::PRIMARY_STYLE_REUSED_VIA_RULE_NODE,
+            ElementDataFlags::TRAVERSED_WITHOUT_STYLING
+                | ElementDataFlags::PRIMARY_STYLE_REUSED_VIA_RULE_NODE,
         ) {
             return false;
         }
@@ -530,7 +678,7 @@ impl ElementData {
             .styles
             .primary()
             .get_box()
-            .clone_container_type()
+            .get_container_type()
             .is_normal()
         {
             return false;
@@ -546,13 +694,5 @@ impl ElementData {
         // We may measure more fields in the future if DMD says it's worth it.
 
         n
-    }
-
-    /// Returns true if this element data may need to compute the starting style for CSS
-    /// transitions.
-    #[inline]
-    pub fn may_have_starting_style(&self) -> bool {
-        self.flags
-            .contains(ElementDataFlags::MAY_HAVE_STARTING_STYLE)
     }
 }

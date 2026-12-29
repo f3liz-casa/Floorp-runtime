@@ -19,6 +19,13 @@ namespace sandbox {
 // This class centralizes most of the knowledge related to file system policy
 class FileSystemPolicy {
  public:
+  // For read-only access, we consider all flags that are not known to be
+  // read-only as potentially used for write.
+  static constexpr DWORD kReadonlyAllowedFlags =
+      FILE_READ_DATA | FILE_READ_ATTRIBUTES | FILE_READ_EA | SYNCHRONIZE |
+      FILE_EXECUTE | GENERIC_READ | GENERIC_EXECUTE | READ_CONTROL;
+  static constexpr DWORD kReadonlyRestrictedFlags = ~kReadonlyAllowedFlags;
+
   // Creates the required low-level policy rules to evaluate a high-level
   // policy rule for File IO, in particular open or create actions.
   // 'name' is the file or directory name.
@@ -92,10 +99,6 @@ class FileSystemPolicy {
                                        IO_STATUS_BLOCK* io_block,
                                        NTSTATUS* nt_status);
 };
-
-// Expands the path and check if it's a reparse point. Returns false if the path
-// cannot be trusted.
-bool PreProcessName(std::wstring* path);
 
 // Corrects global paths to have a correctly escaped NT prefix at the
 // beginning. If the name has no NT prefix (either normal or escaped)

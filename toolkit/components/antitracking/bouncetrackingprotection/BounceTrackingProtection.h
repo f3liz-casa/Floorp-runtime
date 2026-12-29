@@ -1,11 +1,11 @@
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
-#ifndef mozilla_BounceTrackingProtection_h__
-#define mozilla_BounceTrackingProtection_h__
+#ifndef mozilla_BounceTrackingProtection_h_
+#define mozilla_BounceTrackingProtection_h_
 
 #include "BounceTrackingMapEntry.h"
-#include "BounceTrackingStorageObserver.h"
+#include "BounceTrackingRecord.h"
 #include "mozilla/Logging.h"
 #include "mozilla/MozPromise.h"
 #include "nsIBounceTrackingProtection.h"
@@ -14,6 +14,20 @@
 #include "nsIObserver.h"
 #include "nsWeakReference.h"
 #include "nsTHashSet.h"
+
+inline const char* format_as(nsIBounceTrackingProtection::Modes aMode) {
+  switch (aMode) {
+    case nsIBounceTrackingProtection::MODE_DISABLED:
+      return "MODE_DISABLED";
+    case nsIBounceTrackingProtection::MODE_ENABLED:
+      return "MODE_ENABLED";
+    case nsIBounceTrackingProtection::MODE_ENABLED_STANDBY:
+      return "MODE_ENABLED_STANDBY";
+    case nsIBounceTrackingProtection::MODE_ENABLED_DRY_RUN:
+      return "MODE_ENABLED_DRY_RUN";
+  }
+  return "UNKNOWN";
+}
 
 class nsIPrincipal;
 class nsITimer;
@@ -84,11 +98,10 @@ class BounceTrackingProtection final : public nsIBounceTrackingProtection,
       BounceTrackingStateGlobal* aStateGlobal = nullptr);
 
   // Logs a warning to the DevTools website console if we recently purged a site
-  // matching the given principal. Purge log data is not persisted across
-  // restarts so we only know whether a purge happened during this session. For
-  // private browsing mode closing the last private browsing window clears purge
-  // information.
-  void MaybeLogPurgedWarningForSite(nsIPrincipal* aPrincipal,
+  // matching aSite. Purge log data is not persisted across restarts so we only
+  // know whether a purge happened during this session. For private browsing
+  // mode closing the last private browsing window clears purge information.
+  void MaybeLogPurgedWarningForSite(const BounceTrackingSite& aSite,
                                     BounceTrackingState* aBounceTrackingState);
 
  private:
@@ -116,9 +129,6 @@ class BounceTrackingProtection final : public nsIBounceTrackingProtection,
 
   // Timer which periodically runs PurgeBounceTrackers.
   nsCOMPtr<nsITimer> mBounceTrackingPurgeTimer;
-
-  // Used to notify BounceTrackingState of storage and cookie access.
-  RefPtr<BounceTrackingStorageObserver> mStorageObserver;
 
   // Storage for user agent globals.
   RefPtr<BounceTrackingProtectionStorage> mStorage;
@@ -150,13 +160,12 @@ class BounceTrackingProtection final : public nsIBounceTrackingProtection,
       BounceTrackingAllowList& aBounceTrackingAllowList,
       nsTArray<RefPtr<ClearDataMozPromise>>& aClearPromises);
 
-  // Helper which calls nsIClearDataService to clear data for given host and
-  // OriginAttributes.
+  // Helper which calls nsIClearDataService to clear data for given site.
   // After a successful call aClearPromise will be populated.
-  [[nodiscard]] nsresult PurgeStateForHostAndOriginAttributes(
-      const nsACString& aHost, PRTime bounceTime,
-      const OriginAttributes& aOriginAttributes,
-      ClearDataMozPromise** aClearPromise);
+  [[nodiscard]] nsresult PurgeStateForSite(const BounceTrackingSite& aSite,
+                                           PRTime bounceTime,
+                                           BounceTrackingRecord* aChainRecord,
+                                           ClearDataMozPromise** aClearPromise);
 
   // Whether a purge operation is currently in progress. This avoids running
   // multiple purge operations at the same time.

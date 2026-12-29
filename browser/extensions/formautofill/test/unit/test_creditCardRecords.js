@@ -4,9 +4,6 @@
 
 "use strict";
 
-ChromeUtils.defineESModuleGetters(this, {
-  Preferences: "resource://gre/modules/Preferences.sys.mjs",
-});
 const { CreditCard } = ChromeUtils.importESModule(
   "resource://gre/modules/CreditCard.sys.mjs"
 );
@@ -88,6 +85,13 @@ const TEST_CREDIT_CARD_EMPTY_AFTER_NORMALIZE = {
   "cc-exp-month": 13,
 };
 
+const TEST_CREDIT_CARD_WITH_LONE_SURROGATE = {
+  "cc-name": "John Doe\uD83D",
+  "cc-number": "4929001587121045",
+  "cc-exp-month": 4,
+  "cc-exp-year": 2030,
+};
+
 const TEST_CREDIT_CARD_EMPTY_AFTER_UPDATE_CREDIT_CARD_1 = {
   "cc-name": "",
   "cc-number": "",
@@ -113,7 +117,7 @@ let prepareTestCreditCards = async function (path) {
   await profileStorage._saveImmediately();
 };
 
-let reCCNumber = /^(\*+)(.{4})$/;
+let reCCNumber = /^(\•+)(.{4})$/;
 
 let do_check_credit_card_matches = (creditCardWithMeta, creditCard) => {
   for (let key in creditCard) {
@@ -258,6 +262,11 @@ add_task(async function test_add() {
     profileStorage.creditCards.add(TEST_CREDIT_CARD_EMPTY_AFTER_NORMALIZE),
     /Record contains no valid field\./
   );
+
+  await Assert.rejects(
+    profileStorage.creditCards.add(TEST_CREDIT_CARD_WITH_LONE_SURROGATE),
+    /"cc-name" contains lone surrogates/
+  );
 });
 
 add_task(async function test_addWithBillingAddress() {
@@ -283,11 +292,13 @@ add_task(async function test_update() {
   // Test assumes that when an entry is saved a second time, it's last modified date will
   // be different from the first. With high values of precision reduction, we execute too
   // fast for that to be true.
-  let timerPrecision = Preferences.get("privacy.reduceTimerPrecision");
-  Preferences.set("privacy.reduceTimerPrecision", false);
+  let timerPrecision = Services.prefs.getBoolPref(
+    "privacy.reduceTimerPrecision"
+  );
+  Services.prefs.setBoolPref("privacy.reduceTimerPrecision", false);
 
   registerCleanupFunction(function () {
-    Preferences.set("privacy.reduceTimerPrecision", timerPrecision);
+    Services.prefs.setBoolPref("privacy.reduceTimerPrecision", timerPrecision);
   });
 
   let path = getTempFile(TEST_STORE_FILE_NAME).path;
@@ -394,6 +405,14 @@ add_task(async function test_update() {
       TEST_CREDIT_CARD_EMPTY_AFTER_NORMALIZE
     ),
     /Record contains no valid field\./
+  );
+
+  await Assert.rejects(
+    profileStorage.creditCards.update(
+      guid,
+      TEST_CREDIT_CARD_WITH_LONE_SURROGATE
+    ),
+    /"cc-name" contains lone surrogates/
   );
 
   await profileStorage.creditCards.update(guid, TEST_CREDIT_CARD_1);

@@ -1,3 +1,11 @@
+add_setup(function () {
+  registerCleanupFunction(clearSiteTestData);
+  // Clears the Alt-Svc mappings, which the test expects to start empty.
+  registerCleanupFunction(() =>
+    Services.obs.notifyObservers(null, "browser:purge-session-history")
+  );
+});
+
 function altSvcCacheKeyIsolated(parsed) {
   return parsed.length > 5 && parsed[5] == "I";
 }
@@ -103,13 +111,4 @@ add_task(async function () {
   info("Removing the tabs");
   BrowserTestUtils.removeTab(tab);
   BrowserTestUtils.removeTab(tab2);
-});
-
-add_task(async function () {
-  info("Cleaning up.");
-  await new Promise(resolve => {
-    Services.clearData.deleteData(Ci.nsIClearDataService.CLEAR_ALL, () =>
-      resolve()
-    );
-  });
 });

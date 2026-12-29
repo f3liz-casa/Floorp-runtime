@@ -65,13 +65,14 @@ const TEST_ADDRESS_WITH_INVALID_FIELD = {
   email: { email: "invalidemail" },
 };
 
+const TEST_ADDRESS_WITH_LONE_SURROGATE = {
+  "street-address": "Another Address",
+  organization: "Mozilla\uD83D",
+};
+
 const TEST_ADDRESS_EMPTY_AFTER_NORMALIZE = {
   country: "XXXXXX",
 };
-
-ChromeUtils.defineESModuleGetters(this, {
-  Preferences: "resource://gre/modules/Preferences.sys.mjs",
-});
 
 let do_check_record_matches = (recordWithMeta, record) => {
   for (let key in record) {
@@ -207,6 +208,11 @@ add_task(async function test_add() {
   );
 
   await Assert.rejects(
+    profileStorage.addresses.add(TEST_ADDRESS_WITH_LONE_SURROGATE),
+    /"organization" contains lone surrogates/
+  );
+
+  await Assert.rejects(
     profileStorage.addresses.add({}),
     /Record contains no valid field\./
   );
@@ -221,11 +227,13 @@ add_task(async function test_update() {
   // Test assumes that when an entry is saved a second time, it's last modified date will
   // be different from the first. With high values of precision reduction, we execute too
   // fast for that to be true.
-  let timerPrecision = Preferences.get("privacy.reduceTimerPrecision");
-  Preferences.set("privacy.reduceTimerPrecision", false);
+  let timerPrecision = Services.prefs.getBoolPref(
+    "privacy.reduceTimerPrecision"
+  );
+  Services.prefs.setBoolPref("privacy.reduceTimerPrecision", false);
 
   registerCleanupFunction(function () {
-    Preferences.set("privacy.reduceTimerPrecision", timerPrecision);
+    Services.prefs.setBoolPref("privacy.reduceTimerPrecision", timerPrecision);
   });
 
   let profileStorage = await initProfileStorage(TEST_STORE_FILE_NAME, [
@@ -316,6 +324,11 @@ add_task(async function test_update() {
   await Assert.rejects(
     profileStorage.addresses.update(guid, TEST_ADDRESS_WITH_INVALID_FIELD),
     /"email" contains invalid data type: object/
+  );
+
+  await Assert.rejects(
+    profileStorage.addresses.update(guid, TEST_ADDRESS_WITH_LONE_SURROGATE),
+    /"organization" contains lone surrogates/
   );
 
   await Assert.rejects(

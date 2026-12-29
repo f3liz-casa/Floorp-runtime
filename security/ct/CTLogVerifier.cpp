@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -11,10 +9,10 @@
 #include "CTSerialization.h"
 #include "CertVerifier.h"
 #include "hasht.h"
+#include "mozilla/glean/SecurityCtMetrics.h"
 #include "mozpkix/Result.h"
 #include "mozpkix/pkixnss.h"
 #include "mozpkix/pkixutil.h"
-#include "mozilla/glean/SecurityCtMetrics.h"
 
 using namespace mozilla::pkix;
 
@@ -42,8 +40,7 @@ class SignatureParamsTrustDomain final : public TrustDomain {
   }
 
   pkix::Result CheckRevocation(EndEntityOrCA, const CertID&, Time, Duration,
-                               const Input*, const Input*,
-                               const Input*) override {
+                               const Input*, const Input*) override {
     return pkix::Result::FATAL_ERROR_LIBRARY_FAILURE;
   }
 
@@ -96,6 +93,16 @@ class SignatureParamsTrustDomain final : public TrustDomain {
 
   pkix::Result VerifyRSAPSSSignedData(Input, DigestAlgorithm, Input,
                                       Input) override {
+    return pkix::Result::FATAL_ERROR_LIBRARY_FAILURE;
+  }
+
+  pkix::Result CheckMLDSAParameterSetIsAcceptable(EndEntityOrCA,
+                                                  MLDSAParameterSet) override {
+    return pkix::Result::ERROR_UNSUPPORTED_KEYALG;
+  }
+
+  pkix::Result VerifyMLDSASignedData(Input, MLDSAParameterSet, Input,
+                                     Input) override {
     return pkix::Result::FATAL_ERROR_LIBRARY_FAILURE;
   }
 
@@ -199,14 +206,16 @@ pkix::Result CTLogVerifier::VerifySignature(Input data, Input signature,
           der::PublicKeyAlgorithm::RSA_PKCS1,
           mozilla::glean::sct_signature_cache::total,
           mozilla::glean::sct_signature_cache::hits, data,
-          DigestAlgorithm::sha256, signature, spki, signatureCache, nullptr);
+          Some(DigestAlgorithm::sha256), signature, spki, signatureCache,
+          nullptr);
       break;
     case DigitallySigned::SignatureAlgorithm::ECDSA:
       rv = psm::VerifySignedDataWithCache(
           der::PublicKeyAlgorithm::ECDSA,
           mozilla::glean::sct_signature_cache::total,
           mozilla::glean::sct_signature_cache::hits, data,
-          DigestAlgorithm::sha256, signature, spki, signatureCache, nullptr);
+          Some(DigestAlgorithm::sha256), signature, spki, signatureCache,
+          nullptr);
       break;
     // We do not expect new values added to this enum any time soon,
     // so just listing all the available ones seems to be the easiest way

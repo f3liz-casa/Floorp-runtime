@@ -9,8 +9,7 @@ const WIDGET_ID = "search-container";
 
 /**
  * Updates persisted widths when the search bar is removed from any
- * customizable area and put into the palette. Also automatically removes the
- * search bar if it has not been used in a long time.
+ * customizable area and put into the palette.
  */
 export const SearchWidgetTracker = {
   /**
@@ -18,7 +17,6 @@ export const SearchWidgetTracker = {
    */
   init() {
     CustomizableUI.addListener(this);
-    this._updateSearchBarVisibilityBasedOnUsage();
   },
 
   /**
@@ -36,35 +34,8 @@ export const SearchWidgetTracker = {
    *   True iff the action that happened was the removal of the DOM node.
    */
   onWidgetAfterDOMChange(node, _nextNode, _container, wasRemoval) {
-    if (wasRemoval && node.id == WIDGET_ID) {
-      this.removePersistedWidths();
-    }
-  },
-
-  /**
-   * If the search bar is in the navigation toolbar, this method will check
-   * the lastUsed preference to see when the last time the search bar was
-   * actually used. If the number of days since it was last used exceeds a
-   * certain threshold, the widget is moved back into the customization
-   * palette.
-   */
-  _updateSearchBarVisibilityBasedOnUsage() {
-    if (!this._widgetIsInNavBar) {
-      return;
-    }
-    let searchBarLastUsed = Services.prefs.getStringPref(
-      "browser.search.widget.lastUsed",
-      ""
-    );
-    if (searchBarLastUsed) {
-      const removeAfterDaysUnused = Services.prefs.getIntPref(
-        "browser.search.widget.removeAfterDaysUnused"
-      );
-      let saerchBarUnusedThreshold =
-        removeAfterDaysUnused * 24 * 60 * 60 * 1000;
-      if (new Date() - new Date(searchBarLastUsed) > saerchBarUnusedThreshold) {
-        CustomizableUI.removeWidgetFromArea(WIDGET_ID);
-      }
+    if (node.id == WIDGET_ID && wasRemoval) {
+      this._removePersistedWidths();
     }
   },
 
@@ -74,7 +45,7 @@ export const SearchWidgetTracker = {
    * the URL bar). Goes through each open browser window and removes the width
    * property / style on each existant search bar.
    */
-  removePersistedWidths() {
+  _removePersistedWidths() {
     Services.xulStore.removeValue(
       AppConstants.BROWSER_CHROME_URL,
       WIDGET_ID,
@@ -87,15 +58,5 @@ export const SearchWidgetTracker = {
       searchbar.removeAttribute("width");
       searchbar.style.removeProperty("width");
     }
-  },
-
-  /**
-   * True if the search bar is currently in the navigation toolbar area.
-   *
-   * @type {boolean}
-   */
-  get _widgetIsInNavBar() {
-    let placement = CustomizableUI.getPlacementOfWidget(WIDGET_ID);
-    return placement?.area == CustomizableUI.AREA_NAVBAR;
   },
 };

@@ -2,8 +2,6 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-/* eslint-env mozilla/browser-window */
-
 /**
  * @typedef {import("../../../../toolkit/components/translations/translations").SelectTranslationsPanelState} SelectTranslationsPanelState
  * @typedef {import("../../../../toolkit/components/translations/translations").LanguagePair} LanguagePair
@@ -11,7 +9,7 @@
 
 ChromeUtils.defineESModuleGetters(this, {
   LanguageDetector:
-    "resource://gre/modules/translations/LanguageDetector.sys.mjs",
+    "moz-src:///toolkit/components/translations/LanguageDetector.sys.mjs",
   TranslationsPanelShared:
     "chrome://browser/content/translations/TranslationsPanelShared.sys.mjs",
   TranslationsUtils:
@@ -23,14 +21,14 @@ XPCOMUtils.defineLazyServiceGetter(
   this,
   "ClipboardHelper",
   "@mozilla.org/widget/clipboardhelper;1",
-  "nsIClipboardHelper"
+  Ci.nsIClipboardHelper
 );
 
 XPCOMUtils.defineLazyServiceGetter(
   this,
   "GfxInfo",
   "@mozilla.org/gfx/info;1",
-  "nsIGfxInfo"
+  Ci.nsIGfxInfo
 );
 
 /**
@@ -59,7 +57,7 @@ var SelectTranslationsPanel = new (class {
       try {
         this.#console = console.createInstance({
           maxLogLevelPref: "browser.translations.logLevel",
-          prefix: "Translations",
+          logModule: "Translations",
         });
       } catch {
         // The console may not be initialized yet.
@@ -140,7 +138,6 @@ var SelectTranslationsPanel = new (class {
   #languageInfo = {
     docLangTag: undefined,
     isDocLangTagSupported: undefined,
-    topPreferredLanguage: undefined,
   };
 
   /**
@@ -257,7 +254,6 @@ var SelectTranslationsPanel = new (class {
       };
 
       TranslationsPanelShared.defineLazyElements(document, this.#lazyElements, {
-        betaIcon: "select-translations-panel-beta-icon",
         cancelButton: "select-translations-panel-cancel-button",
         copyButton: "select-translations-panel-copy-button",
         doneButtonPrimary: "select-translations-panel-done-button-primary",
@@ -352,7 +348,9 @@ var SelectTranslationsPanel = new (class {
     }
 
     this.#isFullPageTranslationsRestrictedForPage =
-      TranslationsParent.isFullPageTranslationsRestrictedForPage(gBrowser);
+      TranslationsParent.isFullPageTranslationsRestrictedForPage(
+        gBrowser.selectedBrowser
+      );
     this.#activeFullPageTranslationsTargetLanguage = this
       .#isFullPageTranslationsRestrictedForPage
       ? undefined
@@ -361,7 +359,6 @@ var SelectTranslationsPanel = new (class {
     this.#languageInfo = {
       docLangTag: undefined,
       isDocLangTagSupported: undefined,
-      topPreferredLanguage: undefined,
     };
 
     try {
@@ -371,8 +368,6 @@ var SelectTranslationsPanel = new (class {
       const {
         detectedLanguages: { docLangTag, isDocLangTagSupported },
       } = actor.languageState;
-      const preferredLanguages = TranslationsParent.getPreferredLanguages();
-      const topPreferredLanguage = preferredLanguages?.[0];
       this.#languageInfo = {
         docLangTag:
           // If Full-Page Translations (FPT) is active, we need to assume that the effective
@@ -380,7 +375,6 @@ var SelectTranslationsPanel = new (class {
           // if FPT is not active, we can take the real docLangTag value.
           this.#activeFullPageTranslationsTargetLanguage ?? docLangTag,
         isDocLangTagSupported,
-        topPreferredLanguage,
       };
     } catch (error) {
       // Failed to retrieve the Translations actor to detect the document language.
@@ -389,7 +383,9 @@ var SelectTranslationsPanel = new (class {
       // Select Translations is often still available, so we can safely continue to
       // the final return fallback.
       if (
-        !TranslationsParent.isFullPageTranslationsRestrictedForPage(gBrowser)
+        !TranslationsParent.isFullPageTranslationsRestrictedForPage(
+          gBrowser.selectedBrowser
+        )
       ) {
         // If we failed to retrieve the TranslationsParent actor on a non-restricted page,
         // we should warn about this, because it is unexpected. The SelectTranslationsPanel
@@ -537,6 +533,7 @@ var SelectTranslationsPanel = new (class {
     panel.addEventListener("popuphidden", this);
 
     panel.addEventListener("command", this);
+    panel.addEventListener("click", this);
     fromMenuList.addEventListener("command", this);
     toMenuList.addEventListener("command", this);
     tryAnotherSourceMenuList.addEventListener("command", this);
@@ -579,7 +576,7 @@ var SelectTranslationsPanel = new (class {
     }
 
     const { sourceLanguage, targetLanguage } = await langPairPromise;
-    const { docLangTag, topPreferredLanguage } = this.#getLanguageInfo();
+    const { docLangTag } = this.#getLanguageInfo();
 
     TranslationsParent.telemetry()
       .selectTranslationsPanel()
@@ -588,7 +585,6 @@ var SelectTranslationsPanel = new (class {
         docLangTag,
         sourceLanguage,
         targetLanguage,
-        topPreferredLanguage,
         textSource: isTextSelected ? "selection" : "hyperlink",
       });
 
@@ -794,7 +790,8 @@ var SelectTranslationsPanel = new (class {
 
     this.close();
     const window =
-      gBrowser.selectedBrowser.browsingContext.top.embedderElement.ownerGlobal;
+      gBrowser.selectedBrowser.browsingContext.top.embedderElement
+        .documentGlobal;
     window.openTrustedLinkIn(
       "https://support.mozilla.org/kb/website-translation",
       "tab",
@@ -816,7 +813,8 @@ var SelectTranslationsPanel = new (class {
 
     this.close();
     const window =
-      gBrowser.selectedBrowser.browsingContext.top.embedderElement.ownerGlobal;
+      gBrowser.selectedBrowser.browsingContext.top.embedderElement
+        .documentGlobal;
     window.openTrustedLinkIn("about:preferences#general-translations", "tab");
   }
 
@@ -827,35 +825,15 @@ var SelectTranslationsPanel = new (class {
    */
   #handleCommandEvent(target) {
     const {
-      cancelButton,
-      copyButton,
-      doneButtonPrimary,
-      doneButtonSecondary,
       fromMenuList,
       fromMenuPopup,
       settingsButton,
       toMenuList,
       toMenuPopup,
-      translateButton,
-      translateFullPageButton,
-      tryAgainButton,
       tryAnotherSourceMenuList,
       tryAnotherSourceMenuPopup,
     } = this.elements;
     switch (target.id) {
-      case cancelButton.id: {
-        this.onClickCancelButton();
-        break;
-      }
-      case copyButton.id: {
-        this.onClickCopyButton();
-        break;
-      }
-      case doneButtonPrimary.id:
-      case doneButtonSecondary.id: {
-        this.onClickDoneButton();
-        break;
-      }
       case fromMenuList.id:
       case fromMenuPopup.id: {
         this.onChangeFromLanguage();
@@ -870,18 +848,6 @@ var SelectTranslationsPanel = new (class {
         this.onChangeToLanguage();
         break;
       }
-      case translateButton.id: {
-        this.onClickTranslateButton();
-        break;
-      }
-      case translateFullPageButton.id: {
-        this.onClickTranslateFullPageButton();
-        break;
-      }
-      case tryAgainButton.id: {
-        this.onClickTryAgainButton();
-        break;
-      }
       case tryAnotherSourceMenuList.id:
       case tryAnotherSourceMenuPopup.id: {
         this.onChangeTryAnotherSourceLanguage();
@@ -891,22 +857,20 @@ var SelectTranslationsPanel = new (class {
   }
 
   /**
-   * Handles events when the Enter key is pressed within the panel.
+   * Handles events when a click event is triggered within the panel.
    *
    * @param {Element} target - The event target
    */
-  #handleEnterKeyPressed(target) {
+  #handleClickEvent(target) {
     const {
       cancelButton,
       copyButton,
       doneButtonPrimary,
       doneButtonSecondary,
-      settingsButton,
       translateButton,
       translateFullPageButton,
       tryAgainButton,
     } = this.elements;
-
     switch (target.id) {
       case cancelButton.id: {
         this.onClickCancelButton();
@@ -921,10 +885,6 @@ var SelectTranslationsPanel = new (class {
         this.onClickDoneButton();
         break;
       }
-      case settingsButton.id: {
-        this.#openSettingsPopup();
-        break;
-      }
       case translateButton.id: {
         this.onClickTranslateButton();
         break;
@@ -935,6 +895,22 @@ var SelectTranslationsPanel = new (class {
       }
       case tryAgainButton.id: {
         this.onClickTryAgainButton();
+        break;
+      }
+    }
+  }
+
+  /**
+   * Handles events when the Enter key is pressed within the panel.
+   *
+   * @param {Element} target - The event target
+   */
+  #handleEnterKeyPressed(target) {
+    const { settingsButton } = this.elements;
+
+    switch (target.id) {
+      case settingsButton.id: {
+        this.#openSettingsPopup();
         break;
       }
     }
@@ -1072,7 +1048,8 @@ var SelectTranslationsPanel = new (class {
         panel.getOuterScreenRect();
 
     const window =
-      gBrowser.selectedBrowser.browsingContext.top.embedderElement.ownerGlobal;
+      gBrowser.selectedBrowser.browsingContext.top.embedderElement
+        .documentGlobal;
 
     if (isWayland) {
       if (panelTop < 0) {
@@ -1207,6 +1184,10 @@ var SelectTranslationsPanel = new (class {
     switch (event.type) {
       case "command": {
         this.#handleCommandEvent(target);
+        break;
+      }
+      case "click": {
+        this.#handleClickEvent(target);
         break;
       }
       case "keypress": {
@@ -1834,7 +1815,7 @@ var SelectTranslationsPanel = new (class {
       // Do not offer to translate the full page if it is restricted on this page.
       this.#isFullPageTranslationsRestrictedForPage ||
       // Do not offer to translate the full page if Full-Page Translations is already active.
-      this.#activeFullPageTranslationsTargetLanguage
+      !!this.#activeFullPageTranslationsTargetLanguage
     );
   }
 
@@ -1899,7 +1880,8 @@ var SelectTranslationsPanel = new (class {
     this.#maybeEnableTextAreaResizer();
 
     const window =
-      gBrowser.selectedBrowser.browsingContext.top.embedderElement.ownerGlobal;
+      gBrowser.selectedBrowser.browsingContext.top.embedderElement
+        .documentGlobal;
     window.A11yUtils.announce({
       id: "select-translations-panel-translation-complete-announcement",
     });
@@ -2053,6 +2035,7 @@ var SelectTranslationsPanel = new (class {
       doneButtonPrimary,
       doneButtonSecondary,
       initFailureContent,
+      initFailureMessageBar,
       mainContent,
       unsupportedLanguageContent,
       translateButton,
@@ -2071,10 +2054,9 @@ var SelectTranslationsPanel = new (class {
       ],
       makeVisible: [initFailureContent, cancelButton, tryAgainButton],
     });
-    tryAgainButton.setAttribute(
-      "aria-describedby",
-      "select-translations-panel-init-failure-message-bar"
-    );
+    tryAgainButton.updateComplete.then(() => {
+      tryAgainButton.buttonEl.ariaDescribedByElements = [initFailureMessageBar];
+    });
     tryAgainButton.focus({ focusVisible: false });
   }
 
@@ -2122,10 +2104,11 @@ var SelectTranslationsPanel = new (class {
         tryAgainButton,
       ],
     });
-    tryAgainButton.setAttribute(
-      "aria-describedby",
-      "select-translations-panel-translation-failure-message-bar"
-    );
+    tryAgainButton.updateComplete.then(() => {
+      tryAgainButton.buttonEl.ariaDescribedByElements = [
+        translationFailureMessageBar,
+      ];
+    });
     tryAgainButton.focus({ focusVisible: false });
   }
 
@@ -2152,7 +2135,7 @@ var SelectTranslationsPanel = new (class {
       if (language) {
         document.l10n.setAttributes(
           unsupportedLanguageMessageBar,
-          "select-translations-panel-unsupported-language-message-known",
+          "select-translations-panel-unsupported-language-message-known-2",
           { language }
         );
       } else {
@@ -2164,7 +2147,7 @@ var SelectTranslationsPanel = new (class {
       // In either case, localize the message for an unknown language.
       document.l10n.setAttributes(
         unsupportedLanguageMessageBar,
-        "select-translations-panel-unsupported-language-message-unknown"
+        "select-translations-panel-unsupported-language-message-unknown-2"
       );
     }
     this.#updateConditionalUIEnabledState();
@@ -2199,8 +2182,7 @@ var SelectTranslationsPanel = new (class {
   }
 
   /**
-   * Retrieves the existing translator for the specified language pair if it matches,
-   * otherwise creates a new translator.
+   * Creates a translator for a single Select Translations request.
    *
    * @param {LanguagePair} languagePair
    *
@@ -2211,11 +2193,13 @@ var SelectTranslationsPanel = new (class {
       `Creating new Translator (${TranslationsUtils.serializeLanguagePair(languagePair)})`
     );
 
-    const translator = await Translator.create(
+    const translator = await Translator.create({
       languagePair,
-      this.#requestTranslationsPort,
-      true /* allowSameLanguage */
-    );
+      requestTranslationsPort: this.#requestTranslationsPort,
+      allowSameLanguage: true,
+      activeRequestCapacity: 1,
+    });
+
     return translator;
   }
 
@@ -2236,25 +2220,30 @@ var SelectTranslationsPanel = new (class {
       return;
     }
 
-    const { docLangTag, topPreferredLanguage } = this.#getLanguageInfo();
+    const { docLangTag } = this.#getLanguageInfo();
     const sourceText = this.getSourceText();
     const translationId = ++this.#translationId;
 
     TranslationsParent.storeMostRecentTargetLanguage(targetLanguage);
 
     this.#createTranslator(languagePair)
-      .then(translator => {
-        if (
-          this.#shouldContinueTranslation(
-            translationId,
-            sourceLanguage,
-            targetLanguage
-          )
-        ) {
-          this.#changeStateToTranslating();
-          return translator.translate(this.getSourceText());
+      .then(async translator => {
+        try {
+          if (
+            this.#shouldContinueTranslation(
+              translationId,
+              sourceLanguage,
+              targetLanguage
+            )
+          ) {
+            this.#changeStateToTranslating();
+            return await translator.translate(this.getSourceText());
+          }
+
+          return null;
+        } finally {
+          translator.destroy();
         }
-        return null;
       })
       .then(translatedText => {
         if (
@@ -2290,7 +2279,6 @@ var SelectTranslationsPanel = new (class {
       docLangTag,
       sourceLanguage,
       targetLanguage,
-      topPreferredLanguage,
       autoTranslate: false,
       requestTarget: "select",
       sourceTextCodeUnits: sourceText.length,

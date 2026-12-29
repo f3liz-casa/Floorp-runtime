@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -14,7 +12,9 @@
 
 #include "mozilla/Attributes.h"
 
-#include <utility>
+#ifdef DEBUG
+#  include <utility>
+#endif
 
 namespace mozilla {
 
@@ -76,7 +76,7 @@ class MOZ_STACK_CLASS DebugOnly {
 #else
   DebugOnly() = default;
   MOZ_IMPLICIT DebugOnly(const T&) {}
-  DebugOnly(const DebugOnly&) {}
+  DebugOnly(const DebugOnly&) = default;
   DebugOnly& operator=(const T&) { return *this; }
   MOZ_IMPLICIT DebugOnly(T&&) {}
   DebugOnly& operator=(T&&) { return *this; }
@@ -94,7 +94,7 @@ class MOZ_STACK_CLASS DebugOnly {
    * generate "unused variable" warnings, exactly what it's intended
    * to avoid!
    */
-  ~DebugOnly() {}
+  ~DebugOnly() {}  // NOLINT(modernize-use-equals-default)
 };
 
 }  // namespace mozilla

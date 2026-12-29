@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -11,18 +9,22 @@
 #ifndef mozilla_Tainting_h
 #define mozilla_Tainting_h
 
+#include <functional>
+#include <type_traits>
 #include <utility>
+
 #include "mozilla/MacroArgs.h"
+#include "mozilla/Maybe.h"
+
+namespace IPC {
+template <typename P>
+struct ParamTraits;
+}
 
 namespace mozilla {
 
 template <typename T>
 class Tainted;
-
-namespace ipc {
-template <typename>
-struct IPDLParamTraits;
-}
 
 /*
  * The Tainted<> class allows data to be wrapped and considered 'tainted'; which
@@ -45,7 +47,8 @@ struct IPDLParamTraits;
  * Simple Tainted<foo> class
  *
  * Class should not support any de-reference or comparison operator and instead
- * force all access to the member variable through the MOZ_VALIDATE macros.
+ * force all access to the member variable through the MOZ_VALIDATE macros, or
+ * the ValidateRef helper methods.
  *
  * While the Coerce() function is publicly accessible on the class, it should
  * only be used by the MOZ_VALIDATE macros, and static analysis will prevent
@@ -61,12 +64,41 @@ class Tainted {
   explicit Tainted() = default;
 
   template <typename U>
+    requires(std::is_constructible_v<T, U>)
   explicit Tainted(U&& aValue) : mValue(std::forward<U>(aValue)) {}
 
   T& Coerce() { return this->mValue; }
   const T& Coerce() const { return this->mValue; }
 
-  friend struct mozilla::ipc::IPDLParamTraits<Tainted<T>>;
+  /*
+   * Validate the wrapped value by passing it to |aValidator|, which must
+   * return true iff the value is valid. On success, a reference to the
+   * untainted value is returned, otherwise Nothing().
+   *
+   * Example:
+   *
+   *   Maybe<int&> bar =
+   *       foo.ValidateRef([](int aValue) { return aValue < 20; });
+   */
+  template <typename F>
+    requires std::is_invocable_r_v<bool, F, const T&>
+  Maybe<T&> ValidateRef(F&& aValidator) & {
+    if (!std::invoke(std::forward<F>(aValidator), std::as_const(mValue))) {
+      return Nothing();
+    }
+    return SomeRef(mValue);
+  }
+
+  template <typename F>
+    requires std::is_invocable_r_v<bool, F, const T&>
+  Maybe<const T&> ValidateRef(F&& aValidator) const& {
+    if (!std::invoke(std::forward<F>(aValidator), mValue)) {
+      return Nothing();
+    }
+    return SomeRef(mValue);
+  }
+
+  friend struct IPC::ParamTraits<Tainted<T>>;
 };
 
 // ====================================================================
@@ -81,7 +113,7 @@ class Tainted {
 // scope - this allows the user to write the same variable name in the
 // macro's condition without using a magic name like 'value'.
 //
-// We explicitly do not mark it MOZ_MAYBE_UNUSED because the condition
+// We explicitly do not mark it [[maybe_unused]] because the condition
 // should always make use of tainted_value, not doing so should cause an
 // unused variable warning. That would only happen when we are bypssing
 // validation.
@@ -327,7 +359,7 @@ class Tainted {
  *                   permissible to omit validation
  */
 #define MOZ_NO_VALIDATE(tainted_value, justification)      \
-  [&tainted_value] {                                       \
+  [&tainted_value]() -> decltype(auto) {                   \
     static_assert(sizeof(justification) > 3,               \
                   "Must provide a justification string."); \
     return tainted_value.Coerce();                         \

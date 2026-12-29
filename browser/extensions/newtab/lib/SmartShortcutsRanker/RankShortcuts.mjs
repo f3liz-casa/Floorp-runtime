@@ -2,34 +2,92 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+/*
+Smart Shortcuts uses experimental prefs on newtabTrainhopConfig.
+These prefs can be accessed at prefValues.trainhopConfig.smartShortcuts
+
+* enabled: do smart shortcuts (TopSitesFeed)
+* over_sample_multiplier: number of rows of shortcuts to consider for smart shortcuts
+*          a user has n rows, we then query for n*over_sample_multiplier items to rank
+*          (TopSitesFeed)
+* force_log: log shortcuts interactions regardless of enabled (SmartShortcutsFeed)
+* features: arry of feature name strings
+* eta: learning rate for feature weights
+* click_bonus: multiplier applied to clicks
+* positive_prior: thompson sampling alpha
+* negative_prior: thompson sampling beta
+* min_exp_clicks: minimum recent clicks before exploration is enabled
+* min_exp_impressions: minimum recent impressions before exploration is enabled
+* rerank_interval_ms: minimum interval between organic rerankings triggered by
+*          SYSTEM_TICK or sponsored tile updates, in milliseconds; defaults to
+*          0, which reranks every time like before the interval existed. Other
+*          refresh triggers bypass the interval.
+* tau: seasonality smoothing strength
+* thom_weight: weight of thompson sampling. divided by 100
+* frec_weight: weight of frecency. divided by 100
+* hour_weight: weight of hourly seasonality. divided by 100
+* daily_weight: weight of daily seasonality. divided by 100
+* bmark_weight: weight of is_bookmark. divided by 100
+* rece_weight: weight of recency. divided by 100
+* freq_weight: weight of frequency. divided by 100
+* refre_weight: weight of re-done frecency. divided by 100
+* open_weight: weight of is_open. divided by 100
+* unid_weight: weight of unique days visited. divided by 100
+* ctr_weight: weight of ctr. divided by 100
+* bias_weight: weight of bias. divided by 100
+
+*/
+
 const SHORTCUT_TABLE = "moz_newtab_shortcuts_interaction";
 const PLACES_TABLE = "moz_places";
 const VISITS_TABLE = "moz_historyvisits";
+const BOOKMARK_TABLE = "moz_bookmarks";
 const BASE_SEASONALITY_CACHE_EXPIRATION = 1e3 * 60 * 60 * 24 * 7; // 7 day in miliseconds
-const ETA = 100;
-const CLICK_BONUS = 10;
+const ETA = 10;
+const CLICK_BONUS = 20;
+const PREF_SYSTEM_SHORTCUTS_PERSONALIZATION =
+  "discoverystream.shortcuts.personalization.enabled";
 
 const FEATURE_META = {
-  thom: { pref: "thom_weight", def: 20 },
-  frec: { pref: "frec_weight", def: 70 },
-  hour: { pref: "hour_weight", def: 5 },
-  daily: { pref: "daily_weight", def: 5 },
-  bias: { pref: "bias_weight", def: 1 },
+  thom: { pref: "thom_weight", def: 181 },
+  frec: { pref: "frec_weight", def: 0 },
+  hour: { pref: "hour_weight", def: 0 },
+  daily: { pref: "daily_weight", def: 0 },
+  bmark: { pref: "bmark_weight", def: 0 },
+  rece: { pref: "rece_weight", def: 466 },
+  freq: { pref: "freq_weight", def: 200 },
+  refre: { pref: "refre_weight", def: 0 },
+  open: { pref: "open_weight", def: 0 },
+  unid: { pref: "unid_weight", def: 0 },
+  ctr: { pref: "ctr_weight", def: 954 },
+  bias: { pref: "bias_weight", def: 0 },
 };
 
-const SHORTCUT_FSET = 6;
-const SHORTCUT_FSETS = {
-  0: ["frec"],
-  1: ["frec", "thom", "bias"],
-  2: ["frec", "thom", "hour", "bias"],
-  3: ["frec", "thom", "daily", "bias"],
-  4: ["frec", "hour", "daily", "bias"],
-  5: ["thom", "hour", "daily", "bias"],
-  6: ["frec", "thom", "hour", "daily", "bias"],
+const DEFAULT_FEATURE_LISTS = {
+  // Features in the training score and whose weights are updated.
+  training_features: ["thom", "rece", "freq", "bmark", "ctr"],
+  // Features in the ranking score used to sort shortcuts.
+  ranking_features: ["thom", "rece", "freq", "bmark", "ctr"],
+  // Features whose scores and weights are attached for telemetry.
+  reporting_features: [
+    "thom",
+    "rece",
+    "freq",
+    "bmark",
+    "ctr",
+    "training",
+    "ranking",
+  ],
 };
-
+// Combined scores computed from the features; never inputs themselves.
+const SCORE_KEYS = ["training", "ranking"];
 const SHORTCUT_POSITIVE_PRIOR = 1;
-const SHORTCUT_NEGATIVE_PRIOR = 100;
+const SHORTCUT_NEGATIVE_PRIOR = 1000;
+const SHORTCUT_TAU = 100;
+const SMART_SHORTCUTS_TICK_INTERVAL = 0;
+const SMART_TELEM = false;
+const MIN_EXP_IMPRESSIONS = 1000;
+const MIN_EXP_CLICKS = 10;
 
 const lazy = {};
 
@@ -37,9 +95,428 @@ ChromeUtils.defineESModuleGetters(lazy, {
   BasePromiseWorker: "resource://gre/modules/PromiseWorker.sys.mjs",
   NewTabUtils: "resource://gre/modules/NewTabUtils.sys.mjs",
   PersistentCache: "resource://newtab/lib/PersistentCache.sys.mjs",
+  PlacesUtils: "resource://gre/modules/PlacesUtils.sys.mjs",
+  SessionStore:
+    "moz-src:///browser/components/sessionstore/SessionStore.sys.mjs",
 });
 
 import { sortKeysValues } from "resource://newtab/lib/SmartShortcutsRanker/ThomSample.mjs";
+
+/**
+ * Refresh reasons that keep the previous organic order until the rerank
+ * interval elapses. These fire on timers or for sponsored-only changes, so
+ * reranking on them would reshuffle shortcuts without any user action.
+ *
+ * Every other refresh reranks immediately, because the visible set or the
+ * user's intent changed: startup, pin/unpin, block, history cleared, pages or
+ * bookmarks changed, prefs (rows, search shortcuts, sponsored toggles),
+ * default sites, region or search engine changes, and developer ticks.
+ */
+const INTERVAL_GATED_REASONS = new Set([
+  "SYSTEM_TICK",
+  "SPONSORED_TILES_UPDATED",
+]);
+
+/**
+ * Whether a refresh should run the full ranking, or reuse the accepted order.
+ *
+ * @param {object} options
+ * @param {object} [options.acceptedOrder] ranked_state from the accepted cache.
+ * @param {string} [options.reason] What triggered the refresh.
+ * @param {number} options.now
+ * @param {number} options.interval Minimum time between gated reranks, in ms.
+ * @returns {boolean}
+ */
+export function shouldRerank({ acceptedOrder, reason, now, interval }) {
+  const previousOrder = acceptedOrder?.guids;
+  const lastRerank = acceptedOrder?.lastRerank;
+  // Even a gated refresh reranks when there's no prior order to keep, or the
+  // clock moved backwards, or the interval has elapsed.
+  return (
+    !INTERVAL_GATED_REASONS.has(reason) ||
+    !Array.isArray(previousOrder) ||
+    !lastRerank ||
+    now < lastRerank ||
+    now - lastRerank >= interval
+  );
+}
+
+/**
+ * Orders sites by the accepted GUID order without rescoring them.
+ *
+ * @param {Array<object>} sites Current sites with a guid, in frecency order.
+ * @param {string[]} previousOrder GUIDs of the last full ranking, best first.
+ * @param {number} [numItems] Visible slots available to ranked sites.
+ * @returns {Array<object>}
+ */
+export function reorderFromAcceptedOrder(sites, previousOrder, numItems) {
+  const byGuid = new Map(sites.map(site => [site.guid, site]));
+  const known = new Set(previousOrder);
+  // Only the prefix that can be visible is frozen. Sites that dropped out of
+  // the input since the last ranking leave gaps in it.
+  const frozen = previousOrder.slice(0, numItems).map(guid => byGuid.get(guid));
+  // The accepted order covers every ranked candidate, not just the visible
+  // ones, so gaps take the next best site from the last ranking. Sites new
+  // since then have no score and queue behind it in frecency order until the
+  // next full rerank.
+  const candidates = previousOrder
+    .slice(numItems ?? previousOrder.length)
+    .map(guid => byGuid.get(guid))
+    .filter(Boolean)
+    .concat(sites.filter(site => !known.has(site.guid)));
+  let next = 0;
+  // Unfilled gaps only remain when there are fewer sites than slots.
+  return frozen
+    .map(site => site ?? candidates[next++])
+    .filter(Boolean)
+    .concat(candidates.slice(next));
+}
+
+/**
+ * Gates exploration-related runtime config until local shortcut engagement
+ * reaches the configured click and impression thresholds.
+ *
+ * @param {object} runtimeConfig
+ * @param {object} prefs
+ * @param {object} engagement
+ * @returns {object}
+ */
+export function gateRuntimeConfigByEngagement(
+  runtimeConfig = {},
+  prefs = {},
+  engagement = {}
+) {
+  if (!runtimeConfig?.weights && !Object.hasOwn(runtimeConfig, "eta")) {
+    return runtimeConfig;
+  }
+  // get recent engagement totals
+  const totalImpressions = (engagement.impressions ?? []).reduce(
+    (sum, value) => sum + (Number.isFinite(value) ? value : 0),
+    0
+  );
+  const totalClicks = (engagement.clicks ?? []).reduce(
+    (sum, value) => sum + (Number.isFinite(value) ? value : 0),
+    0
+  );
+  // use nimbus prefs first and fallback to local
+  const minImpressions = prefs.min_exp_impressions ?? MIN_EXP_IMPRESSIONS;
+  const minClicks = prefs.min_exp_clicks ?? MIN_EXP_CLICKS;
+
+  // if adequate engagement, change nothing
+  if (totalImpressions >= minImpressions && totalClicks >= minClicks) {
+    return runtimeConfig;
+  }
+  // copy the input configs to prepare for mutation
+  const gatedConfig = { ...runtimeConfig };
+
+  // zero out thompson sampling weight
+  if (gatedConfig.weights) {
+    gatedConfig.weights = { ...gatedConfig.weights };
+    if (gatedConfig.weights?.thom) {
+      gatedConfig.weights.thom = 0;
+    }
+  }
+
+  // zero out learning rate
+  if (Object.hasOwn(gatedConfig, "eta")) {
+    gatedConfig.eta = 0;
+  }
+
+  return gatedConfig;
+}
+function smartshortcutsEnabled(prefValues) {
+  // first check nimbus pref, fall back to local pref
+  const experimentVariable =
+    prefValues?.trainhopConfig?.smartShortcuts?.enabled;
+  if (typeof experimentVariable === "boolean") {
+    return experimentVariable;
+  }
+  return !!prefValues?.[PREF_SYSTEM_SHORTCUTS_PERSONALIZATION];
+}
+
+// helper for lowering precision of numbers, save space in telemetry
+// longest string i can come up with out of this function:
+//               -0.000009999 which is 12 characters
+export const roundNum = (x, sig = 4, eps = 1e-6) => {
+  if (typeof x !== "number" || !isFinite(x)) {
+    return x;
+  }
+
+  // clip very small absolute values to zero
+  if (Math.abs(x) < eps) {
+    return 0;
+  }
+
+  const n = Number(x.toPrecision(sig));
+
+  // normalize -0 to 0
+  return Object.is(n, -0) ? 0 : n;
+};
+
+/**
+ * Copies rounded scores and weights onto sites so telemetry can report them.
+ *
+ * @param {Array<object>} sites
+ * @param {object|undefined} scoreMap guid -> feature, training and ranking
+ *   scores.
+ * @param {object|undefined} weights Learned feature weights.
+ * @param {string[]} reportingFeatures Features whose scores and weights are
+ *   reported.
+ */
+function attachTelemetryScores(sites, scoreMap, weights, reportingFeatures) {
+  const reported = new Set(reportingFeatures);
+  const roundWeights = Object.fromEntries(
+    Object.entries(weights ?? {})
+      .filter(([key]) => reported.has(key))
+      .map(([key, v]) => [
+        key,
+        typeof v === "number" && isFinite(v) ? roundNum(v) : (v ?? null),
+      ])
+  );
+  sites.forEach(s => {
+    const raw = scoreMap?.[s.guid];
+    s.scores =
+      raw && typeof raw === "object"
+        ? Object.fromEntries(
+            Object.entries(raw)
+              .filter(([key]) => reported.has(key))
+              .map(([k, v]) => [
+                k,
+                typeof v === "number" && isFinite(v)
+                  ? roundNum(v)
+                  : (v ?? null),
+              ])
+          )
+        : null;
+    s.weights = roundWeights;
+  });
+}
+
+export async function getOpenTabURLsFromSessionLive() {
+  // Ensure SessionStore is ready (important at early startup)
+  if (lazy.SessionStore.promiseInitialized) {
+    await lazy.SessionStore.promiseInitialized;
+  }
+  const stateJSON = lazy.SessionStore.getBrowserState(); // sync string
+  const state = JSON.parse(stateJSON); // { windows: [...] }
+
+  const urls = [];
+  for (const win of state?.windows ?? []) {
+    for (const tab of win?.tabs ?? []) {
+      const i = Math.max(0, (tab.index ?? 1) - 1); // current entry is 1-based
+      const entry = tab.entries?.[i] ?? tab.entries?.[tab.entries.length - 1];
+      const url = entry?.url;
+      if (url) {
+        urls.push(url);
+      }
+    }
+  }
+  return urls;
+}
+
+export async function getOpenTabsWithPlacesFromSessionLive() {
+  const urls = await getOpenTabURLsFromSessionLive();
+  const out = [];
+  for (const url of urls) {
+    let guid = null;
+    if (url.startsWith("http")) {
+      try {
+        guid = (await lazy.PlacesUtils.history.fetch(url))?.guid ?? null;
+      } catch {}
+    }
+    out.push({ url, guid });
+  }
+  return out;
+}
+
+/**
+ * For each input places GUID, report if it is currently open
+ * note there is a < 30 second delay between a guid opening and this function
+ * registering that change
+ *
+ * @param {string[]} guids Array of guid stirngs
+ * @returns {Promise<object>} Map of guid -> is open
+ */
+export async function getIsOpen(guids, isStartup) {
+  if (!isStartup?.isStartup) {
+    // Grab all currently open tabs with GUIDs
+    const openTabs = await getOpenTabsWithPlacesFromSessionLive();
+
+    // Build a Set of GUIDs for fast lookup
+    const openGuids = new Set(
+      openTabs.map(t => t.guid).filter(Boolean) // skip nulls
+    );
+
+    // Map each input guid to 1/0
+    const result = {};
+    for (const g of guids) {
+      result[g] = openGuids.has(g) ? 1 : 0;
+    }
+    return result;
+  }
+
+  // During startup: just return all 0s
+  const result = {};
+  for (const g of guids) {
+    result[g] = 0;
+  }
+  return result;
+}
+
+/**
+ * For each input places GUID, report the total visits
+ *
+ * @param {object[]} topsites Array of objects with a `guid` field (moz_places.guid)
+ * @param {string} placeTable Table name for places
+ * @returns {Promise<object>} Map of guid -> visit total
+ */
+export async function fetchVisitCountsByGuid(topsites, placeTable) {
+  if (!topsites?.length) {
+    return {};
+  }
+
+  const guidList = topsites.map(site => site.guid);
+
+  // Safely quote each guid for VALUES(), escaping single quotes
+  const values = guidList
+    .map(guid => `('${String(guid).replace(/'/g, "''")}')`)
+    .join(", ");
+
+  const sql = `
+    WITH input(guid) AS (VALUES ${values})
+    SELECT i.guid, COALESCE(p.visit_count, 0) AS visit_count
+    FROM input i
+    LEFT JOIN ${placeTable} p ON p.guid = i.guid
+    ORDER BY i.guid;
+  `;
+
+  const { activityStreamProvider } = lazy.NewTabUtils;
+  const rows = await activityStreamProvider.executePlacesQuery(sql);
+  const out = Object.create(null);
+  for (const [guid, visit_count] of rows) {
+    out[guid] = visit_count;
+  }
+  return out; // { guid: visit_count }
+}
+
+/**
+ * For each input places GUID, return the time and type of the last 10 visits
+ * this is a replication of what is done during frecency calculation
+ *
+ * @param {object[]} topsites Array of objects with a `guid` field (moz_places.guid)
+ * @param {string} [table='moz_historyvisits'] Table name for history
+ * @param {string} [placeTable='moz_places'] Table name for places
+ * @returns {Promise<object>} Map of guid -> {visit_time, visit_type}
+ */
+export async function fetchLast10VisitsByGuid(topsites, table, placeTable) {
+  if (!topsites?.length) {
+    return {};
+  }
+
+  const guids = topsites.map(s => String(s.guid));
+  const valuesClause = guids
+    .map(g => `('${g.replace(/'/g, "''")}')`)
+    .join(", ");
+
+  // Mirrors Firefox's pattern:
+  // SELECT ... FROM moz_historyvisits WHERE place_id = h.id ORDER BY visit_date DESC LIMIT 10
+  const sql = `
+    WITH input(guid) AS (VALUES ${valuesClause})
+    SELECT
+      i.guid,
+      v.visit_date AS visit_date_us,
+      v.visit_type
+    FROM input i
+    JOIN ${placeTable} h ON h.guid = i.guid
+    JOIN ${table} v ON v.id IN (
+      SELECT vv.id
+      FROM ${table} vv
+      WHERE vv.place_id = h.id
+      ORDER BY vv.visit_date DESC
+      LIMIT 10  /* limit to the last 10 visits */
+    )
+    ORDER BY i.guid, v.visit_date DESC;
+  `;
+
+  const { activityStreamProvider } = lazy.NewTabUtils;
+  const rows = await activityStreamProvider.executePlacesQuery(sql);
+  // `guids` is the array you queried with
+  // `rows` is the result from runQuery(sql) -> Array<[guid, visit_date_us, visit_type]>
+
+  const out = Object.fromEntries(guids.map(g => [g, []]));
+
+  for (const [guid, visit_date_us, visit_type] of rows) {
+    // rows are already ordered by guid, visit_date DESC per your SQL
+    out[guid].push({ visit_date_us, visit_type });
+  }
+
+  // `out` is: { [guid]: [ { visit_date_us, visit_type }, ... ] }
+  return out;
+}
+
+/**
+ * For each input places GUID, report whether it is bookmarked.
+ * Walks guid -> moz_places.id -> moz_bookmarks.fk (type=1).
+ *
+ * @param {object[]} topsites Array of objects with a `guid` field (moz_places.guid)
+ * @param {string} [placesTable='moz_places'] Table name for places
+ * @param {string} [bookmarksTable='moz_bookmarks'] Table name for bookmarks
+ * @returns {Promise<object>} Map of guid -> boolean (true if bookmarked)
+ */
+export async function fetchBookmarkedFlags(
+  topsites,
+  bookmarksTable = "moz_bookmarks",
+  placesTable = "moz_places"
+) {
+  if (!topsites.length) {
+    return {};
+  }
+
+  const guidList = topsites.map(site => site.guid);
+
+  // Safely quote each guid for VALUES(), escaping single quotes
+  const valuesClause = guidList
+    .map(guid => `('${String(guid).replace(/'/g, "''")}')`)
+    .join(", ");
+
+  // We LEFT JOIN so every input guid appears once, even if not found/bookmarked.
+  const sql = `
+    WITH input_keys(guid) AS (
+      VALUES ${valuesClause}
+    )
+    SELECT
+      ik.guid AS key,
+      COALESCE(COUNT(b.id), 0) AS bookmark_count
+    FROM input_keys AS ik
+    LEFT JOIN ${placesTable} AS p
+      ON p.guid = ik.guid
+    LEFT JOIN ${bookmarksTable} AS b
+      ON b.fk = p.id
+      AND b.type = 1            -- only actual bookmark items
+    GROUP BY ik.guid
+    ORDER BY ik.guid;
+  `;
+
+  const { activityStreamProvider } = lazy.NewTabUtils;
+  const rows = await activityStreamProvider.executePlacesQuery(sql);
+
+  // rows: [key, bookmark_count]
+  const result = {};
+  for (const [key, count] of rows) {
+    if (key) {
+      result[key] = count > 0;
+    }
+  }
+
+  // Ensure every requested guid is present (defensive)
+  for (const site of topsites) {
+    if (!(site.guid in result)) {
+      result[site.guid] = false;
+    }
+  }
+
+  return result;
+}
 
 /**
  * Get histogram of all site visits over day-of-week
@@ -47,9 +524,9 @@ import { sortKeysValues } from "resource://newtab/lib/SmartShortcutsRanker/ThomS
  * @param {object[]} topsites Array of topsites objects
  * @param {string} table Table to query
  * @param {string} placeTable Table to map guid->place_id
- * @returns {result: object} Dictionary of histograms of day-of-week site opens
+ * @returns {Promise<object>} Dictionary of histograms of day-of-week site opens
  */
-async function fetchDailyVisitsSpecific(topsites, table, placeTable) {
+export async function fetchDailyVisitsSpecific(topsites, table, placeTable) {
   if (!topsites.length) {
     return {};
   }
@@ -102,9 +579,9 @@ async function fetchDailyVisitsSpecific(topsites, table, placeTable) {
  * Get histogram of all site visits over day-of-week
  *
  * @param {string} table Table to query
- * @returns {number[]} Histogram of day-of-week site opens
+ * @returns {Promise<number[]>} Histogram of day-of-week site opens
  */
-async function fetchDailyVisitsAll(table) {
+export async function fetchDailyVisitsAll(table) {
   const sql = `
     SELECT
       CAST(strftime('%w', ${table}.visit_date / 1e6, 'unixepoch') AS INTEGER) AS day_of_week,
@@ -131,9 +608,9 @@ async function fetchDailyVisitsAll(table) {
  * @param {object[]} topsites Array of topsites objects
  * @param {string} table Table to query
  * @param {string} placeTable Table to map guid->place_id
- * @returns {object} Dictionary of histograms of hour-of-day site opens
+ * @returns {Promise<object>} Dictionary of histograms of hour-of-day site opens
  */
-async function fetchHourlyVisitsSpecific(topsites, table, placeTable) {
+export async function fetchHourlyVisitsSpecific(topsites, table, placeTable) {
   if (!topsites.length) {
     return {};
   }
@@ -186,9 +663,9 @@ async function fetchHourlyVisitsSpecific(topsites, table, placeTable) {
  * Get histogram of all site visits over hour-of-day
  *
  * @param {string} table Table to query
- * @returns {number[]} Histogram of hour-of-day site opens
+ * @returns {Promise<number[]>} Histogram of hour-of-day site opens
  */
-async function fetchHourlyVisitsAll(table) {
+export async function fetchHourlyVisitsAll(table) {
   const sql = `
     SELECT
       CAST(strftime('%H', ${table}.visit_date / 1e6, 'unixepoch') AS INTEGER) AS hour_of_day,
@@ -212,11 +689,12 @@ async function fetchHourlyVisitsAll(table) {
 
 /**
  * Build weights object only for the requested features.
- * @param {object} prefValues - contains smartShortcutsConfig
+ *
+ * @param {object} prefValues - contains trainhopConfig.smartShortcuts
  * @param {string[]} features - e.g. ["thom","frec"] (bias optional)
  */
 function initShortcutWeights(prefValues, features) {
-  const cfg = prefValues?.smartShortcutsConfig ?? {};
+  const cfg = prefValues?.trainhopConfig?.smartShortcuts ?? {}; // remove second config
   const out = {};
 
   for (const f of features) {
@@ -249,13 +727,22 @@ function checkWeights(all_weights, features) {
   }
   for (const fkey of features) {
     if (
-      !Number.isFinite(all_weights.current[fkey]) ||
-      all_weights.old_init[fkey] !== all_weights.new_init[fkey]
+      Object.hasOwn(all_weights.old_init, fkey) &&
+      (!Number.isFinite(all_weights.current[fkey]) ||
+        all_weights.old_init[fkey] !== all_weights.new_init[fkey])
     ) {
       return [all_weights.new_init, all_weights.new_init];
     }
   }
-  return [all_weights.current, all_weights.old_init];
+  const weights = { ...all_weights.current };
+  const initWeights = { ...all_weights.old_init };
+  for (const fkey of features) {
+    if (!Object.hasOwn(initWeights, fkey)) {
+      weights[fkey] = all_weights.new_init[fkey];
+      initWeights[fkey] = all_weights.new_init[fkey];
+    }
+  }
+  return [weights, initWeights];
 }
 
 /**
@@ -264,7 +751,7 @@ function checkWeights(all_weights, features) {
  * @param {object[]} topsites Array of topsites objects
  * @param {string} table Table for shortcuts interactions
  * @param {string} placeTable moz_places table
- * @returns {clicks: [number[], impressions: number[]]} Clicks and impressions for each site in topsites
+ * @returns {Promise<Array>} Clicks and impressions for each site in topsites
  */
 async function fetchShortcutInteractions(topsites, table, placeTable) {
   if (!topsites.length) {
@@ -324,6 +811,15 @@ export class RankShortcutsProvider {
   constructor() {
     this.sc_obj = new lazy.PersistentCache("shortcut_cache", true);
   }
+  commitSnapshot(snapshot) {
+    this._acceptedCache = snapshot;
+    // Serialize snapshots so an older write cannot replace a newer accepted state.
+    this._cacheWrite = (this._cacheWrite ?? Promise.resolve())
+      .catch(() => {})
+      .then(() => this.sc_obj.set("snapshot", snapshot));
+    return this._cacheWrite;
+  }
+
   get rankShortcutsWorker() {
     if (!this._rankShortcutsWorker) {
       this._rankShortcutsWorker = new lazy.BasePromiseWorker(
@@ -358,11 +854,13 @@ export class RankShortcutsProvider {
       hourly_prob = await this.rankShortcutsWorker.post("sumNorm", [
         all_hourly_hist,
       ]);
-      // persist fresh prior
-      await this.sc_obj.set("hourly_seasonality", {
+      // Stage the fresh prior in this refresh's snapshot. Persisting it here,
+      // even with await, could let a superseded refresh update the cache.
+      // TopSitesFeed commits the snapshot only after accepting the refresh.
+      shortcut_cache.hourly_seasonality = {
         pvec: hourly_prob,
         timestamp: Date.now(),
-      });
+      };
     } else {
       // safe read with optional chaining + null fallback
       hourly_prob = cache?.pvec ?? null;
@@ -402,11 +900,13 @@ export class RankShortcutsProvider {
       daily_prob = await this.rankShortcutsWorker.post("sumNorm", [
         all_daily_hist,
       ]);
-      // persist fresh prior
-      await this.sc_obj.set("daily_seasonality", {
+      // Stage the fresh prior in this refresh's snapshot. Persisting it here,
+      // even with await, could let a superseded refresh update the cache.
+      // TopSitesFeed commits the snapshot only after accepting the refresh.
+      shortcut_cache.daily_seasonality = {
         pvec: daily_prob,
         timestamp: Date.now(),
-      });
+      };
     } else {
       daily_prob = cache?.pvec ?? null;
     }
@@ -421,6 +921,15 @@ export class RankShortcutsProvider {
     return { pvec: daily_prob, hists: daily_hists };
   }
 
+  /**
+   * Check the shortcut interaction table for new events since
+   * the last time we updated the model weights
+   *
+   * @param {object} cache_data shortcut cache
+   * @param {string} table Shortcuts interaction table
+   * @param {string} placeTable moz_places table
+   * @returns {Promise<object>} Map of guid -> clicks and impression counts
+   */
   async getLatestInteractions(cache_data, table, placeTable = "moz_places") {
     const now_s = Math.floor(Date.now() / 1000);
     let tlu = Number(cache_data.time_last_update ?? 0);
@@ -457,15 +966,73 @@ export class RankShortcutsProvider {
       dict[guid] = { clicks, impressions };
     }
 
-    await this.sc_obj.set("time_last_update", now_s);
+    cache_data.time_last_update = now_s;
 
     return dict;
   }
 
-  async rankTopSites(topsites, prefValues, isStartup) {
+  /**
+   * Get "frecency" features: frequency, recency, re-frecency, unique days visited
+   *
+   * @param {Array<object>} withGuid topsites we are building features for
+   * @returns {Promise<{[feature in "refre" | "rece" | "freq" | "unid"]: {[guid: string]: number}}>} guid -> rece, freq, and refre features
+   */
+  async fetchRefreFeatures(withGuid) {
+    const raw_frec = await fetchLast10VisitsByGuid(
+      withGuid,
+      VISITS_TABLE,
+      PLACES_TABLE
+    );
+    const visit_totals = await fetchVisitCountsByGuid(withGuid, PLACES_TABLE);
+    const output = await this.rankShortcutsWorker.post(
+      "buildFrecencyFeatures",
+      [raw_frec, visit_totals]
+    );
+
+    return output;
+  }
+
+  /**
+  /**
+   * Smart Shortcuts ranking main call
+   *
+   * @param {Array<object>} topsites
+   * @param {object} prefValues
+   * @param {object} options
+   * @param {boolean} [options.isStartup] Whether this is the startup refresh.
+   * @param {string} [options.reason] Action that triggered the refresh.
+   * @param {number} [options.numItems] Visible slots available to ranked sites,
+   *   i.e. the shortcut count minus pinned tiles.
+   * @param {Function} [options.onRankedSnapshot] Receives the proposed cache snapshot.
+   * @returns {Promise<{}>} topsites reordered
+   */
+  async rankTopSites(topsites, prefValues, options = {}) {
+    if (!smartshortcutsEnabled(prefValues)) {
+      return topsites;
+    }
     // get our feature set
-    const fset = prefValues.smartShortcutsConfig?.fset ?? SHORTCUT_FSET;
-    const features = SHORTCUT_FSETS[fset] ?? ["frec"];
+    const config = prefValues.trainhopConfig?.smartShortcuts;
+    const featureLists = {
+      training_features:
+        config?.training_features ??
+        config?.features ??
+        DEFAULT_FEATURE_LISTS.training_features,
+      ranking_features:
+        config?.ranking_features ??
+        config?.features ??
+        DEFAULT_FEATURE_LISTS.ranking_features,
+      reporting_features:
+        config?.reporting_features ??
+        (config?.features && [...config.features, ...SCORE_KEYS]) ??
+        DEFAULT_FEATURE_LISTS.reporting_features,
+    };
+    const weightFeatures = [
+      ...new Set([
+        ...featureLists.training_features,
+        ...featureLists.ranking_features,
+      ]),
+    ];
+
     // split topsites into two arrays, we only rank those with guid
     const [withGuid, withoutGuid] = topsites.reduce(
       ([withG, withoutG], site) => {
@@ -478,25 +1045,65 @@ export class RankShortcutsProvider {
       },
       [[], []]
     );
+
+    // cache stores weights and the last feature values used to produce ranking
+    // PersistentCache r/w cant be on promise
+    const persistedCache = await this.sc_obj.get();
+    const sc_cache = structuredClone(
+      this._acceptedCache ?? persistedCache.snapshot ?? persistedCache
+    );
+    const telemEnabled =
+      prefValues?.trainhopConfig?.smartShortcuts?.telem || SMART_TELEM;
+
+    // Inside the rerank interval, skip all scoring and reuse the accepted
+    // order. No snapshot is proposed, so score_map stays paired with the order
+    // the user is seeing, and interactions since time_last_update are left for
+    // the next full ranking to learn from.
+    const now = Date.now();
+    const interval =
+      prefValues.trainhopConfig?.smartShortcuts?.rerank_interval_ms ??
+      SMART_SHORTCUTS_TICK_INTERVAL;
+    if (
+      !shouldRerank({
+        acceptedOrder: sc_cache.ranked_state,
+        reason: options.reason,
+        now,
+        interval,
+      })
+    ) {
+      const sites = reorderFromAcceptedOrder(
+        withGuid,
+        sc_cache.ranked_state.guids,
+        options.numItems
+      );
+      const combined = sites.concat(withoutGuid);
+      if (telemEnabled) {
+        attachTelemetryScores(
+          combined,
+          sc_cache.score_map,
+          sc_cache.weights,
+          featureLists.reporting_features
+        );
+      }
+      return combined;
+    }
+
     // query for interactions, sql cant be on promise
+    // always do this but only used for thompson and ctr
     const [clicks, impressions] = await fetchShortcutInteractions(
       withGuid,
       SHORTCUT_TABLE,
       PLACES_TABLE
     );
 
-    // cache stores weights and the last feature values used to produce ranking
-    // PersistentCache r/w cant be on promise
-    const sc_cache = await this.sc_obj.get();
-
     // check for bad weights (numerical) or change in init configs
     let [weights, init_weights] = checkWeights(
       {
         current: sc_cache.weights,
-        new_init: initShortcutWeights(prefValues, features),
+        new_init: initShortcutWeights(prefValues, weightFeatures),
         old_init: sc_cache.init_weights,
       },
-      features
+      weightFeatures
     );
 
     // update our weights
@@ -504,73 +1111,130 @@ export class RankShortcutsProvider {
       sc_cache,
       SHORTCUT_TABLE
     );
+    const engagement = { clicks, impressions };
+    const learningConfig = gateRuntimeConfigByEngagement(
+      {
+        eta: (prefValues.trainhopConfig?.smartShortcuts?.eta ?? ETA) / 10000,
+      },
+      prefValues.trainhopConfig?.smartShortcuts,
+      engagement
+    );
+
     weights = await this.rankShortcutsWorker.post("updateWeights", [
       {
         data: latest_interaction_data,
         scores: sc_cache.score_map,
-        features,
+        features: featureLists.training_features,
         weights,
-        eta: (prefValues.smartShortcutsConfig?.eta ?? ETA) / 10000,
+        eta: learningConfig.eta,
         click_bonus:
-          (prefValues.smartShortcutsConfig?.click_bonus ?? CLICK_BONUS) / 10,
+          (prefValues.trainhopConfig?.smartShortcuts?.click_bonus ??
+            CLICK_BONUS) / 10,
       },
     ]);
 
-    // write the weights and init... sometimes redundant
-    await this.sc_obj.set("weights", weights);
-    await this.sc_obj.set("init_weights", init_weights);
+    const scoringConfig = gateRuntimeConfigByEngagement(
+      { weights },
+      prefValues.trainhopConfig?.smartShortcuts,
+      engagement
+    );
+    const scoringWeights = scoringConfig.weights;
 
+    // write the weights and init... sometimes redundant
+    sc_cache.weights = weights;
+    sc_cache.init_weights = init_weights;
+
+    // feature data
+    const allFeatures = new Set(
+      Object.values(featureLists)
+        .flat()
+        .filter(f => !SCORE_KEYS.includes(f))
+    );
+    const hourly_seasonality = allFeatures.has("hour")
+      ? await this.getHourlySeasonalityData(withGuid, sc_cache, options)
+      : null;
+    const daily_seasonality = allFeatures.has("daily")
+      ? await this.getDailySeasonalityData(withGuid, sc_cache, options)
+      : null;
+    const bmark_scores = allFeatures.has("bmark")
+      ? await fetchBookmarkedFlags(withGuid, BOOKMARK_TABLE, PLACES_TABLE)
+      : null;
+    const refrec_scores = ["rece", "freq", "refre", "unid"].some(f =>
+      allFeatures.has(f)
+    )
+      ? await this.fetchRefreFeatures(withGuid)
+      : { rece: null, freq: null, refre: null, unid: null };
+    const open_scores = allFeatures.has("open")
+      ? await getIsOpen(
+          withGuid.map(t => t.guid),
+          options
+        )
+      : null;
     // call to the promise worker to do the ranking
     const frecency_scores = withGuid.map(t => t.frecency);
     const output = await this.rankShortcutsWorker.post(
       "weightedSampleTopSites",
       [
         {
-          features,
+          features: [...allFeatures],
+          training_features: featureLists.training_features,
+          ranking_features: featureLists.ranking_features,
+          training_weights: scoringWeights,
           alpha:
-            prefValues.smartShortcutsConfig?.positive_prior ??
+            prefValues.trainhopConfig?.smartShortcuts?.positive_prior ??
             SHORTCUT_POSITIVE_PRIOR,
           beta:
-            prefValues.smartShortcutsConfig?.negative_prior ??
+            prefValues.trainhopConfig?.smartShortcuts?.negative_prior ??
             SHORTCUT_NEGATIVE_PRIOR,
-          tau: 100,
+          tau: prefValues.trainhopConfig?.smartShortcuts?.tau ?? SHORTCUT_TAU,
           guid: withGuid.map(t => t.guid),
           clicks,
           impressions,
           norms:
             sc_cache.norms ??
-            Object.fromEntries(features.map(key => [key, null])),
-          weights,
+            Object.fromEntries([...allFeatures].map(key => [key, null])),
+          weights: scoringWeights,
           frecency: frecency_scores,
-          hourly_seasonality: await this.getHourlySeasonalityData(
-            withGuid,
-            sc_cache,
-            isStartup
-          ),
-          daily_seasonality: await this.getDailySeasonalityData(
-            withGuid,
-            sc_cache,
-            isStartup
-          ),
+          hourly_seasonality,
+          daily_seasonality,
+          bmark_scores,
+          open_scores,
+          rece_scores: refrec_scores?.rece,
+          freq_scores: refrec_scores?.freq,
+          refre_scores: refrec_scores?.refre,
+          unid_scores: refrec_scores?.unid,
         },
       ]
     );
     // update the cache
-    await this.sc_obj.set("norms", output.norms);
-    await this.sc_obj.set("score_map", output.score_map);
+    sc_cache.norms = output.norms;
+    sc_cache.score_map = output.score_map;
 
     // final score for ranking as an array
-    let final_scores = withGuid.map(g => output.score_map[g.guid].final);
+    let rankingScores = withGuid.map(g => output.score_map[g.guid].ranking);
     //catch nan errors
-    if (final_scores.some(x => Number.isNaN(x))) {
-      final_scores = frecency_scores;
+    if (rankingScores.some(x => Number.isNaN(x))) {
+      rankingScores = frecency_scores;
     }
 
-    // sort by scores
-    const sortedSitesVals = sortKeysValues(final_scores, withGuid);
-
+    const [sortedSites] = sortKeysValues(rankingScores, withGuid);
     // grab topsites without guid
-    const combined = sortedSitesVals[0].concat(withoutGuid);
+    const combined = sortedSites.concat(withoutGuid);
+
+    // tack weights and scores so they can pass through to telemetry
+    if (telemEnabled) {
+      attachTelemetryScores(
+        combined,
+        output.score_map,
+        weights,
+        featureLists.reporting_features
+      );
+    }
+    sc_cache.ranked_state = {
+      guids: sortedSites.map(site => site.guid),
+      lastRerank: now,
+    };
+    options.onRankedSnapshot?.(sc_cache);
     return combined;
   }
 }

@@ -12,17 +12,14 @@ transforms:
 
 kind-dependencies:
     - build
+    - fetch
     - toolchain
 
 not-for-build-platforms:
-    # Address Sanitizer builds don't have symbols to upload.
-    - linux64-asan-reporter-shippable/opt
-    - win64-asan-reporter-shippable/opt
     - linux-geckodriver/opt
     - linux64-geckodriver/opt
     - linux64-aarch64-geckodriver/opt
     - macosx64-geckodriver/opt
-    - macosx64-aarch64-geckodriver/opt
     - win32-geckodriver/opt
     - win64-geckodriver/opt
     - win64-aarch64-geckodriver/opt
@@ -32,15 +29,16 @@ tasks:
         description: Upload Symbols
         from-deps:
             group-by: platform
-        worker-type: b-linux-gcp
+        worker-type: b-linux
         use-python: default
         worker:
             docker-image: {in-tree: "debian12-base"}
-            max-run-time: 1800
+            max-run-time: 2700
             env:
                 # {level} gets replaced in the upload_symbols transform
                 SYMBOL_SECRET: "project/releng/gecko/build/level-{level}/gecko-symbol-upload"
                 MAKECAB: /builds/worker/fetches/makecab/makecab
+                UPLOAD_SYMBOLS: /builds/worker/fetches/upload-symbols-cli/upload-symbols
                 MACH_BUILD_PYTHON_NATIVE_PACKAGE_SOURCE: system
         run:
             using: mach
@@ -49,5 +47,7 @@ tasks:
         scopes:
             - secrets:get:project/releng/gecko/build/level-{level}/gecko-symbol-upload
         fetches:
+            fetch:
+                - upload-symbols-linux64
             toolchain:
                 - linux64-makecab

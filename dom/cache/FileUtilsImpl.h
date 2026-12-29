@@ -1,5 +1,3 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
-/* vim: set ts=8 sts=2 et sw=2 tw=80: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -26,11 +24,11 @@ nsresult BodyTraverseFilesForCleanup(
     MOZ_DIAGNOSTIC_ASSERT(NS_SUCCEEDED(rv));
     MOZ_DIAGNOSTIC_ASSERT(parentFile);
 
-    nsAutoCString nativeLeafName;
-    rv = parentFile->GetNativeLeafName(nativeLeafName);
+    nsAutoString leafName;
+    rv = parentFile->GetLeafName(leafName);
     MOZ_DIAGNOSTIC_ASSERT(NS_SUCCEEDED(rv));
 
-    MOZ_DIAGNOSTIC_ASSERT(StringEndsWith(nativeLeafName, "morgue"_ns));
+    MOZ_DIAGNOSTIC_ASSERT(StringEndsWith(leafName, kMorgueDirectory));
   }
 #endif
 
@@ -58,7 +56,7 @@ nsresult BodyTraverseFilesForCleanup(
             // considered orphans.
             if (StringEndsWith(leafName, ".tmp"_ns)) {
               DebugOnly<nsresult> result = RemoveNsIFile(
-                  aDirectoryMetadata, *file, /* aTrackQuota */ true);
+                  aDirectoryMetadata, *file, /* aTrackQuota */ false);
               MOZ_ASSERT(NS_SUCCEEDED(result));
               return Ok{};
             }

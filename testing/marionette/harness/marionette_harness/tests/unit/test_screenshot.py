@@ -4,17 +4,18 @@
 
 import base64
 import hashlib
-import imghdr
 import struct
+import sys
 import tempfile
 import unittest
 
+from unittest import mock
 from urllib.parse import quote
 
 import mozinfo
 
 from marionette_driver import By
-from marionette_driver.errors import NoSuchWindowException
+from marionette_driver.errors import InvalidArgumentException, NoSuchWindowException
 from marionette_harness import (
     MarionetteTestCase,
     skip,
@@ -33,6 +34,11 @@ box = inline(
 input = inline("<body><input id='text-input'></input></body>")
 long = inline("<body style='height: 300vh'><p style='margin-top: 100vh'>foo</p></body>")
 short = inline("<body style='height: 10vh'></body>")
+partially_visible = inline(
+    "<body style='height: 300vh'>"
+    "<div id='abs' style='position:absolute;margin-top:200px;width:20px;height:100vh;background:green'></div>"
+    "</body>"
+)
 svg = inline(
     """
     <svg xmlns="http://www.w3.org/2000/svg" height="20" width="20">
@@ -82,49 +88,52 @@ class ScreenCaptureTestCase(MarionetteTestCase):
         """Test that screenshot is a Base64 encoded PNG file."""
         if not isinstance(screenshot, bytes):
             screenshot = bytes(screenshot, encoding="utf-8")
-        image = base64.decodebytes(screenshot)
-        self.assertEqual(imghdr.what("", image), "png")
+            image = base64.decodebytes(screenshot)
+        else:
+            if screenshot.startswith(b"\211PNG\r\n\032\n"):
+                image = screenshot
+            else:
+                image = base64.decodebytes(screenshot)
+        self.assertRegex(image, b"\211PNG\r\n\032\n", "Expected image to be PNG")
+        return image
 
     def assert_formats(self, element=None):
         if element is None:
             element = self.document_element
 
-        screenshot_default = self.marionette.screenshot(element=element)
-        if not isinstance(screenshot_default, bytes):
-            screenshot_default = bytes(screenshot_default, encoding="utf-8")
-        screenshot_image = self.marionette.screenshot(element=element, format="base64")
-        if not isinstance(screenshot_image, bytes):
-            screenshot_image = bytes(screenshot_image, encoding="utf-8")
-        binary1 = self.marionette.screenshot(element=element, format="binary")
-        binary2 = self.marionette.screenshot(element=element, format="binary")
-        hash1 = self.marionette.screenshot(element=element, format="hash")
-        hash2 = self.marionette.screenshot(element=element, format="hash")
+        image_default = self.assert_png(self.marionette.screenshot(element=element))
+        screenshot_base64 = self.marionette.screenshot(element=element, format="base64")
+        image_base64 = self.assert_png(screenshot_base64)
+        image_binary1 = self.marionette.screenshot(element=element, format="binary")
+        image_binary2 = self.marionette.screenshot(element=element, format="binary")
+        screenshot_hash1 = self.marionette.screenshot(element=element, format="hash")
+        screenshot_hash2 = self.marionette.screenshot(element=element, format="hash")
 
         # Valid data should have been returned
-        self.assert_png(screenshot_image)
-        self.assertEqual(imghdr.what("", binary1), "png")
-        self.assertEqual(screenshot_image, base64.b64encode(binary1))
-        self.assertEqual(hash1, hashlib.sha256(screenshot_image).hexdigest())
+        self.assert_png(image_base64)
+        self.assert_png(image_binary1)
+        self.assertEqual(image_base64, image_binary1)
+        self.assertEqual(
+            screenshot_hash1,
+            hashlib.sha256(screenshot_base64.encode("utf-8")).hexdigest(),
+        )
 
         # Different formats produce different data
-        self.assertNotEqual(screenshot_image, binary1)
-        self.assertNotEqual(screenshot_image, hash1)
-        self.assertNotEqual(binary1, hash1)
+        self.assertNotEqual(screenshot_base64, image_binary1)
+        self.assertNotEqual(screenshot_base64, screenshot_hash1)
+        self.assertNotEqual(image_binary1, screenshot_hash1)
 
         # A second capture should be identical
-        self.assertEqual(screenshot_image, screenshot_default)
-        self.assertEqual(binary1, binary2)
-        self.assertEqual(hash1, hash2)
+        self.assertEqual(image_base64, image_default)
+        self.assertEqual(image_binary1, image_binary2)
+        self.assertEqual(screenshot_hash1, screenshot_hash2)
 
     def get_element_dimensions(self, element):
         rect = element.rect
         return rect["width"], rect["height"]
 
-    def get_image_dimensions(self, screenshot):
-        if not isinstance(screenshot, bytes):
-            screenshot = bytes(screenshot, encoding="utf-8")
-        self.assert_png(screenshot)
-        image = base64.decodebytes(screenshot)
+    def get_image_dimensions(self, image):
+        image = self.assert_png(image)
         width, height = struct.unpack(">LL", image[16:24])
         return int(width), int(height)
 
@@ -244,6 +253,92 @@ class TestScreenCaptureContent(WindowManagerMixin, ScreenCaptureTestCase):
         self.assertNotEqual(before, after)
         self.assertGreater(self.page_y_offset, 0)
 
+    def assert_readback_viewport(self, screenshot):
+        # The captured region is the composited content area, which can differ
+        # from the content viewport by a device pixel due to rounding.
+        width, height = self.get_image_dimensions(screenshot)
+        expected_width, expected_height = self.scale(self.viewport_dimensions)
+        self.assertAlmostEqual(width, expected_width, delta=2)
+        self.assertAlmostEqual(height, expected_height, delta=2)
+
+    @unittest.skipIf(sys.platform.startswith("darwin"), "Not supported on MacOS")
+    def test_readback_viewport_via_argument(self):
+        # Opting in with readback=True reads back the compositor, without the
+        # remote.screenshot.use_readback pref needing to have been enabled.
+        self.marionette.navigate(short)
+        screenshot = self.marionette.screenshot(full=False, readback=True)
+        self.assert_readback_viewport(screenshot)
+
+    @unittest.skipIf(sys.platform.startswith("darwin"), "Not supported on MacOS")
+    def test_readback_reflects_preceding_dom_change(self):
+        # A readback right after a DOM change must not capture the frame that
+        # was composited before the change.
+        self.marionette.navigate(inline("<body style='background: lime'>"))
+        expected = self.marionette.screenshot(full=False, readback=True)
+        self.marionette.navigate(inline("<body style='background: red'>"))
+        self.marionette.execute_script("document.body.style.background = 'lime';")
+        screenshot = self.marionette.screenshot(full=False, readback=True)
+        self.assertEqual(expected, screenshot)
+
+    @unittest.skipIf(sys.platform.startswith("darwin"), "Not supported on MacOS")
+    def test_readback_viewport(self):
+        self.marionette.navigate(short)
+        with self.marionette.using_prefs({"remote.screenshot.use_readback": True}):
+            screenshot = self.marionette.screenshot(full=False)
+        self.assert_readback_viewport(screenshot)
+
+    @unittest.skipIf(sys.platform.startswith("darwin"), "Not supported on MacOS")
+    def test_readback_full_page_degrades_to_viewport(self):
+        # Readback can only return composited pixels, so a full-document
+        # capture degrades to the viewport instead of the scroll dimensions.
+        self.marionette.navigate(long)
+        with self.marionette.using_prefs({"remote.screenshot.use_readback": True}):
+            screenshot = self.marionette.screenshot()
+        self.assert_readback_viewport(screenshot)
+
+    @unittest.skipIf(sys.platform.startswith("darwin"), "Not supported on MacOS")
+    def test_readback_element_degrades_to_viewport(self):
+        self.marionette.navigate(box)
+        el = self.marionette.find_element(By.TAG_NAME, "div")
+        with self.marionette.using_prefs({"remote.screenshot.use_readback": True}):
+            screenshot = self.marionette.screenshot(element=el)
+        self.assert_readback_viewport(screenshot)
+
+    def test_readback_argument_ignored_for_full_document(self):
+        # Readback only returns the composited viewport, so a full-document
+        # capture must ignore the argument and still render the whole document
+        # with drawSnapshot (the scroll dimensions, not the viewport).
+        self.marionette.navigate(long)
+        screenshot = self.marionette.screenshot(full=True, readback=True)
+        self.assert_png(screenshot)
+        self.assertEqual(
+            self.scale(self.scroll_dimensions), self.get_image_dimensions(screenshot)
+        )
+
+    def test_readback_argument_ignored_for_element(self):
+        # Readback captures the whole content area, so an element capture must
+        # ignore the argument and still crop to the element via drawSnapshot.
+        self.marionette.navigate(box)
+        el = self.marionette.find_element(By.TAG_NAME, "div")
+        screenshot = self.marionette.screenshot(element=el, readback=True)
+        self.assert_png(screenshot)
+        self.assertEqual(
+            self.scale(self.get_element_dimensions(el)),
+            self.get_image_dimensions(screenshot),
+        )
+
+    def test_readback_argument_invalid_type(self):
+        # The readback param is a boolean, and WebDriver::TakeScreenshot should
+        # raise an exception if any other type is passed (e.g. the string-value
+        # "false").
+        self.marionette.navigate(short)
+        with self.assertRaises(InvalidArgumentException):
+            self.marionette._send_message(
+                "WebDriver:TakeScreenshot",
+                {"full": False, "readback": "false"},
+                key="value",
+            )
+
     def test_formats(self):
         self.marionette.navigate(box)
 
@@ -264,6 +359,26 @@ class TestScreenCaptureContent(WindowManagerMixin, ScreenCaptureTestCase):
             content = fh.read()
             self.assertEqual(expected, content)
 
+    @unittest.skipIf(sys.platform.startswith("darwin"), "Not supported on MacOS")
+    def test_save_screenshot_forwards_readback(self):
+        # The save_screenshot command should honor the readback parameter
+        # (checked here by watching whether the value is included in the
+        # underlying call to WebDriver:TakeScreenshot).
+        self.marionette.navigate(short)
+        sent = []
+        send_message = self.marionette._send_message
+
+        def record(name, params=None, *args, **kwargs):
+            sent.append((name, params))
+            return send_message(name, params, *args, **kwargs)
+
+        with mock.patch.object(self.marionette, "_send_message", side_effect=record):
+            with tempfile.TemporaryFile("w+b") as fh:
+                self.marionette.save_screenshot(fh, full=False, readback=True)
+        bodies = [params for name, params in sent if name == "WebDriver:TakeScreenshot"]
+        self.assertEqual(len(bodies), 1)
+        self.assertIs(bodies[0]["readback"], True)
+
     def test_scroll_default(self):
         self.marionette.navigate(long)
         before = self.page_y_offset
@@ -279,8 +394,8 @@ class TestScreenCaptureContent(WindowManagerMixin, ScreenCaptureTestCase):
         self.assertNotEqual(before, self.page_y_offset)
 
     def test_scroll_off(self):
-        self.marionette.navigate(long)
-        el = self.marionette.find_element(By.TAG_NAME, "p")
+        self.marionette.navigate(partially_visible)
+        el = self.marionette.find_element(By.ID, "abs")
         before = self.page_y_offset
         self.marionette.screenshot(element=el, format="hash", scroll=False)
         self.assertEqual(before, self.page_y_offset)

@@ -1,5 +1,3 @@
-# -*- Mode: python; indent-tabs-mode: nil; tab-width: 40 -*-
-# vim: set filetype=python:
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
@@ -32,12 +30,9 @@ if CONFIG["OS_TARGET"] != "WINNT":
         "turn_unittest.cpp",
         "webrtcproxychannel_unittest.cpp",
     ]
-
-    if CONFIG["MOZ_SCTP"]:
-        SOURCES += [
-            "sctp_unittest.cpp",
-        ]
-
+    SOURCE_HEADERS += [
+        "stunserver.h",
+    ]
 
 for var in ("HAVE_STRDUP", "NR_SOCKET_IS_VOID_PTR", "SCTP_DEBUG"):
     DEFINES[var] = True
@@ -69,16 +64,6 @@ if CONFIG["OS_TARGET"] in ("DragonFly", "FreeBSD", "NetBSD", "OpenBSD"):
         "/dom/media/webrtc/transport/third_party/nrappkit/src/port/darwin/include",
     ]
 
-# SCTP DEFINES
-if CONFIG["OS_TARGET"] == "WINNT":
-    DEFINES["WIN"] = True
-    # for stun.h
-    DEFINES["WIN32"] = True
-    DEFINES["__Userspace_os_Windows"] = 1
-else:
-    # Works for Darwin, Linux, Android. Probably doesn't work for others.
-    DEFINES["__Userspace_os_%s" % CONFIG["OS_TARGET"]] = 1
-
 if CONFIG["OS_TARGET"] in ("Darwin", "Android"):
     DEFINES["GTEST_USE_OWN_TR1_TUPLE"] = 1
 
@@ -92,15 +77,23 @@ LOCAL_INCLUDES += [
     "/dom/media/webrtc/transport/third_party/nICEr/src/util",
     "/dom/media/webrtc/transport/third_party/nrappkit/src/event",
     "/dom/media/webrtc/transport/third_party/nrappkit/src/log",
-    "/dom/media/webrtc/transport/third_party/nrappkit/src/plugin",
     "/dom/media/webrtc/transport/third_party/nrappkit/src/port/generic/include",
     "/dom/media/webrtc/transport/third_party/nrappkit/src/registry",
     "/dom/media/webrtc/transport/third_party/nrappkit/src/share",
-    "/dom/media/webrtc/transport/third_party/nrappkit/src/stats",
     "/dom/media/webrtc/transport/third_party/nrappkit/src/util/",
     "/dom/media/webrtc/transport/third_party/nrappkit/src/util/libekr",
-    "/netwerk/sctp/src/",
     "/xpcom/tests/",
 ]
 
 FINAL_LIBRARY = "xul-gtest"
+
+LICENSED_UNDER += ["libjingle"]
+LICENSED_UNDER["libjingle"].paths = [
+    "gtest_utils.h",
+]
+
+SOURCE_HEADERS += [
+    "dummysocket.h",
+    "gtest_ringbuffer_dumper.h",
+    "mtransport_test_utils.h",
+]

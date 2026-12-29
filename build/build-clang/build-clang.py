@@ -234,6 +234,11 @@ def build_one_stage(
         if bolt:
             ldflags.append("-Wl,--emit-relocs,-znow")
 
+        # libxml2 2.13+ Windows builds introduced a hard dependency on bcrypt
+        # which must also be specified or else LibXml2 detection fails.
+        if is_windows(target) and is_final_stage:
+            ldflags.append("/DEFAULTLIB:bcrypt")
+
         cmake_args = [
             "-GNinja",
             "-DCMAKE_C_COMPILER=%s" % slashify_path(cc[0]),
@@ -252,6 +257,10 @@ def build_one_stage(
             "-DLLVM_ENABLE_ASSERTIONS=%s" % ("ON" if assertions else "OFF"),
             "-DLLVM_ENABLE_BINDINGS=OFF",
             "-DLLVM_ENABLE_CURL=OFF",
+            "-DCLANG_ENABLE_CIR=OFF",
+            # Don't autodetect the system libzstd: it's absent from the sysroots
+            # we link against.
+            "-DLLVM_ENABLE_ZSTD=OFF",
             "-DLLVM_INCLUDE_TESTS=OFF",
             "-DLLVM_HOST_TRIPLE=%s" % target,
             "-DCMAKE_C_COMPILER_TARGET=%s" % target,
@@ -341,19 +350,6 @@ def build_one_stage(
                 "-DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=ONLY",
                 "-DCMAKE_MACOSX_RPATH=ON",
                 "-DCMAKE_OSX_ARCHITECTURES=%s" % arch,
-                "-DDARWIN_osx_ARCHS=%s" % arch,
-                "-DDARWIN_osx_SYSROOT=%s" % slashify_path(os.getenv("OSX_SYSROOT")),
-            ]
-            if arch == "arm64":
-                cmake_args += [
-                    "-DDARWIN_osx_BUILTIN_ARCHS=arm64",
-                ]
-            # Starting in LLVM 11 (which requires SDK 10.12) the build tries to
-            # detect the SDK version by calling xcrun. Cross-compiles don't have
-            # an xcrun, so we have to set the version explicitly.
-            cmake_args += [
-                "-DDARWIN_macosx_OVERRIDE_SDK_VERSION=%s"
-                % os.environ["MACOSX_DEPLOYMENT_TARGET"],
             ]
 
         if profile == "gen":
@@ -486,7 +482,10 @@ def prune_final_dir_for_clang_tidy(final_dir, target):
         name = os.path.basename(f)
         if name == "clang":
             continue
-        if is_darwin(target) and name in ["libLLVM.dylib", "libclang-cpp.dylib"]:
+        if is_darwin(target) and (
+            fnmatch.fnmatch(name, "libLLVM*.dylib")
+            or fnmatch.fnmatch(name, "libclang-cpp*.dylib")
+        ):
             continue
         if is_linux(target) and (
             fnmatch.fnmatch(name, "libLLVM*.so*")
@@ -661,7 +660,7 @@ def main():
 
     if is_darwin(target):
         os.environ["MACOSX_DEPLOYMENT_TARGET"] = (
-            "11.0" if target.startswith("aarch64") else "10.12"
+            "11.0" if target.startswith("aarch64") else "10.15"
         )
 
     if is_windows(target):
@@ -714,6 +713,10 @@ def main():
         extra_cflags2 = []
         extra_cxxflags2 = []
         extra_asmflags = []
+        # libc++ in the macOS 27 SDK emits a #warning when the deployment target is below 11.0.
+        if not target.startswith("aarch64"):
+            extra_cxxflags = ["-Wno-cpp"]
+            extra_cxxflags2 = ["-Wno-cpp"]
         # It's unfortunately required to specify the linker used here because
         # the linker flags are used in LLVM's configure step before
         # -DLLVM_ENABLE_LLD is actually processed.

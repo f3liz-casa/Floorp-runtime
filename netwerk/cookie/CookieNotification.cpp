@@ -1,9 +1,9 @@
-/* -*- Mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "CookieNotification.h"
+
 #include "mozilla/dom/BrowsingContext.h"
 #include "nsICookieNotification.h"
 
@@ -63,9 +63,11 @@ CookieNotification::GetBrowsingContext(dom::BrowsingContext** aResult) {
 }
 
 NS_IMETHODIMP
-CookieNotification::GetOperationID(nsID** aOperationID) {
-  NS_ENSURE_ARG_POINTER(aOperationID);
-  *aOperationID = mOperationID;
+CookieNotification::GetOperationID(nsID& aOperationID) {
+  if (!mOperationID) {
+    return NS_ERROR_NOT_AVAILABLE;
+  }
+  aOperationID = *mOperationID;
   return NS_OK;
 }
 
